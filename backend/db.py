@@ -1,0 +1,353 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+ROOT = Path(__file__).resolve().parent.parent
+DB_PATH = ROOT / "au_nirnay.db"
+DATA_DIR = ROOT / "data" / "tonbo"
+SUB_DIR = ROOT / "data" / "substitutes"
+UPLOAD_DIR = ROOT / "data" / "uploads"
+CONFIG_DIR = ROOT / "config"
+ARTIFACTS_DIR = ROOT / "artifacts"
+CROPS_DIR = ARTIFACTS_DIR / "crops"
+
+for _d in (DATA_DIR, SUB_DIR, UPLOAD_DIR, CONFIG_DIR, ARTIFACTS_DIR, CROPS_DIR):
+    _d.mkdir(parents=True, exist_ok=True)
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def get_conn(db_path: Path = DB_PATH) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode = WAL;")
+    return conn
+
+
+def _ensure_column(conn: sqlite3.Connection, table: str, col: str, ddl: str) -> None:
+    existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if col not in existing:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
+
+def init_all_tables(conn: Optional[sqlite3.Connection] = None) -> sqlite3.Connection:
+    owns_conn = conn is None
+    if conn is None:
+        conn = get_conn()
+
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS deal_state (
+            deal_id TEXT PRIMARY KEY,
+            issuer_name TEXT NOT NULL,
+            as_of_date TEXT NOT NULL,
+            profile TEXT NOT NULL DEFAULT 'MAINBOARD',
+            current_version TEXT NOT NULL DEFAULT 'v1.0',
+            overall_policy_status TEXT NOT NULL DEFAULT 'BLOCKED',
+            approval_status TEXT NOT NULL DEFAULT 'IN_REVIEW',
+            maker_id TEXT,
+            checker_id TEXT,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS documents (
+            doc_id TEXT PRIMARY KEY,
+            deal_id TEXT NOT NULL,
+            file_name TEXT NOT NULL,
+            storage_uri TEXT NOT NULL,
+            detected_type TEXT NOT NULL,
+            filing_date TEXT,
+            source_rank INTEGER NOT NULL,
+            confidentiality TEXT NOT NULL,
+            sha256_checksum TEXT NOT NULL,
+            is_scanned INTEGER NOT NULL,
+            page_count INTEGER NOT NULL,
+            ingestion_ts TEXT NOT NULL,
+            retrieval_ts TEXT,
+            version_date TEXT,
+            source_owner TEXT DEFAULT 'FILING',
+            primary_evidence_allowed INTEGER NOT NULL DEFAULT 1,
+            license_flag TEXT DEFAULT 'STANDARD'
+        );
+
+        CREATE TABLE IF NOT EXISTS extracted_fields (
+            field_id TEXT PRIMARY KEY,
+            deal_id TEXT NOT NULL,
+            version TEXT NOT NULL,
+            field_name TEXT NOT NULL,
+            raw_value TEXT NOT NULL,
+            unit TEXT NOT NULL,
+            period TEXT NOT NULL,
+            period_date TEXT NOT NULL,
+            basis TEXT NOT NULL,
+            source_doc_id TEXT NOT NULL,
+            printed_page TEXT,
+            pdf_page INTEGER NOT NULL,
+            page_offset INTEGER,
+            section_ref TEXT NOT NULL,
+            bbox_json TEXT,
+            s_parser_agree REAL NOT NULL DEFAULT 1.0,
+            confidence REAL NOT NULL,
+            validation_status TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS field_overrides (
+            override_id TEXT PRIMARY KEY,
+            deal_id TEXT NOT NULL,
+            version TEXT NOT NULL,
+            field_name TEXT NOT NULL,
+            period TEXT NOT NULL,
+            original_value TEXT,
+            override_value TEXT NOT NULL,
+            unit TEXT NOT NULL,
+            reviewer_id TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS anchor_allocations (
+            alloc_id TEXT PRIMARY KEY,
+            deal_id TEXT NOT NULL,
+            version TEXT NOT NULL,
+            source_doc_id TEXT NOT NULL,
+            category TEXT NOT NULL,
+            sno INTEGER NOT NULL,
+            investor_name TEXT NOT NULL,
+            shares INTEGER NOT NULL,
+            pdf_page INTEGER NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS calculated_metrics (
+            metric_id TEXT PRIMARY KEY,
+            deal_id TEXT NOT NULL,
+            version TEXT NOT NULL,
+            metric_code TEXT NOT NULL,
+            sheet_target TEXT NOT NULL,
+            excel_cell TEXT NOT NULL,
+            metric_name TEXT NOT NULL,
+            result_decimal TEXT,
+            display_value TEXT NOT NULL,
+            formula_excel TEXT NOT NULL,
+            libreoffice_value TEXT,
+            parity_delta TEXT,
+            parity_passed INTEGER NOT NULL,
+            lineage_note TEXT NOT NULL,
+            exception_status TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS compliance_tests (
+            test_id TEXT PRIMARY KEY,
+            deal_id TEXT NOT NULL,
+            version TEXT NOT NULL,
+            rule_id TEXT NOT NULL,
+            rule_name TEXT NOT NULL,
+            policy_clause TEXT NOT NULL,
+            threshold_expr TEXT NOT NULL,
+            actual_value TEXT,
+            headroom_value TEXT,
+            status TEXT NOT NULL,
+            reviewer_note TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS exceptions (
+            exception_id TEXT PRIMARY KEY,
+            deal_id TEXT NOT NULL,
+            version TEXT NOT NULL,
+            origin TEXT NOT NULL,
+            category TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            detected_condition TEXT NOT NULL,
+            competing_values_json TEXT,
+            selected_value TEXT,
+            adjudication_status TEXT NOT NULL,
+            reviewer_id TEXT,
+            rationale TEXT,
+            resolved_at TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS ocr_review_items (
+            item_id TEXT PRIMARY KEY,
+            deal_id TEXT NOT NULL,
+            version TEXT NOT NULL,
+            source_file TEXT NOT NULL,
+            pdf_page INTEGER NOT NULL,
+            clause_anchor TEXT NOT NULL,
+            extracted_text TEXT NOT NULL,
+            extracted_value TEXT NOT NULL,
+            s_ocr REAL NOT NULL,
+            s_agree REAL NOT NULL,
+            s_tie_out REAL NOT NULL,
+            confidence REAL NOT NULL,
+            crop_png_path TEXT NOT NULL,
+            validation_status TEXT NOT NULL,
+            reviewer_id TEXT,
+            reviewer_reason TEXT,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS ic_note_sections (
+            section_id TEXT PRIMARY KEY,
+            deal_id TEXT NOT NULL,
+            version TEXT NOT NULL,
+            section_number INTEGER NOT NULL,
+            section_name TEXT NOT NULL,
+            verified_facts_json TEXT NOT NULL,
+            calculated_facts_json TEXT NOT NULL,
+            narrative_ai_synth TEXT NOT NULL,
+            claim_verifier_passed INTEGER NOT NULL,
+            dropped_claims_json TEXT NOT NULL,
+            sources_json TEXT NOT NULL,
+            reviewer_status TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS reviewer_comments (
+            comment_id TEXT PRIMARY KEY,
+            deal_id TEXT NOT NULL,
+            target_type TEXT NOT NULL,
+            target_id TEXT NOT NULL,
+            author_id TEXT NOT NULL,
+            author_role TEXT NOT NULL,
+            body TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS audit_events (
+            seq_no INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_id TEXT UNIQUE NOT NULL,
+            deal_id TEXT NOT NULL,
+            version TEXT NOT NULL,
+            actor_id TEXT NOT NULL,
+            action TEXT NOT NULL,
+            target_ref TEXT NOT NULL,
+            after_value TEXT,
+            reason TEXT NOT NULL,
+            timestamp_utc TEXT NOT NULL,
+            prev_hash TEXT NOT NULL,
+            event_hash TEXT NOT NULL
+        );
+        """
+    )
+
+    # Safe non-destructive migrations for pre-existing au_nirnay.db tables
+    _ensure_column(conn, "deal_state", "profile", "TEXT NOT NULL DEFAULT 'MAINBOARD'")
+    _ensure_column(conn, "documents", "retrieval_ts", "TEXT")
+    _ensure_column(conn, "documents", "version_date", "TEXT")
+    _ensure_column(conn, "documents", "source_owner", "TEXT DEFAULT 'FILING'")
+    _ensure_column(conn, "documents", "primary_evidence_allowed", "INTEGER NOT NULL DEFAULT 1")
+    _ensure_column(conn, "documents", "license_flag", "TEXT DEFAULT 'STANDARD'")
+    _ensure_column(conn, "extracted_fields", "s_parser_agree", "REAL NOT NULL DEFAULT 1.0")
+
+    conn.commit()
+    return conn
+
+
+def ensure_deal(
+    conn: sqlite3.Connection,
+    deal_id: str,
+    issuer_name: Optional[str] = None,
+    as_of_date: str = "2026-10-15",
+    profile: str = "MAINBOARD",
+    version: str = "v1.0",
+) -> Dict[str, Any]:
+    row = conn.execute("SELECT * FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
+    if row:
+        return dict(row)
+    name = issuer_name or ("Tonbo Imaging India Ltd." if deal_id == "TONBO-2026" else deal_id)
+    now = utc_now_iso()
+    conn.execute(
+        """
+        INSERT INTO deal_state
+            (deal_id, issuer_name, as_of_date, profile, current_version, overall_policy_status, approval_status, maker_id, checker_id, updated_at)
+        VALUES (?, ?, ?, ?, ?, 'BLOCKED', 'IN_REVIEW', 'maker_dcm_01', NULL, ?)
+        """,
+        (deal_id, name, as_of_date, profile.upper(), version, now),
+    )
+    conn.commit()
+    return dict(conn.execute("SELECT * FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone())
+
+
+def append_audit(
+    conn: sqlite3.Connection,
+    deal_id: str,
+    version: str,
+    actor_id: str,
+    action: str,
+    target_ref: str,
+    after_value: Any,
+    reason: str,
+) -> str:
+    row = conn.execute("SELECT event_hash FROM audit_events ORDER BY seq_no DESC LIMIT 1").fetchone()
+    prev_hash = row["event_hash"] if row else "0" * 64
+    payload = {
+        "event_id": f"AUD-{uuid.uuid4().hex[:10].upper()}",
+        "deal_id": deal_id,
+        "version": version,
+        "actor_id": actor_id,
+        "action": action,
+        "target_ref": target_ref,
+        "after_value": str(after_value),
+        "reason": reason,
+        "timestamp_utc": utc_now_iso(),
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    event_hash = hashlib.sha256(f"{prev_hash}|{canonical}".encode("utf-8")).hexdigest()
+    conn.execute(
+        """
+        INSERT INTO audit_events
+            (event_id, deal_id, version, actor_id, action, target_ref, after_value, reason, timestamp_utc, prev_hash, event_hash)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            payload["event_id"], deal_id, version, actor_id, action, target_ref,
+            payload["after_value"], reason, payload["timestamp_utc"], prev_hash, event_hash,
+        ),
+    )
+    conn.commit()
+    return event_hash
+
+
+def verify_audit_chain(conn: sqlite3.Connection) -> Dict[str, Any]:
+    rows = conn.execute("SELECT * FROM audit_events ORDER BY seq_no ASC").fetchall()
+    expected_prev = "0" * 64
+    for idx, r in enumerate(rows):
+        if r["prev_hash"] != expected_prev:
+            return {"intact": False, "total": len(rows), "broken_at": idx, "head_hash": None}
+        payload = {
+            "event_id": r["event_id"],
+            "deal_id": r["deal_id"],
+            "version": r["version"],
+            "actor_id": r["actor_id"],
+            "action": r["action"],
+            "target_ref": r["target_ref"],
+            "after_value": r["after_value"],
+            "reason": r["reason"],
+            "timestamp_utc": r["timestamp_utc"],
+        }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        recomputed = hashlib.sha256(f"{expected_prev}|{canonical}".encode("utf-8")).hexdigest()
+        if recomputed != r["event_hash"]:
+            return {"intact": False, "total": len(rows), "broken_at": idx, "head_hash": None}
+        expected_prev = r["event_hash"]
+    return {"intact": True, "total": len(rows), "broken_at": None, "head_hash": expected_prev if rows else None}

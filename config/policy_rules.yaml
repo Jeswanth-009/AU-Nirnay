@@ -1,0 +1,66 @@
+policy_metadata:
+  policy_name: "AU Small Finance Bank — Equity / IPO Investment Policy"
+  policy_version: "PENDING_AU_UPLOAD"
+  policy_verified_by_human: false   # Flip to true only after Screen 3 OCR clause confirmation
+  cme_as_of_date: null              # Populated when 30-Sep-2026 CME file is uploaded
+  fail_closed_if_unverified: true
+
+mandatory_rules:
+  - rule_id: "POL-01"
+    name: "Minimum Credit Rating"
+    clause: "AU Policy Cl. [TBD]"
+    threshold: "BBB- / Stable or better"
+    min_rating_rank: "BBB-"
+    require_stable_or_positive: true
+
+  - rule_id: "POL-02"
+    name: "Post-Issue Market Capitalisation"
+    clause: "AU Policy Cl. [TBD]"
+    threshold_min_cr: 2000.0
+    unit: "INR_Cr"
+
+  - rule_id: "POL-03"
+    name: "3-Year Profitability Track Record"
+    clause: "AU Policy Cl. [TBD]"
+    min_positive_pat_years: 3
+
+  - rule_id: "POL-04"
+    name: "Post-Issue Free Float"
+    clause: "AU Policy Cl. [TBD]"
+    threshold_min_pct: 10.0
+
+  - rule_id: "POL-05"
+    name: "Single-Issuer IPO Allotment Limit"
+    clause: "AU Policy Cl. [TBD]"
+    limit_cr: null                  # Pending AU Policy PDF
+
+  - rule_id: "POL-06"
+    name: "Maximum Bank Holding"
+    clause: "AU Policy Cl. [TBD]"
+    max_holding_pct: 1.0
+
+  - rule_id: "POL-07"
+    name: "Sector / Industry Group Cap"
+    clause: "AU Policy Cl. [TBD]"
+    max_sector_exposure_cr: 50.0
+
+  - rule_id: "POL-08"
+    name: "Annual IPO Allotment Cap"
+    clause: "AU Policy Cl. [TBD]"
+    limit_cr: null                  # Pending AU Policy PDF
+
+  - rule_id: "POL-09"
+    name: "SFB Aggregate CME Cap"
+    clause: "RBI/2025-26/217 Para 31A (eff. Jul 1, 2026)"
+    max_pct_of_tier1: 40.0
+
+  - rule_id: "POL-10"
+    name: "SFB Direct Capital Market Exposure Cap"
+    clause: "RBI/2025-26/217 Para 40A (eff. Jul 1, 2026)"
+    max_pct_of_tier1: 20.0
+
+  - rule_id: "POL-11"
+    name: "Stop-Loss Covenant"
+    clause: "AU Policy Cl. [TBD]"
+    stop_loss_pct: 5.0
+    incompatible_routes: ["ANCHOR"] # SEBI 30d/90d anchor lock-in triggers LOCKIN_CONFLICT
