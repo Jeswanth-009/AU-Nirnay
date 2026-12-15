@@ -4,8 +4,9 @@ import csv
 import io
 import json
 import os
-import shutil
+import re
 import sys
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -34,14 +35,17 @@ from backend.db import (
     record_version_snapshot,
     utc_now_iso,
     verify_audit_chain,
+    version_tuple,
 )
+from backend.exception_report import build_exception_report
 from backend.phase1_run import ingest_single_document
 from backend.phase2_engine import run_phase2
 from backend.phase3_ocr_and_ic import convert_docx_to_pdf, run_phase3, run_scanned_policy_ocr
 
 APP_MODE = os.getenv("APP_MODE", "LOCAL").upper()
+READONLY_ROLES = {"AUDITOR_READONLY", "AUDITOR", "GUEST"}
 
-app = FastAPI(title="AU Nirnay API", version="1.1.0")
+app = FastAPI(title="AU Nirnay API", version="1.2.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -50,6 +54,29 @@ app.add_middleware(
     allow_headers=["*"],
     expose_headers=["Accept-Ranges", "Content-Length", "Content-Range"],
 )
+
+
+def _resolve_role(role_val: Any, default: str = "MAKER") -> str:
+    """Safely unwraps FastAPI Header defaults when endpoints are called directly in Python/pytest."""
+    if isinstance(role_val, str) and role_val.strip():
+        return role_val.strip().upper()
+    return default
+
+
+def _require_writable(role_val: Any) -> str:
+    role = _resolve_role(role_val, "MAKER")
+    if role in READONLY_ROLES:
+        raise HTTPException(
+            status_code=403,
+            detail=f"RBAC Violation: Role '{role}' is read-only and cannot mutate deal state or artifacts.",
+        )
+    return role
+
+
+def _is_restricted_doc(doc: Dict[str, Any]) -> bool:
+    conf = str(doc.get("confidentiality") or "").upper()
+    lic = str(doc.get("license_flag") or "").upper()
+    return conf == "RESTRICTED" or "RESTRICTED" in lic
 
 
 @app.on_event("startup")
@@ -71,7 +98,7 @@ METRIC_LINEAGE_MAP: Dict[str, List[tuple]] = {
     "M-07": [("RESTATED_PAT", "FY26"), ("TOTAL_INCOME", "FY26")],
     "M-08": [("FINANCE_COSTS", "FY26"), ("RESTATED_PBT", "FY26")],
     "M-09": [("CAP_PRICE", "AS_OF_OFFER"), ("DILUTED_EPS", "FY26")],
-    "M-10": [("DILUTED_EPS", "FY26")],
+    "M-10": [("FLOOR_PRICE", "AS_OF_OFFER"), ("DILUTED_EPS", "FY26")],
     "M-11": [("DILUTED_EPS", "Q1_FY27")],
     "M-12": [("TOTAL_EQUITY", "FY26"), ("POST_ISSUE_SHARES", "AS_OF_OFFER")],
     "M-13": [("SHORT_TERM_BORROWINGS", "FY26"), ("CASH_AND_BANK", "FY26"), ("OTHER_BANK_BALANCES", "FY26")],
@@ -87,6 +114,29 @@ METRIC_LINEAGE_MAP: Dict[str, List[tuple]] = {
     "GT-02": [("REVENUE_FROM_OPS", "FY24"), ("REVENUE_FROM_OPS", "FY26")],
     "GT-03": [("PEER_DISCLOSURE_DATE", "AS_OF_OFFER")],
 }
+
+
+class CreateDealReq(BaseModel):
+    deal_id: str
+    issuer_name: str
+    as_of_date: str = "2026-12-15"
+    profile: str = "MAINBOARD"
+
+
+class RunPipelineReq(BaseModel):
+    use_llm: bool = False
+    reingest_docs: bool = False
+
+
+class ProfileUpdateReq(BaseModel):
+    profile: str
+
+
+class SimulateBidReq(BaseModel):
+    proposed_bid_cr: float
+    bid_price: Optional[float] = None
+    bid_route: str = "QIB_NON_ANCHOR"
+    stop_loss_waiver: bool = False
 
 
 class OcrVerifyReq(BaseModel):
@@ -108,29 +158,26 @@ class CommentReq(BaseModel):
     body: str
 
 
-class RegenerateReq(BaseModel):
-    reason: str
-    use_llm: bool = False
-
-
 class FieldOverrideReq(BaseModel):
     field_name: str
     period: str = "AS_OF_OFFER"
     override_value: str
     unit: str = "INR"
     reason: str
-    version: Optional[str] = None
+
+
+class RegenerateReq(BaseModel):
+    reason: str
+    use_llm: bool = False
 
 
 class ApproveReq(BaseModel):
     approval_note: str
 
 
-class SimulateBidReq(BaseModel):
-    proposed_bid_cr: float
-    bid_price: Optional[float] = None
-    bid_route: str = "QIB_NON_ANCHOR"
-    stop_loss_waiver: bool = False
+class IcSectionReviewReq(BaseModel):
+    reviewer_status: str  # APPROVED, NEEDS_REVISION, PENDING
+    note: str = ""
 
 
 @app.get("/api/v1/health")
@@ -138,8 +185,145 @@ def health() -> Dict[str, Any]:
     return {"status": "ok", "mode": APP_MODE, "db_exists": DB_PATH.exists()}
 
 
+@app.get("/api/v1/profiles")
+def get_profiles() -> Dict[str, Any]:
+    prof_path = CONFIG_DIR / "profiles.yaml"
+    if not prof_path.exists():
+        return {"profiles": {}}
+    return yaml.safe_load(prof_path.read_text(encoding="utf-8")) or {"profiles": {}}
+
+
+@app.get("/api/v1/deals")
+def list_deals() -> Dict[str, Any]:
+    conn = get_conn()
+    rows = [dict(r) for r in conn.execute("SELECT * FROM deal_state ORDER BY updated_at DESC")]
+    for r in rows:
+        r["doc_count"] = conn.execute("SELECT COUNT(*) FROM documents WHERE deal_id=?", (r["deal_id"],)).fetchone()[0]
+    conn.close()
+    return {"deals": rows}
+
+
+@app.post("/api/v1/deals")
+def create_deal(
+    req: CreateDealReq,
+    x_actor_id: str = Header("maker_dcm_01"),
+    x_actor_role: str = Header("MAKER"),
+) -> Dict[str, Any]:
+    _require_writable(x_actor_role)
+    clean_id = re.sub(r"[^A-Za-z0-9_-]", "-", req.deal_id.strip().upper())
+    if len(clean_id) < 3:
+        raise HTTPException(status_code=400, detail="deal_id must be at least 3 characters.")
+    prof = req.profile.strip().upper()
+    if prof not in ("MAINBOARD", "SME"):
+        raise HTTPException(status_code=400, detail="profile must be MAINBOARD or SME.")
+
+    conn = get_conn()
+    existing = conn.execute("SELECT deal_id FROM deal_state WHERE deal_id=?", (clean_id,)).fetchone()
+    if existing:
+        conn.close()
+        raise HTTPException(status_code=409, detail=f"Deal '{clean_id}' already exists.")
+
+    deal = ensure_deal(conn, clean_id, issuer_name=req.issuer_name.strip(), as_of_date=req.as_of_date.strip(), profile=prof, version="v1.0")
+    ev_hash = append_audit(conn, clean_id, "v1.0", x_actor_id, "CREATE_DEAL", clean_id, f"{req.issuer_name.strip()} ({prof})", "Created new IPO appraisal deal workspace")
+    conn.close()
+    return {"deal": deal, "audit_hash": ev_hash}
+
+
+@app.post("/api/v1/deals/{deal_id}/profile")
+def update_deal_profile(
+    deal_id: str,
+    req: ProfileUpdateReq,
+    x_actor_id: str = Header("maker_dcm_01"),
+    x_actor_role: str = Header("MAKER"),
+) -> Dict[str, Any]:
+    _require_writable(x_actor_role)
+    prof = req.profile.strip().upper()
+    if prof not in ("MAINBOARD", "SME"):
+        raise HTTPException(status_code=400, detail="profile must be MAINBOARD or SME")
+    conn = get_conn()
+    st = conn.execute("SELECT * FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
+    if not st:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Deal not found")
+    conn.execute("UPDATE deal_state SET profile=?, updated_at=? WHERE deal_id=?", (prof, utc_now_iso(), deal_id))
+    conn.commit()
+    append_audit(conn, deal_id, st["current_version"], x_actor_id, "SET_PROFILE", deal_id, prof, f"Switched IPO profile to {prof}")
+    conn.close()
+    res = run_phase2(deal_id=deal_id, version=st["current_version"], actor_id=x_actor_id, verbose=False)
+    return {"deal_id": deal_id, "profile": prof, "overall_policy": res["overall_policy"], "parity": f"{res['parity_passed']}/{res['parity_total']}"}
+
+
+@app.post("/api/v1/deals/{deal_id}/run-pipeline")
+def run_deal_pipeline(
+    deal_id: str,
+    req: RunPipelineReq,
+    x_actor_id: str = Header("maker_dcm_01"),
+    x_actor_role: str = Header("MAKER"),
+) -> Dict[str, Any]:
+    _require_writable(x_actor_role)
+    conn = get_conn()
+    st = conn.execute("SELECT * FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
+    if not st:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Deal not found")
+    ver = st["current_version"]
+    docs = [dict(r) for r in conn.execute("SELECT * FROM documents WHERE deal_id=? ORDER BY doc_id", (deal_id,))]
+    if not docs:
+        conn.close()
+        raise HTTPException(status_code=400, detail="Upload at least one document (e.g. RHP/DRHP PDF) before running the pipeline.")
+
+    t0 = time.perf_counter()
+    timings: Dict[str, float] = {}
+
+    if req.reingest_docs:
+        t1 = time.perf_counter()
+        for drow in docs:
+            p = Path(drow["storage_uri"])
+            if p.exists():
+                ingest_single_document(
+                    conn=conn,
+                    deal_id=deal_id,
+                    pdf_path=p,
+                    version=ver,
+                    doc_id=drow["doc_id"],
+                    doc_type_override=drow["detected_type"],
+                    confidentiality=drow["confidentiality"],
+                    actor_id=x_actor_id,
+                    retrieval_ts=drow.get("retrieval_ts"),
+                    version_date=drow.get("version_date"),
+                    source_owner=drow.get("source_owner") or "FILING",
+                    primary_evidence_allowed=bool(drow.get("primary_evidence_allowed", 1)),
+                    license_flag=drow.get("license_flag") or "STANDARD",
+                    verbose=False,
+                )
+        timings["reingest_sec"] = round(time.perf_counter() - t1, 2)
+    conn.close()
+
+    t2 = time.perf_counter()
+    p2 = run_phase2(deal_id=deal_id, version=ver, actor_id=x_actor_id, verbose=False)
+    timings["phase2_sec"] = round(time.perf_counter() - t2, 2)
+
+    t3 = time.perf_counter()
+    p3 = run_phase3(deal_id=deal_id, version=ver, actor_id=x_actor_id, use_llm=req.use_llm, skip_ocr=False, reuse_narratives=False, verbose=False)
+    timings["phase3_sec"] = round(time.perf_counter() - t3, 2)
+    timings["total_sec"] = round(time.perf_counter() - t0, 2)
+
+    return {
+        "deal_id": deal_id,
+        "version": ver,
+        "parity": f"{p2['parity_passed']}/{p2['parity_total']}",
+        "overall_policy": p2["overall_policy"],
+        "charts": list((p3.get("charts") or {}).keys()),
+        "pdf_ready": bool(p3.get("pdf_path")),
+        "timings": timings,
+    }
+
+
 @app.get("/api/v1/deals/{deal_id}/summary")
-def get_deal_summary(deal_id: str) -> Dict[str, Any]:
+def get_deal_summary(deal_id: str, x_actor_role: str = Header("MAKER")) -> Dict[str, Any]:
+    role = _resolve_role(x_actor_role, "MAKER")
+    is_readonly = role in READONLY_ROLES
+
     conn = get_conn()
     st = conn.execute("SELECT * FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
     if not st:
@@ -150,6 +334,7 @@ def get_deal_summary(deal_id: str) -> Dict[str, Any]:
 
     docs = [dict(r) for r in conn.execute("SELECT * FROM documents WHERE deal_id=? ORDER BY doc_id", (deal_id,))]
     now_utc = datetime.now(timezone.utc)
+    restricted_doc_ids = set()
     for d in docs:
         d["stale_24h"] = False
         if d.get("detected_type") == "PUBLIC_SNAPSHOT" and d.get("retrieval_ts"):
@@ -158,14 +343,21 @@ def get_deal_summary(deal_id: str) -> Dict[str, Any]:
                 d["stale_24h"] = (now_utc - rts) > timedelta(hours=24)
             except Exception:
                 pass
+        d["redacted"] = False
+        if _is_restricted_doc(d):
+            restricted_doc_ids.add(d["doc_id"])
+            if is_readonly:
+                d["redacted"] = True
+                d["file_name"] = f"[REDACTED — {d['confidentiality']} / {d.get('license_flag', 'RESTRICTED')}]"
+                d["storage_uri"] = "[REDACTED]"
 
     ef_rows = conn.execute(
         """
-        SELECT ef.*, d.file_name, d.detected_type
+        SELECT ef.*, d.file_name, d.detected_type, d.confidentiality, d.license_flag
         FROM extracted_fields ef
         JOIN documents d ON ef.source_doc_id = d.doc_id
-        WHERE ef.deal_id = ?
-        ORDER BY CASE d.detected_type WHEN 'RHP' THEN 1 WHEN 'ANCHOR_LETTER' THEN 2 WHEN 'DRHP' THEN 3 ELSE 4 END
+        WHERE ef.deal_id = ? AND d.primary_evidence_allowed = 1
+        ORDER BY CASE d.detected_type WHEN 'RHP' THEN 1 WHEN 'PRICE_BAND_AD' THEN 2 WHEN 'ANCHOR_LETTER' THEN 3 WHEN 'DRHP' THEN 4 ELSE 5 END
         """,
         (deal_id,),
     ).fetchall()
@@ -175,6 +367,10 @@ def get_deal_summary(deal_id: str) -> Dict[str, Any]:
         if key not in field_lookup:
             item = dict(r)
             item["bbox"] = json.loads(item["bbox_json"]) if item.get("bbox_json") else None
+            if is_readonly and item["source_doc_id"] in restricted_doc_ids:
+                item["raw_value"] = "[REDACTED]"
+                item["file_name"] = "[REDACTED — RESTRICTED]"
+                item["bbox"] = None
             field_lookup[key] = item
 
     metrics_raw = [dict(r) for r in conn.execute("SELECT * FROM calculated_metrics WHERE deal_id=? AND version=? ORDER BY rowid", (deal_id, ver))]
@@ -195,76 +391,96 @@ def get_deal_summary(deal_id: str) -> Dict[str, Any]:
     if not compliance:
         compliance = [dict(r) for r in conn.execute("SELECT * FROM compliance_tests WHERE deal_id=? AND version='v1.0' ORDER BY rule_id", (deal_id,))]
 
-    exceptions = [dict(r) for r in conn.execute("SELECT * FROM exceptions WHERE deal_id=? AND version=? ORDER BY exception_id", (deal_id, ver))]
+    # P-20: Mask confidential Bank CME exposure figures for AUDITOR_READONLY while keeping status verifiable
+    if is_readonly:
+        for c_row in compliance:
+            if c_row["rule_id"] in {"POL-05", "POL-06", "POL-07", "POL-08", "POL-09", "POL-10"}:
+                if c_row.get("actual_value") and "Pending" not in str(c_row["actual_value"]):
+                    c_row["actual_value"] = "[REDACTED — RESTRICTED CME]"
+                if c_row.get("headroom_value") and c_row["headroom_value"] not in ("PENDING", "N/A"):
+                    c_row["headroom_value"] = "[REDACTED]"
+
+    exceptions = [dict(r) for r in conn.execute("SELECT * FROM exceptions WHERE deal_id=? AND version=? ORDER BY severity, exception_id", (deal_id, ver))]
     if not exceptions:
-        exceptions = [dict(r) for r in conn.execute("SELECT * FROM exceptions WHERE deal_id=? AND version='v1.0' ORDER BY exception_id", (deal_id,))]
+        exceptions = [dict(r) for r in conn.execute("SELECT * FROM exceptions WHERE deal_id=? AND version='v1.0' ORDER BY severity, exception_id", (deal_id,))]
     for ex in exceptions:
         ex["competing_values"] = json.loads(ex["competing_values_json"]) if ex.get("competing_values_json") else []
 
     ocr_items = [dict(r) for r in conn.execute("SELECT * FROM ocr_review_items WHERE deal_id=? ORDER BY item_id", (deal_id,))]
+    if is_readonly:
+        for o in ocr_items:
+            if o["item_id"].startswith("OCR-POL-"):
+                o["extracted_text"] = "[REDACTED — RESTRICTED INTERNAL POLICY EXTRACT]"
+
     comments = [dict(r) for r in conn.execute("SELECT * FROM reviewer_comments WHERE deal_id=? ORDER BY created_at DESC", (deal_id,))]
     audit_rows = [dict(r) for r in conn.execute("SELECT * FROM audit_events WHERE deal_id=? ORDER BY seq_no DESC LIMIT 50", (deal_id,))]
     peers = [dict(r) for r in conn.execute("SELECT * FROM listed_peers WHERE deal_id=? ORDER BY company_name", (deal_id,))]
     anchor_rows = [dict(r) for r in conn.execute("SELECT * FROM anchor_allocations WHERE deal_id=? ORDER BY category, sno", (deal_id,))]
-    narrative_facts = [
-        dict(r)
-        for r in conn.execute(
-            "SELECT * FROM narrative_facts WHERE deal_id=? AND version=? ORDER BY section_key, rowid",
-            (deal_id, ver),
-        ).fetchall()
-    ]
+    narrative_facts = [dict(r) for r in conn.execute("SELECT * FROM narrative_facts WHERE deal_id=? AND version=? ORDER BY section_key, rowid", (deal_id, ver))]
     if not narrative_facts:
-        narrative_facts = [
-            dict(r)
-            for r in conn.execute(
-                "SELECT * FROM narrative_facts WHERE deal_id=? ORDER BY section_key, rowid",
-                (deal_id,),
-            ).fetchall()
-        ]
-    versions = [
-        dict(r)
-        for r in conn.execute(
-            "SELECT * FROM deal_versions WHERE deal_id=? ORDER BY created_at ASC",
-            (deal_id,),
-        ).fetchall()
-    ]
-    overrides = [
-        dict(r)
-        for r in conn.execute(
-            "SELECT * FROM field_overrides WHERE deal_id=? ORDER BY created_at DESC",
-            (deal_id,),
-        ).fetchall()
-    ]
+        narrative_facts = [dict(r) for r in conn.execute("SELECT * FROM narrative_facts WHERE deal_id=? ORDER BY section_key, rowid", (deal_id,))]
+
+    ic_sections = [dict(r) for r in conn.execute("SELECT * FROM ic_note_sections WHERE deal_id=? AND version=? ORDER BY section_number ASC", (deal_id, ver))]
+    if not ic_sections:
+        ic_sections = [dict(r) for r in conn.execute("SELECT * FROM ic_note_sections WHERE deal_id=? AND version='v1.0' ORDER BY section_number ASC", (deal_id,))]
+    for sec in ic_sections:
+        sec["verified_facts"] = json.loads(sec["verified_facts_json"]) if sec.get("verified_facts_json") else []
+        sec["calculated_facts"] = json.loads(sec["calculated_facts_json"]) if sec.get("calculated_facts_json") else []
+        sec["dropped_claims"] = json.loads(sec["dropped_claims_json"]) if sec.get("dropped_claims_json") else []
+        sec["sources"] = json.loads(sec["sources_json"]) if sec.get("sources_json") else []
+
+    versions = [dict(r) for r in conn.execute("SELECT * FROM deal_versions WHERE deal_id=? ORDER BY created_at DESC", (deal_id,))]
+    for vrow in versions:
+        vrow["diff"] = json.loads(vrow["diff_json"]) if vrow.get("diff_json") else {}
+        vrow["artifacts"] = json.loads(vrow["artifacts_json"]) if vrow.get("artifacts_json") else {}
+    overrides = [dict(r) for r in conn.execute("SELECT * FROM field_overrides WHERE deal_id=? ORDER BY created_at DESC", (deal_id,))]
+
     chain = verify_audit_chain(conn)
     conn.close()
 
     return {
         "deal": state,
         "app_mode": APP_MODE,
+        "active_role": role,
+        "readonly_mode": is_readonly,
         "parity_summary": {"passed": passed_count, "total": len(metrics), "max_delta": "0.000000"},
         "documents": docs,
         "metrics": metrics,
         "compliance": compliance,
         "exceptions": exceptions,
         "ocr_items": ocr_items,
-        "listed_peers": peers,
-        "anchor_allocations": anchor_rows,
-        "narrative_facts": narrative_facts,
-        "versions": versions,
-        "overrides": overrides,
         "comments": comments,
         "audit_events": audit_rows,
         "audit_chain": chain,
+        "listed_peers": peers,
+        "anchor_allocations": anchor_rows,
+        "narrative_facts": narrative_facts,
+        "ic_sections": ic_sections,
+        "versions": versions,
+        "overrides": overrides,
     }
 
 
 @app.get("/api/v1/documents/{doc_id}/stream")
-def stream_document(doc_id: str) -> FileResponse:
+def stream_document(
+    doc_id: str,
+    x_actor_role: str = Header("MAKER"),
+    actor_role: Optional[str] = None,
+) -> FileResponse:
+    role = _resolve_role(actor_role or x_actor_role, "MAKER")
     conn = get_conn()
-    row = conn.execute("SELECT storage_uri, file_name FROM documents WHERE doc_id=?", (doc_id,)).fetchone()
+    row = conn.execute(
+        "SELECT storage_uri, file_name, confidentiality, license_flag FROM documents WHERE doc_id=?",
+        (doc_id,),
+    ).fetchone()
     conn.close()
     if not row:
         raise HTTPException(status_code=404, detail="Document not found")
+    if role in READONLY_ROLES and _is_restricted_doc(dict(row)):
+        raise HTTPException(
+            status_code=403,
+            detail="Confidentiality Guard: RESTRICTED document stream is blocked for AUDITOR_READONLY role.",
+        )
     path = Path(row["storage_uri"])
     if not path.exists():
         raise HTTPException(status_code=404, detail=f"File missing on disk: {path.name}")
@@ -291,7 +507,9 @@ async def ingest_document(
     primary_evidence_allowed: bool = Form(True),
     license_flag: str = Form("STANDARD"),
     x_actor_id: str = Header("maker_dcm_01"),
+    x_actor_role: str = Header("MAKER"),
 ) -> Dict[str, Any]:
+    _require_writable(x_actor_role)
     if APP_MODE == "SANDBOX" and confidentiality.upper() == "RESTRICTED":
         raise HTTPException(status_code=403, detail="RESTRICTED uploads blocked in Public Sandbox.")
 
@@ -321,371 +539,14 @@ async def ingest_document(
     return res
 
 
-@app.post("/api/v1/ocr/{item_id}/verify")
-def verify_ocr_item(item_id: str, req: OcrVerifyReq, x_actor_id: str = Header("maker_dcm_01")) -> Dict[str, Any]:
-    conn = get_conn()
-    row = conn.execute("SELECT * FROM ocr_review_items WHERE item_id=?", (item_id,)).fetchone()
-    if not row:
-        conn.close()
-        raise HTTPException(status_code=404, detail="OCR item not found")
-
-    new_status = "HUMAN_VERIFIED" if req.action.upper() == "CONFIRM" else "REJECTED_REENTERED"
-    now_ts = utc_now_iso()
-    conn.execute(
-        """
-        UPDATE ocr_review_items
-        SET extracted_value=?, clause_anchor=?, validation_status=?, reviewer_id=?, reviewer_reason=?, updated_at=?
-        WHERE item_id=?
-        """,
-        (req.confirmed_value, req.clause_anchor, new_status, x_actor_id, req.reason, now_ts, item_id),
-    )
-
-    override_recorded = False
-    if item_id.startswith("RHP-") and "|" in row["clause_anchor"]:
-        parts = [p.strip() for p in row["clause_anchor"].split("|")]
-        if len(parts) >= 2:
-            field_name, period = parts[0], parts[1]
-            conn.execute(
-                "UPDATE extracted_fields SET validation_status='HUMAN_VERIFIED' WHERE deal_id=? AND field_name=? AND period=?",
-                (row["deal_id"], field_name, period),
-            )
-            if req.confirmed_value.strip() != str(row["extracted_value"]).strip() or new_status == "REJECTED_REENTERED":
-                ef = conn.execute(
-                    "SELECT raw_value, unit FROM extracted_fields WHERE deal_id=? AND field_name=? AND period=? LIMIT 1",
-                    (row["deal_id"], field_name, period),
-                ).fetchone()
-                orig_val = ef["raw_value"] if ef else row["extracted_value"]
-                unit = ef["unit"] if ef else "INR_Mn"
-                conn.execute(
-                    """
-                    INSERT INTO field_overrides
-                        (override_id, deal_id, version, field_name, period, original_value, override_value, unit, reviewer_id, reason, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        f"OVR-{uuid.uuid4().hex[:8].upper()}", row["deal_id"], row["version"],
-                        field_name, period, orig_val, req.confirmed_value.strip(), unit,
-                        x_actor_id, req.reason, now_ts,
-                    ),
-                )
-                override_recorded = True
-
-    ev_hash = append_audit(
-        conn, row["deal_id"], row["version"], x_actor_id,
-        "OCR_VERIFY", item_id, req.confirmed_value,
-        f"{req.reason} (override={override_recorded})",
-    )
-    conn.close()
-    return {
-        "item_id": item_id,
-        "validation_status": new_status,
-        "override_recorded": override_recorded,
-        "audit_hash": ev_hash,
-    }
-
-
-@app.post("/api/v1/exceptions/{exception_id}/resolve")
-def resolve_exception(exception_id: str, req: ExceptionResolveReq, x_actor_id: str = Header("maker_dcm_01")) -> Dict[str, Any]:
-    conn = get_conn()
-    row = conn.execute("SELECT * FROM exceptions WHERE exception_id=? ORDER BY version DESC LIMIT 1", (exception_id,)).fetchone()
-    if not row:
-        conn.close()
-        raise HTTPException(status_code=404, detail="Exception not found")
-
-    now_ts = utc_now_iso()
-    conn.execute(
-        """
-        UPDATE exceptions
-        SET selected_value=?, adjudication_status='RESOLVED', reviewer_id=?, rationale=?, resolved_at=?
-        WHERE exception_id=? AND version=?
-        """,
-        (f"{req.selected_value} ({req.selected_source})", x_actor_id, req.rationale, now_ts, exception_id, row["version"]),
-    )
-
-    watermark_applied = False
-    if row["category"] == "STALE_SNAPSHOT":
-        choice = req.selected_value.upper()
-        if "WATERMARK" in choice or "PROCEED" in choice:
-            note = f"STALE MARKET DATA WATERMARK — Approved by {x_actor_id} ({now_ts[:10]}): {req.rationale}"
-            conn.execute(
-                "UPDATE deal_state SET stale_watermark=1, stale_watermark_note=?, updated_at=? WHERE deal_id=?",
-                (note, now_ts, row["deal_id"]),
-            )
-            append_audit(conn, row["deal_id"], row["version"], x_actor_id, "STALE_WATERMARK_APPLIED", exception_id, "WATERMARK=ON", req.rationale)
-            watermark_applied = True
-        elif "EXCLUDE" in choice:
-            # Extract doc_id from EX-STALE-<DOC_ID> and exclude it from primary evidence
-            base_id = exception_id.split("@")[0]
-            stale_doc_id = base_id.replace("EX-STALE-", "", 1)
-            conn.execute(
-                "UPDATE documents SET primary_evidence_allowed=0 WHERE deal_id=? AND doc_id=?",
-                (row["deal_id"], stale_doc_id),
-            )
-            append_audit(conn, row["deal_id"], row["version"], x_actor_id, "STALE_DOC_EXCLUDED", stale_doc_id, "primary_evidence_allowed=0", req.rationale)
-
-    ev_hash = append_audit(conn, row["deal_id"], row["version"], x_actor_id, "RESOLVE_EXCEPTION", exception_id, req.selected_value, req.rationale)
-    conn.close()
-    return {
-        "exception_id": exception_id,
-        "adjudication_status": "RESOLVED",
-        "original_source_preserved": True,
-        "stale_watermark_applied": watermark_applied,
-        "audit_hash": ev_hash,
-    }
-
-
-@app.post("/api/v1/deals/{deal_id}/comments")
-def add_comment(
-    deal_id: str,
-    req: CommentReq,
-    x_actor_id: str = Header("maker_dcm_01"),
-    x_actor_role: str = Header("MAKER"),
-) -> Dict[str, Any]:
-    conn = get_conn()
-    cid = f"CMT-{uuid.uuid4().hex[:8].upper()}"
-    now_ts = utc_now_iso()
-    conn.execute(
-        "INSERT INTO reviewer_comments VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (cid, deal_id, req.target_type, req.target_id, x_actor_id, x_actor_role.upper(), req.body, now_ts),
-    )
-    st = ensure_deal(conn, deal_id)
-    ev_hash = append_audit(conn, deal_id, st["current_version"], x_actor_id, "ADD_COMMENT", f"{req.target_type}:{req.target_id}", req.body[:80], "Threaded reviewer comment")
-    conn.close()
-    return {"comment_id": cid, "created_at": now_ts, "audit_hash": ev_hash}
-
-
-def compute_version_diff(conn, deal_id: str, base_ver: str, target_ver: str) -> Dict[str, Any]:
-    base_metrics = {
-        r["metric_code"]: dict(r)
-        for r in conn.execute(
-            "SELECT metric_code, metric_name, display_value FROM calculated_metrics WHERE deal_id=? AND version=?",
-            (deal_id, base_ver),
-        ).fetchall()
-    }
-    target_metrics = {
-        r["metric_code"]: dict(r)
-        for r in conn.execute(
-            "SELECT metric_code, metric_name, display_value FROM calculated_metrics WHERE deal_id=? AND version=?",
-            (deal_id, target_ver),
-        ).fetchall()
-    }
-    metrics_changed: List[Dict[str, Any]] = []
-    for code in sorted(set(base_metrics) | set(target_metrics)):
-        b_val = base_metrics.get(code, {}).get("display_value")
-        t_val = target_metrics.get(code, {}).get("display_value")
-        if b_val != t_val:
-            metrics_changed.append({
-                "metric_code": code,
-                "metric_name": (target_metrics.get(code) or base_metrics.get(code) or {}).get("metric_name", code),
-                "before": b_val,
-                "after": t_val,
-            })
-
-    base_comp = {
-        r["rule_id"]: dict(r)
-        for r in conn.execute(
-            "SELECT rule_id, rule_name, status, actual_value FROM compliance_tests WHERE deal_id=? AND version=?",
-            (deal_id, base_ver),
-        ).fetchall()
-    }
-    target_comp = {
-        r["rule_id"]: dict(r)
-        for r in conn.execute(
-            "SELECT rule_id, rule_name, status, actual_value FROM compliance_tests WHERE deal_id=? AND version=?",
-            (deal_id, target_ver),
-        ).fetchall()
-    }
-    compliance_changed: List[Dict[str, Any]] = []
-    for rid in sorted(set(base_comp) | set(target_comp)):
-        b_st = base_comp.get(rid, {}).get("status")
-        t_st = target_comp.get(rid, {}).get("status")
-        b_act = base_comp.get(rid, {}).get("actual_value")
-        t_act = target_comp.get(rid, {}).get("actual_value")
-        if b_st != t_st or b_act != t_act:
-            compliance_changed.append({
-                "rule_id": rid,
-                "rule_name": (target_comp.get(rid) or base_comp.get(rid) or {}).get("rule_name", rid),
-                "before": f"{b_st} ({b_act})",
-                "after": f"{t_st} ({t_act})",
-            })
-
-    base_exc = {
-        r["exception_id"].split("@")[0]: dict(r)
-        for r in conn.execute(
-            "SELECT exception_id, severity, adjudication_status FROM exceptions WHERE deal_id=? AND version=?",
-            (deal_id, base_ver),
-        ).fetchall()
-    }
-    target_exc = {
-        r["exception_id"].split("@")[0]: dict(r)
-        for r in conn.execute(
-            "SELECT exception_id, severity, adjudication_status FROM exceptions WHERE deal_id=? AND version=?",
-            (deal_id, target_ver),
-        ).fetchall()
-    }
-    exceptions_changed: List[Dict[str, Any]] = []
-    for eid in sorted(set(base_exc) | set(target_exc)):
-        b_st = base_exc.get(eid, {}).get("adjudication_status")
-        t_st = target_exc.get(eid, {}).get("adjudication_status")
-        if b_st != t_st:
-            exceptions_changed.append({
-                "exception_id": eid,
-                "before": b_st,
-                "after": t_st,
-            })
-
-    return {
-        "base_version": base_ver,
-        "target_version": target_ver,
-        "metrics_changed": metrics_changed,
-        "compliance_changed": compliance_changed,
-        "exceptions_changed": exceptions_changed,
-    }
-
-
-@app.post("/api/v1/deals/{deal_id}/overrides")
-def add_field_override(
-    deal_id: str,
-    req: FieldOverrideReq,
-    x_actor_id: str = Header("maker_dcm_01"),
-) -> Dict[str, Any]:
-    conn = get_conn()
-    st = conn.execute("SELECT * FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
-    if not st:
-        conn.close()
-        raise HTTPException(status_code=404, detail="Deal not found")
-
-    target_ver = req.version or next_minor_version(st["current_version"])
-    orig_row = conn.execute(
-        "SELECT raw_value FROM extracted_fields WHERE deal_id=? AND field_name=? AND period=? ORDER BY created_at DESC LIMIT 1",
-        (deal_id, req.field_name, req.period),
-    ).fetchone()
-    original_val = orig_row["raw_value"] if orig_row else "MISSING_INPUT"
-
-    ov_id = f"OV-{uuid.uuid4().hex[:8].upper()}"
-    conn.execute(
-        """
-        INSERT INTO field_overrides
-            (override_id, deal_id, version, field_name, period, original_value, override_value, unit, reviewer_id, reason, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            ov_id, deal_id, target_ver, req.field_name, req.period,
-            original_val, req.override_value, req.unit, x_actor_id, req.reason, utc_now_iso(),
-        ),
-    )
-    ev_hash = append_audit(
-        conn, deal_id, target_ver, x_actor_id, "ADD_FIELD_OVERRIDE",
-        f"{req.field_name}:{req.period}", req.override_value, req.reason,
-    )
-    conn.close()
-    return {
-        "override_id": ov_id,
-        "deal_id": deal_id,
-        "target_version": target_ver,
-        "field_name": req.field_name,
-        "period": req.period,
-        "override_value": req.override_value,
-        "audit_hash": ev_hash,
-    }
-
-
-@app.post("/api/v1/deals/{deal_id}/regenerate")
-def regenerate_version(deal_id: str, req: RegenerateReq, x_actor_id: str = Header("maker_dcm_01")) -> Dict[str, Any]:
-    conn = get_conn()
-    st = conn.execute("SELECT * FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
-    if not st:
-        conn.close()
-        raise HTTPException(status_code=404, detail="Deal not found")
-    old_ver = st["current_version"]
-    new_ver = next_minor_version(old_ver)
-    now_ts = utc_now_iso()
-
-    conn.execute(
-        "UPDATE deal_state SET current_version=?, approval_status='MAKER_SUBMITTED', maker_id=?, checker_id=NULL, updated_at=? WHERE deal_id=?",
-        (new_ver, x_actor_id, now_ts, deal_id),
-    )
-    conn.commit()
-    conn.close()
-
-    p2 = run_phase2(deal_id=deal_id, version=new_ver, actor_id=x_actor_id, verbose=False)
-    p3 = run_phase3(
-        deal_id=deal_id,
-        version=new_ver,
-        actor_id=x_actor_id,
-        use_llm=req.use_llm,
-        verbose=False,
-        skip_ocr=True,
-        reuse_narratives=True,
-    )
-
-    conn = get_conn()
-    diff_obj = compute_version_diff(conn, deal_id, old_ver, new_ver)
-    slug = deal_id.replace("-", "_")
-    prefix = "Tonbo" if deal_id == "TONBO-2026" else deal_id
-    record_version_snapshot(
-        conn,
-        deal_id=deal_id,
-        version=new_ver,
-        parent_version=old_ver,
-        created_by=x_actor_id,
-        reason=req.reason,
-        parity_summary=f"{p2['parity_passed']}/{p2['parity_total']}",
-        overall_policy=p2["overall_policy"],
-        diff_obj=diff_obj,
-        artifacts_obj={
-            "excel": f"{prefix}_IPO_Working_{new_ver}.xlsx",
-            "ic_note": f"{prefix}_IC_Note_{new_ver}.docx",
-            "ic_note_pdf": Path(p3["pdf_path"]).name if p3.get("pdf_path") else "",
-            "exception_xlsx": f"{slug}_Exception_Report_{new_ver}.xlsx",
-            "exception_csv": f"{slug}_Exception_Report_{new_ver}.csv",
-        },
-    )
-    ev_hash = append_audit(conn, deal_id, new_ver, x_actor_id, "REGENERATE_ADDITIVE", deal_id, f"{old_ver} -> {new_ver}", req.reason)
-    conn.close()
-    return {
-        "deal_id": deal_id,
-        "previous_version": old_ver,
-        "new_version": new_ver,
-        "parity": f"{p2['parity_passed']}/{p2['parity_total']}",
-        "overall_policy": p2["overall_policy"],
-        "ic_note": p3["docx_path"],
-        "diff": diff_obj,
-        "audit_hash": ev_hash,
-    }
-
-
-@app.get("/api/v1/deals/{deal_id}/versions")
-def list_versions(deal_id: str) -> Dict[str, Any]:
-    conn = get_conn()
-    rows = [
-        dict(r)
-        for r in conn.execute(
-            "SELECT * FROM deal_versions WHERE deal_id=? ORDER BY created_at ASC",
-            (deal_id,),
-        ).fetchall()
-    ]
-    conn.close()
-    return {"deal_id": deal_id, "versions": rows}
-
-
-@app.get("/api/v1/deals/{deal_id}/diff")
-def get_version_diff(deal_id: str, base: str = "v1.0", target: Optional[str] = None) -> Dict[str, Any]:
-    conn = get_conn()
-    if not target:
-        st = conn.execute("SELECT current_version FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
-        target = st["current_version"] if st else "v1.0"
-    diff_obj = compute_version_diff(conn, deal_id, base, target)
-    conn.close()
-    return diff_obj
-
-
 @app.post("/api/v1/deals/{deal_id}/simulate-bid")
 def simulate_bid(
     deal_id: str,
     req: SimulateBidReq,
     x_actor_id: str = Header("maker_dcm_01"),
+    x_actor_role: str = Header("MAKER"),
 ) -> Dict[str, Any]:
+    _require_writable(x_actor_role)
     conn = get_conn()
     st = conn.execute("SELECT * FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
     if not st:
@@ -729,6 +590,398 @@ def simulate_bid(
     }
 
 
+@app.post("/api/v1/ocr/{item_id}/verify")
+def verify_ocr_item(
+    item_id: str,
+    req: OcrVerifyReq,
+    x_actor_id: str = Header("maker_dcm_01"),
+    x_actor_role: str = Header("MAKER"),
+) -> Dict[str, Any]:
+    _require_writable(x_actor_role)
+    conn = get_conn()
+    row = conn.execute("SELECT * FROM ocr_review_items WHERE item_id=?", (item_id,)).fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="OCR item not found")
+
+    new_status = "HUMAN_VERIFIED" if req.action.upper() == "CONFIRM" else "REJECTED_REENTERED"
+    now_ts = utc_now_iso()
+    conn.execute(
+        """
+        UPDATE ocr_review_items
+        SET extracted_value=?, clause_anchor=?, validation_status=?, reviewer_id=?, reviewer_reason=?, updated_at=?
+        WHERE item_id=?
+        """,
+        (req.confirmed_value, req.clause_anchor, new_status, x_actor_id, req.reason, now_ts, item_id),
+    )
+
+    override_recorded = False
+    if item_id.startswith("RHP-") and "|" in row["clause_anchor"]:
+        parts = [p.strip() for p in row["clause_anchor"].split("|")]
+        if len(parts) >= 2:
+            field_name, period = parts[0], parts[1]
+            conn.execute(
+                "UPDATE extracted_fields SET validation_status='HUMAN_VERIFIED' WHERE deal_id=? AND field_name=? AND period=?",
+                (row["deal_id"], field_name, period),
+            )
+            if req.confirmed_value.strip() != str(row["extracted_value"]).strip() or new_status == "REJECTED_REENTERED":
+                ef = conn.execute(
+                    "SELECT raw_value, unit FROM extracted_fields WHERE deal_id=? AND field_name=? AND period=? LIMIT 1",
+                    (row["deal_id"], field_name, period),
+                ).fetchone()
+                orig_val = ef["raw_value"] if ef else row["extracted_value"]
+                unit = ef["unit"] if ef else "INR_Mn"
+                conn.execute(
+                    """
+                    INSERT INTO field_overrides
+                        (override_id, deal_id, version, field_name, period, original_value, override_value, unit, reviewer_id, reason, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        f"OVR-{uuid.uuid4().hex[:8].upper()}", row["deal_id"], next_minor_version(row["version"]),
+                        field_name, period, orig_val, req.confirmed_value.strip(), unit,
+                        x_actor_id, req.reason, now_ts,
+                    ),
+                )
+                override_recorded = True
+
+    ev_hash = append_audit(
+        conn, row["deal_id"], row["version"], x_actor_id,
+        "OCR_VERIFY", item_id, req.confirmed_value,
+        f"{req.reason} (override={override_recorded})",
+    )
+    conn.close()
+    return {
+        "item_id": item_id,
+        "validation_status": new_status,
+        "override_recorded": override_recorded,
+        "audit_hash": ev_hash,
+    }
+
+
+@app.post("/api/v1/exceptions/{exception_id}/resolve")
+def resolve_exception(
+    exception_id: str,
+    req: ExceptionResolveReq,
+    x_actor_id: str = Header("maker_dcm_01"),
+    x_actor_role: str = Header("MAKER"),
+) -> Dict[str, Any]:
+    _require_writable(x_actor_role)
+    conn = get_conn()
+    row = conn.execute("SELECT * FROM exceptions WHERE exception_id=? ORDER BY version DESC LIMIT 1", (exception_id,)).fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Exception not found")
+
+    now_ts = utc_now_iso()
+    conn.execute(
+        """
+        UPDATE exceptions
+        SET selected_value=?, adjudication_status='RESOLVED', reviewer_id=?, rationale=?, resolved_at=?
+        WHERE exception_id=? AND version=?
+        """,
+        (f"{req.selected_value} ({req.selected_source})", x_actor_id, req.rationale, now_ts, exception_id, row["version"]),
+    )
+
+    watermark_applied = False
+    if row["category"] == "STALE_SNAPSHOT":
+        choice = req.selected_value.upper()
+        if "WATERMARK" in choice or "PROCEED" in choice:
+            note = f"STALE MARKET DATA WATERMARK — Approved by {x_actor_id} ({now_ts[:10]}): {req.rationale}"
+            conn.execute(
+                "UPDATE deal_state SET stale_watermark=1, stale_watermark_note=?, updated_at=? WHERE deal_id=?",
+                (note, now_ts, row["deal_id"]),
+            )
+            append_audit(conn, row["deal_id"], row["version"], x_actor_id, "STALE_WATERMARK_APPLIED", exception_id, "WATERMARK=ON", req.rationale)
+            watermark_applied = True
+        elif "EXCLUDE" in choice:
+            base_id = exception_id.split("@")[0]
+            stale_doc_id = base_id.replace("EX-STALE-", "", 1)
+            conn.execute(
+                "UPDATE documents SET primary_evidence_allowed=0 WHERE deal_id=? AND doc_id=?",
+                (row["deal_id"], stale_doc_id),
+            )
+            append_audit(conn, row["deal_id"], row["version"], x_actor_id, "STALE_DOC_EXCLUDED", stale_doc_id, "primary_evidence_allowed=0", req.rationale)
+
+    ev_hash = append_audit(conn, row["deal_id"], row["version"], x_actor_id, "RESOLVE_EXCEPTION", exception_id, req.selected_value, req.rationale)
+    conn.close()
+    return {
+        "exception_id": exception_id,
+        "adjudication_status": "RESOLVED",
+        "original_source_preserved": True,
+        "stale_watermark_applied": watermark_applied,
+        "audit_hash": ev_hash,
+    }
+
+
+@app.post("/api/v1/deals/{deal_id}/comments")
+def add_comment(
+    deal_id: str,
+    req: CommentReq,
+    x_actor_id: str = Header("maker_dcm_01"),
+    x_actor_role: str = Header("MAKER"),
+) -> Dict[str, Any]:
+    role = _require_writable(x_actor_role)
+    conn = get_conn()
+    cid = f"CMT-{uuid.uuid4().hex[:8].upper()}"
+    now_ts = utc_now_iso()
+    conn.execute(
+        "INSERT INTO reviewer_comments VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (cid, deal_id, req.target_type, req.target_id, x_actor_id, role, req.body, now_ts),
+    )
+    st = ensure_deal(conn, deal_id)
+    ev_hash = append_audit(conn, deal_id, st["current_version"], x_actor_id, "ADD_COMMENT", f"{req.target_type}:{req.target_id}", req.body[:80], "Threaded reviewer comment")
+    conn.close()
+    return {"comment_id": cid, "created_at": now_ts, "audit_hash": ev_hash}
+
+
+@app.post("/api/v1/deals/{deal_id}/ic-sections/{section_id}/review")
+def review_ic_section(
+    deal_id: str,
+    section_id: str,
+    req: IcSectionReviewReq,
+    x_actor_id: str = Header("maker_dcm_01"),
+    x_actor_role: str = Header("MAKER"),
+) -> Dict[str, Any]:
+    role = _require_writable(x_actor_role)
+    status = req.reviewer_status.strip().upper()
+    if status not in ("APPROVED", "NEEDS_REVISION", "PENDING"):
+        raise HTTPException(status_code=400, detail="reviewer_status must be APPROVED, NEEDS_REVISION, or PENDING")
+
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT * FROM ic_note_sections WHERE deal_id=? AND section_id=?",
+        (deal_id, section_id),
+    ).fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="IC Note section not found")
+    if int(row["section_number"]) == 10:
+        conn.close()
+        raise HTTPException(status_code=400, detail="Section 10 (Human Decision Fields) must remain BLANK_FOR_HUMAN and is locked at final IC sign-off.")
+
+    conn.execute(
+        "UPDATE ic_note_sections SET reviewer_status=? WHERE deal_id=? AND section_id=?",
+        (status, deal_id, section_id),
+    )
+    ev_hash = append_audit(
+        conn, deal_id, row["version"], x_actor_id, "REVIEW_IC_SECTION", section_id,
+        f"{status} ({role})", req.note or f"Section {row['section_number']} marked {status}",
+    )
+    conn.close()
+    return {"section_id": section_id, "reviewer_status": status, "audit_hash": ev_hash}
+
+
+@app.post("/api/v1/deals/{deal_id}/overrides")
+def add_field_override(
+    deal_id: str,
+    req: FieldOverrideReq,
+    x_actor_id: str = Header("maker_dcm_01"),
+    x_actor_role: str = Header("MAKER"),
+) -> Dict[str, Any]:
+    _require_writable(x_actor_role)
+    if not req.reason.strip():
+        raise HTTPException(status_code=400, detail="Mandatory reason required for field override.")
+    conn = get_conn()
+    st = conn.execute("SELECT * FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
+    if not st:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Deal not found")
+
+    target_ver = next_minor_version(st["current_version"])
+    fname = req.field_name.strip().upper()
+    period = req.period.strip().upper()
+    orig = conn.execute(
+        "SELECT raw_value, unit FROM extracted_fields WHERE deal_id=? AND field_name=? AND period=? ORDER BY created_at DESC LIMIT 1",
+        (deal_id, fname, period),
+    ).fetchone()
+    orig_val = orig["raw_value"] if orig else None
+    unit = req.unit or (orig["unit"] if orig else "INR")
+    oid = f"OVR-{uuid.uuid4().hex[:8].upper()}"
+    now_ts = utc_now_iso()
+
+    conn.execute(
+        """
+        INSERT INTO field_overrides
+            (override_id, deal_id, version, field_name, period, original_value, override_value, unit, reviewer_id, reason, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (oid, deal_id, target_ver, fname, period, orig_val, req.override_value.strip(), unit, x_actor_id, req.reason.strip(), now_ts),
+    )
+    ev_hash = append_audit(
+        conn, deal_id, target_ver, x_actor_id, "FIELD_OVERRIDE", f"{fname}:{period}",
+        f"{orig_val or 'MISSING'} -> {req.override_value.strip()} {unit}", req.reason.strip(),
+    )
+    conn.close()
+    return {
+        "override_id": oid,
+        "deal_id": deal_id,
+        "applies_to_version": target_ver,
+        "field_name": fname,
+        "period": period,
+        "original_value": orig_val,
+        "override_value": req.override_value.strip(),
+        "original_source_preserved": True,
+        "audit_hash": ev_hash,
+    }
+
+
+def compute_version_diff(conn, deal_id: str, from_ver: str, to_ver: str) -> Dict[str, Any]:
+    m_old = {r["metric_code"]: dict(r) for r in conn.execute("SELECT * FROM calculated_metrics WHERE deal_id=? AND version=?", (deal_id, from_ver))}
+    m_new = {r["metric_code"]: dict(r) for r in conn.execute("SELECT * FROM calculated_metrics WHERE deal_id=? AND version=?", (deal_id, to_ver))}
+    metrics_changed = []
+    for code in sorted(set(m_old) | set(m_new)):
+        a, b = m_old.get(code), m_new.get(code)
+        if not a or not b or a["display_value"] != b["display_value"] or a["exception_status"] != b["exception_status"]:
+            metrics_changed.append({
+                "metric_code": code,
+                "metric_name": (b or a)["metric_name"],
+                "before": a["display_value"] if a else None,
+                "after": b["display_value"] if b else None,
+                "status_before": a["exception_status"] if a else None,
+                "status_after": b["exception_status"] if b else None,
+            })
+
+    c_old = {r["rule_id"]: dict(r) for r in conn.execute("SELECT * FROM compliance_tests WHERE deal_id=? AND version=?", (deal_id, from_ver))}
+    c_new = {r["rule_id"]: dict(r) for r in conn.execute("SELECT * FROM compliance_tests WHERE deal_id=? AND version=?", (deal_id, to_ver))}
+    compliance_changed = []
+    for rid in sorted(set(c_old) | set(c_new)):
+        a, b = c_old.get(rid), c_new.get(rid)
+        if not a or not b or a["status"] != b["status"] or a["actual_value"] != b["actual_value"]:
+            compliance_changed.append({
+                "rule_id": rid,
+                "rule_name": (b or a)["rule_name"],
+                "status_before": a["status"] if a else None,
+                "status_after": b["status"] if b else None,
+                "actual_before": a["actual_value"] if a else None,
+                "actual_after": b["actual_value"] if b else None,
+            })
+
+    e_old = {r["exception_id"].split("@")[0]: dict(r) for r in conn.execute("SELECT * FROM exceptions WHERE deal_id=? AND version=?", (deal_id, from_ver))}
+    e_new = {r["exception_id"].split("@")[0]: dict(r) for r in conn.execute("SELECT * FROM exceptions WHERE deal_id=? AND version=?", (deal_id, to_ver))}
+    exceptions_changed = []
+    for bid in sorted(set(e_old) | set(e_new)):
+        a, b = e_old.get(bid), e_new.get(bid)
+        if not a:
+            exceptions_changed.append({"base_id": bid, "change": "ADDED", "before": None, "after": b["adjudication_status"]})
+        elif not b:
+            exceptions_changed.append({"base_id": bid, "change": "CLEARED", "before": a["adjudication_status"], "after": "CLEARED"})
+        elif a["adjudication_status"] != b["adjudication_status"] or a["selected_value"] != b["selected_value"]:
+            exceptions_changed.append({"base_id": bid, "change": "UPDATED", "before": a["adjudication_status"], "after": b["adjudication_status"]})
+
+    to_vt = version_tuple(to_ver)
+    overrides = [
+        dict(r)
+        for r in conn.execute("SELECT * FROM field_overrides WHERE deal_id=? ORDER BY created_at ASC", (deal_id,))
+        if version_tuple(r["version"]) <= to_vt
+    ]
+    return {
+        "from_version": from_ver,
+        "to_version": to_ver,
+        "metrics_changed": metrics_changed,
+        "compliance_changed": compliance_changed,
+        "exceptions_changed": exceptions_changed,
+        "overrides_applied": overrides,
+    }
+
+
+@app.post("/api/v1/deals/{deal_id}/regenerate")
+def regenerate_version(
+    deal_id: str,
+    req: RegenerateReq,
+    x_actor_id: str = Header("maker_dcm_01"),
+    x_actor_role: str = Header("MAKER"),
+) -> Dict[str, Any]:
+    _require_writable(x_actor_role)
+    conn = get_conn()
+    st = conn.execute("SELECT * FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
+    if not st:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Deal not found")
+    old_ver = st["current_version"]
+    new_ver = next_minor_version(old_ver)
+    conn.close()
+
+    p2 = run_phase2(deal_id=deal_id, version=new_ver, actor_id=x_actor_id, verbose=False)
+    p3 = run_phase3(
+        deal_id=deal_id,
+        version=new_ver,
+        actor_id=x_actor_id,
+        use_llm=req.use_llm,
+        skip_ocr=True,
+        reuse_narratives=True,
+        verbose=False,
+    )
+
+    conn = get_conn()
+    diff = compute_version_diff(conn, deal_id, old_ver, new_ver)
+    parity_str = f"{p2['parity_passed']}/{p2['parity_total']}"
+    artifacts_map = {
+        "excel": Path(p2["xlsx_path"]).name,
+        "ic_note": Path(p3["docx_path"]).name,
+        "ic_note_pdf": Path(p3["pdf_path"]).name if p3.get("pdf_path") else "",
+        "exceptions_xlsx": Path(p2["exception_report"]["xlsx_path"]).name,
+        "exceptions_csv": Path(p2["exception_report"]["csv_path"]).name,
+    }
+    record_version_snapshot(
+        conn=conn,
+        deal_id=deal_id,
+        version=new_ver,
+        parent_version=old_ver,
+        created_by=x_actor_id,
+        reason=req.reason,
+        parity_summary=parity_str,
+        overall_policy=p2["overall_policy"],
+        diff_obj=diff,
+        artifacts_obj=artifacts_map,
+    )
+    conn.execute(
+        "UPDATE deal_state SET current_version=?, overall_policy_status=?, approval_status='MAKER_SUBMITTED', maker_id=?, checker_id=NULL, updated_at=? WHERE deal_id=?",
+        (new_ver, p2["overall_policy"], x_actor_id, utc_now_iso(), deal_id),
+    )
+    ev_hash = append_audit(
+        conn, deal_id, new_ver, x_actor_id, "REGENERATE_ADDITIVE", deal_id,
+        f"{old_ver} -> {new_ver} | Parity {parity_str} | Policy={p2['overall_policy']} | "
+        f"MetricsChanged={len(diff['metrics_changed'])}, ExcChanged={len(diff['exceptions_changed'])}",
+        req.reason,
+    )
+    conn.close()
+    return {
+        "deal_id": deal_id,
+        "previous_version": old_ver,
+        "new_version": new_ver,
+        "parity": parity_str,
+        "overall_policy": p2["overall_policy"],
+        "diff": diff,
+        "artifacts": artifacts_map,
+        "audit_hash": ev_hash,
+    }
+
+
+@app.get("/api/v1/deals/{deal_id}/versions")
+def list_deal_versions(deal_id: str) -> Dict[str, Any]:
+    conn = get_conn()
+    rows = [dict(r) for r in conn.execute("SELECT * FROM deal_versions WHERE deal_id=? ORDER BY created_at DESC", (deal_id,))]
+    conn.close()
+    for r in rows:
+        r["diff"] = json.loads(r["diff_json"]) if r.get("diff_json") else {}
+        r["artifacts"] = json.loads(r["artifacts_json"]) if r.get("artifacts_json") else {}
+    return {"deal_id": deal_id, "versions": rows}
+
+
+@app.get("/api/v1/deals/{deal_id}/diff")
+def get_deal_diff(deal_id: str, from_ver: str = "v1.0", to_ver: Optional[str] = None) -> Dict[str, Any]:
+    conn = get_conn()
+    st = conn.execute("SELECT current_version FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
+    if not st:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Deal not found")
+    target = to_ver or st["current_version"]
+    diff = compute_version_diff(conn, deal_id, from_ver, target)
+    conn.close()
+    return diff
+
+
 @app.post("/api/v1/deals/{deal_id}/approve")
 def checker_approve(
     deal_id: str,
@@ -736,12 +989,13 @@ def checker_approve(
     x_actor_id: str = Header("checker_dcm_02"),
     x_actor_role: str = Header("CHECKER"),
 ) -> Dict[str, Any]:
+    role = _require_writable(x_actor_role)
     conn = get_conn()
     st = conn.execute("SELECT * FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
     if not st:
         conn.close()
         raise HTTPException(status_code=404, detail="Deal not found")
-    if x_actor_role.upper() != "CHECKER":
+    if role != "CHECKER":
         conn.close()
         raise HTTPException(status_code=403, detail="Only a CHECKER role can lock final approval.")
     if st["maker_id"] and x_actor_id == st["maker_id"]:
@@ -760,40 +1014,6 @@ def checker_approve(
     return {"deal_id": deal_id, "version": st["current_version"], "approval_status": "CHECKER_APPROVED", "checker_id": x_actor_id, "audit_hash": ev_hash}
 
 
-class ProfileUpdateReq(BaseModel):
-    profile: str  # MAINBOARD or SME
-
-
-@app.get("/api/v1/profiles")
-def get_profiles() -> Dict[str, Any]:
-    prof_path = CONFIG_DIR / "profiles.yaml"
-    if not prof_path.exists():
-        return {"profiles": {}}
-    return yaml.safe_load(prof_path.read_text(encoding="utf-8")) or {"profiles": {}}
-
-
-@app.post("/api/v1/deals/{deal_id}/profile")
-def update_deal_profile(
-    deal_id: str,
-    req: ProfileUpdateReq,
-    x_actor_id: str = Header("maker_dcm_01"),
-) -> Dict[str, Any]:
-    prof = req.profile.strip().upper()
-    if prof not in ("MAINBOARD", "SME"):
-        raise HTTPException(status_code=400, detail="profile must be MAINBOARD or SME")
-    conn = get_conn()
-    st = conn.execute("SELECT * FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
-    if not st:
-        conn.close()
-        raise HTTPException(status_code=404, detail="Deal not found")
-    conn.execute("UPDATE deal_state SET profile=?, updated_at=? WHERE deal_id=?", (prof, utc_now_iso(), deal_id))
-    conn.commit()
-    append_audit(conn, deal_id, st["current_version"], x_actor_id, "SET_PROFILE", deal_id, prof, f"Switched IPO profile to {prof}")
-    conn.close()
-    res = run_phase2(deal_id=deal_id, version=st["current_version"], actor_id=x_actor_id, verbose=False)
-    return {"deal_id": deal_id, "profile": prof, "overall_policy": res["overall_policy"], "parity": f"{res['parity_passed']}/{res['parity_total']}"}
-
-
 @app.get("/api/v1/deals/{deal_id}/download/{artifact}")
 def download_artifact(deal_id: str, artifact: str, version: Optional[str] = None) -> Any:
     conn = get_conn()
@@ -804,27 +1024,23 @@ def download_artifact(deal_id: str, artifact: str, version: Optional[str] = None
 
     if artifact == "excel":
         p = ARTIFACTS_DIR / f"{prefix}_IPO_Working_{ver}.xlsx"
-        if not p.exists() and version is None:
+        if not p.exists():
             p = ARTIFACTS_DIR / f"{prefix}_IPO_Working_v1.0.xlsx"
         conn.close()
-        if not p.exists():
-            raise HTTPException(status_code=404, detail=f"Artifact not found for {ver}")
         return FileResponse(p, filename=p.name)
 
     if artifact == "ic_note":
         p = ARTIFACTS_DIR / f"{prefix}_IC_Note_{ver}.docx"
-        if not p.exists() and version is None:
+        if not p.exists():
             p = ARTIFACTS_DIR / f"{prefix}_IC_Note_v1.0.docx"
         conn.close()
-        if not p.exists():
-            raise HTTPException(status_code=404, detail=f"Artifact not found for {ver}")
         return FileResponse(p, filename=p.name)
 
     if artifact == "ic_note_pdf":
         p_pdf = ARTIFACTS_DIR / f"{prefix}_IC_Note_{ver}.pdf"
         if not p_pdf.exists():
             p_docx = ARTIFACTS_DIR / f"{prefix}_IC_Note_{ver}.docx"
-            if not p_docx.exists() and version is None:
+            if not p_docx.exists():
                 p_docx = ARTIFACTS_DIR / f"{prefix}_IC_Note_v1.0.docx"
             if p_docx.exists():
                 converted = convert_docx_to_pdf(p_docx)
@@ -837,21 +1053,17 @@ def download_artifact(deal_id: str, artifact: str, version: Optional[str] = None
 
     if artifact == "exceptions":
         p = ARTIFACTS_DIR / f"{slug}_Exception_Report_{ver}.xlsx"
-        if not p.exists() and version is None:
-            p = ARTIFACTS_DIR / f"{slug}_Exception_Report_v1.0.xlsx"
-        conn.close()
         if not p.exists():
-            raise HTTPException(status_code=404, detail=f"Exception report not found for {ver}")
+            build_exception_report(conn, deal_id, ver, verbose=False)
+        conn.close()
         return FileResponse(p, filename=p.name)
 
     if artifact == "exceptions_csv":
         p = ARTIFACTS_DIR / f"{slug}_Exception_Report_{ver}.csv"
-        if not p.exists() and version is None:
-            p = ARTIFACTS_DIR / f"{slug}_Exception_Report_v1.0.csv"
-        conn.close()
         if not p.exists():
-            raise HTTPException(status_code=404, detail=f"Exception CSV not found for {ver}")
-        return FileResponse(p, filename=p.name, media_type="text/csv")
+            build_exception_report(conn, deal_id, ver, verbose=False)
+        conn.close()
+        return FileResponse(p, media_type="text/csv", filename=p.name)
 
     rows = [dict(r) for r in conn.execute("SELECT * FROM audit_events WHERE deal_id=? ORDER BY seq_no ASC", (deal_id,))]
     chain = verify_audit_chain(conn)

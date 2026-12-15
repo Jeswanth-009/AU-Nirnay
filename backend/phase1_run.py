@@ -185,7 +185,7 @@ def clean_decimal(raw: str) -> Optional[Decimal]:
         s = s[1:-1]
     else:
         # Strip trailing footnote markers like 117.74(1), 87.29*, 45.70^ without hurting negatives
-        s = re.sub(r"(?:\(\d+\)|[%*#^†]+)+$", "", s)
+        s = re.sub(r"(?:\(\d+\)|[%*#^†xX]+)+$", "", s)
     if not s:
         return None
     try:
@@ -727,7 +727,7 @@ def _parse_peers_from_pdfplumber_tables(
                 for c_i in range(ncols):
                     c0 = re.sub(r"\s+", " ", (row[c_i] if c_i < len(row) else "") or "").strip().lower()
                     c1 = re.sub(r"\s+", " ", (next_row[c_i] if (has_subhdr and c_i < len(next_row)) else "") or "").strip().lower()
-                    cl = f"{c0} {c1}".strip()
+                    cl = re.sub(r"\s*/\s*", "/", f"{c0} {c1}".strip())
                     if "name" in cl or "company" in cl:
                         col_map.setdefault("name", c_i)
                     elif "standalone" in cl or "consolidated" in cl or "basis" in cl:
