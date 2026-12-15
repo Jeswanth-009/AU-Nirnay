@@ -1,0 +1,456 @@
+from __future__ import annotations
+
+import sqlite3
+import sys
+import uuid
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Dict, Tuple
+
+import pytest
+from fastapi.testclient import TestClient
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import backend.api_server as api_mod
+import backend.chart_builder as chart_mod
+import backend.db as db_mod
+import backend.exception_report as exc_mod
+import backend.phase2_engine as p2_mod
+import backend.phase3_ocr_and_ic as p3_mod
+from backend.policy_engine import evaluate_policy_rules
+
+
+def _bind_isolated_env(mp: pytest.MonkeyPatch, tmp_dir: Path) -> Tuple[Path, Path]:
+    """Redirects SQLite DB and all artifact/crop/chart paths to an isolated temp workspace."""
+    tmp_db = tmp_dir / "test_au_nirnay.db"
+    tmp_art = tmp_dir / "artifacts"
+    tmp_crops = tmp_art / "crops"
+    tmp_charts = tmp_art / "charts"
+    tmp_uploads = tmp_dir / "uploads"
+    for d in (tmp_art, tmp_crops, tmp_charts, tmp_uploads):
+        d.mkdir(parents=True, exist_ok=True)
+
+    def _get_test_conn(db_path: Path | None = None) -> sqlite3.Connection:
+        conn = sqlite3.connect(db_path or tmp_db)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL;")
+        return conn
+
+    mp.setattr(db_mod, "DB_PATH", tmp_db)
+    mp.setattr(db_mod, "ARTIFACTS_DIR", tmp_art)
+    mp.setattr(db_mod, "CROPS_DIR", tmp_crops)
+    mp.setattr(db_mod, "UPLOAD_DIR", tmp_uploads)
+    mp.setattr(db_mod, "get_conn", _get_test_conn)
+
+    mp.setattr(p2_mod, "ARTIFACTS_DIR", tmp_art)
+    mp.setattr(p3_mod, "ARTIFACTS_DIR", tmp_art)
+    mp.setattr(p3_mod, "CROPS_DIR", tmp_crops)
+    mp.setattr(exc_mod, "ARTIFACTS_DIR", tmp_art)
+    mp.setattr(chart_mod, "CHARTS_DIR", tmp_charts)
+
+    mp.setattr(api_mod, "DB_PATH", tmp_db)
+    mp.setattr(api_mod, "ARTIFACTS_DIR", tmp_art)
+    mp.setattr(api_mod, "CROPS_DIR", tmp_crops)
+    mp.setattr(api_mod, "UPLOAD_DIR", tmp_uploads)
+    mp.setattr(api_mod, "get_conn", _get_test_conn)
+
+    return tmp_db, tmp_art
+
+
+def _seed_test_deal(conn: sqlite3.Connection, deal_id: str = "TEST-IPO-2026") -> None:
+    """Seeds realistic Tonbo-equivalent RHP + Anchor SQLite rows for fast, deterministic testing."""
+    now = db_mod.utc_now_iso()
+    db_mod.ensure_deal(conn, deal_id, issuer_name="Test Defence Systems Ltd.", as_of_date="2026-10-15", profile="MAINBOARD", version="v1.0")
+
+    for doc_id, fname, dtype, fdate, rank in [
+        (f"{deal_id}-DOC-01", "Test_RHP_10Oct2026.pdf", "RHP", "October 10, 2026", 1),
+        (f"{deal_id}-DOC-02", "Test_Anchor_14Oct2026.pdf", "ANCHOR_LETTER", "October 14, 2026", 3),
+    ]:
+        conn.execute(
+            """
+            INSERT INTO documents
+                (doc_id, deal_id, file_name, storage_uri, detected_type, filing_date, source_rank,
+                 confidentiality, sha256_checksum, is_scanned, page_count, ingestion_ts,
+                 retrieval_ts, version_date, source_owner, primary_evidence_allowed, license_flag)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'PUBLIC', ?, 0, 10, ?, ?, ?, 'FILING', 1, 'STANDARD')
+            """,
+            (doc_id, deal_id, fname, f"C:/tmp/{fname}", dtype, fdate, rank, "a" * 64, now, now, fdate),
+        )
+
+    rhp_doc = f"{deal_id}-DOC-01"
+    anc_doc = f"{deal_id}-DOC-02"
+
+    # (field_name, raw_value, unit, period, period_date, basis, doc_id, page)
+    seed_fields = [
+        ("POST_ISSUE_SHARES", "57282100", "SHARES", "AS_OF_OFFER", "2026-10-10", "OFFER_BASIS", rhp_doc, 111),
+        ("OFS_SHARES", "12174046", "SHARES", "AS_OF_OFFER", "2026-10-10", "OFFER_BASIS", rhp_doc, 1),
+        ("FRESH_ISSUE_SHARES", "0", "SHARES", "AS_OF_OFFER", "2026-10-10", "OFFER_BASIS", rhp_doc, 1),
+        ("FACE_VALUE", "2", "INR", "AS_OF_OFFER", "2026-10-10", "OFFER_BASIS", rhp_doc, 1),
+        ("CAP_PRICE", "700.00", "INR", "AS_OF_OFFER", "2026-10-14", "OFFER_BASIS", anc_doc, 1),
+        ("CREDIT_RATING", "BBB+/Stable", "RATING", "AS_OF_OFFER", "2026-10-10", "ISSUER_RATING", rhp_doc, 75),
+        ("PEER_DISCLOSURE_DATE", "2026-10-07", "DATE", "AS_OF_OFFER", "2026-10-07", "STATIC", rhp_doc, 145),
+        ("ORDER_BOOK", "2790.16", "INR_Mn", "FY26", "2026-03-31", "CONSOLIDATED", rhp_doc, 140),
+        ("REVENUE_FROM_OPS", "3626.48", "INR_Mn", "FY26", "2026-03-31", "CONSOLIDATED", rhp_doc, 334),
+        ("REVENUE_FROM_OPS", "4690.80", "INR_Mn", "FY25", "2025-03-31", "CONSOLIDATED", rhp_doc, 334),
+        ("REVENUE_FROM_OPS", "4281.89", "INR_Mn", "FY24", "2024-03-31", "STANDALONE", rhp_doc, 334),
+        ("OTHER_INCOME", "72.91", "INR_Mn", "FY26", "2026-03-31", "CONSOLIDATED", rhp_doc, 334),
+        ("TOTAL_INCOME", "3699.39", "INR_Mn", "FY26", "2026-03-31", "CONSOLIDATED", rhp_doc, 334),
+        ("COST_OF_MATERIALS", "1775.20", "INR_Mn", "FY26", "2026-03-31", "CONSOLIDATED", rhp_doc, 334),
+        ("FINANCE_COSTS", "106.16", "INR_Mn", "FY26", "2026-03-31", "CONSOLIDATED", rhp_doc, 334),
+        ("DEPRECIATION", "313.35", "INR_Mn", "FY26", "2026-03-31", "CONSOLIDATED", rhp_doc, 334),
+        ("RESTATED_PBT", "699.59", "INR_Mn", "FY26", "2026-03-31", "CONSOLIDATED", rhp_doc, 334),
+        ("RESTATED_PAT", "508.80", "INR_Mn", "FY26", "2026-03-31", "CONSOLIDATED", rhp_doc, 334),
+        ("RESTATED_PAT", "727.57", "INR_Mn", "FY25", "2025-03-31", "CONSOLIDATED", rhp_doc, 334),
+        ("RESTATED_PAT", "685.43", "INR_Mn", "FY24", "2024-03-31", "STANDALONE", rhp_doc, 334),
+        ("DILUTED_EPS", "8.88", "INR", "FY26", "2026-03-31", "CONSOLIDATED", rhp_doc, 335),
+        ("DILUTED_EPS", "-3.20", "INR", "Q1_FY27", "2026-06-30", "CONSOLIDATED", rhp_doc, 335),
+        ("TOTAL_EQUITY", "5531.59", "INR_Mn", "FY26", "2026-03-31", "CONSOLIDATED", rhp_doc, 332),
+        ("SHORT_TERM_BORROWINGS", "1160.64", "INR_Mn", "FY26", "2026-03-31", "CONSOLIDATED", rhp_doc, 333),
+        ("SHORT_TERM_BORROWINGS", "1297.20", "INR_Mn", "Q1_FY27", "2026-06-30", "CONSOLIDATED", rhp_doc, 333),
+        ("CASH_AND_BANK", "161.79", "INR_Mn", "FY26", "2026-03-31", "CONSOLIDATED", rhp_doc, 332),
+        ("OTHER_BANK_BALANCES", "224.53", "INR_Mn", "FY26", "2026-03-31", "CONSOLIDATED", rhp_doc, 332),
+        ("INVENTORIES", "2600.00", "INR_Mn", "FY26", "2026-03-31", "CONSOLIDATED", rhp_doc, 332),
+        ("TRADE_RECEIVABLES", "1800.00", "INR_Mn", "FY26", "2026-03-31", "CONSOLIDATED", rhp_doc, 332),
+        ("TRADE_PAYABLES", "362.00", "INR_Mn", "FY26", "2026-03-31", "CONSOLIDATED", rhp_doc, 333),
+        ("TOTAL_ASSETS", "7824.98", "INR_Mn", "FY26", "2026-03-31", "CONSOLIDATED", rhp_doc, 332),
+        ("TOTAL_LIABILITIES", "2293.39", "INR_Mn", "FY26", "2026-03-31", "CONSOLIDATED", rhp_doc, 333),
+        ("NET_OCF", "-632.16", "INR_Mn", "FY26", "2026-03-31", "CONSOLIDATED", rhp_doc, 336),
+        ("NET_ICF", "-322.65", "INR_Mn", "FY26", "2026-03-31", "CONSOLIDATED", rhp_doc, 336),
+        ("NET_FCF", "321.90", "INR_Mn", "FY26", "2026-03-31", "CONSOLIDATED", rhp_doc, 337),
+        ("NET_CASH_CHANGE", "-632.91", "INR_Mn", "FY26", "2026-03-31", "CONSOLIDATED", rhp_doc, 337),
+        ("ANCHOR_TOTAL_SHARES", "3648013", "SHARES", "AS_OF_OFFER", "2026-10-14", "OFFER_BASIS", anc_doc, 1),
+    ]
+
+    for fname, val, unit, per, pdt, basis, did, pg in seed_fields:
+        conn.execute(
+            """
+            INSERT INTO extracted_fields
+                (field_id, deal_id, version, field_name, raw_value, unit, period, period_date,
+                 basis, source_doc_id, printed_page, pdf_page, page_offset, section_ref,
+                 bbox_json, s_parser_agree, confidence, validation_status, created_at)
+            VALUES (?, ?, 'v1.0', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'Test Seed', NULL, 1.0, 1.0, 'VERIFIED', ?)
+            """,
+            (f"FLD-{uuid.uuid4().hex[:8].upper()}", deal_id, fname, val, unit, per, pdt, basis, did, str(pg), pg, now),
+        )
+
+    for cat, sno, inv, sh in [
+        ("ALL_ANCHOR_INVESTORS", 1, "SBI Mutual Fund", 2105565),
+        ("ALL_ANCHOR_INVESTORS", 2, "HDFC Life Insurance", 285810),
+        ("ALL_ANCHOR_INVESTORS", 3, "Nomura India Fund", 1256638),
+        ("DOMESTIC_MUTUAL_FUNDS", 1, "SBI Mutual Fund", 2105565),
+        ("DOMESTIC_LIFE_INSURERS", 1, "HDFC Life Insurance", 285810),
+    ]:
+        conn.execute(
+            """
+            INSERT INTO anchor_allocations
+                (alloc_id, deal_id, version, source_doc_id, category, sno, investor_name, shares, pdf_page, created_at)
+            VALUES (?, ?, 'v1.0', ?, ?, ?, ?, ?, 1, ?)
+            """,
+            (f"ANC-{uuid.uuid4().hex[:8].upper()}", deal_id, anc_doc, cat, sno, inv, sh, now),
+        )
+
+    # Seed 1 policy OCR item (NEEDS_REVIEW) so fast skip_ocr=True works without calling RapidOCR
+    conn.execute(
+        """
+        INSERT INTO ocr_review_items
+            (item_id, deal_id, version, source_file, pdf_page, clause_anchor,
+             extracted_text, extracted_value, s_ocr, s_agree, s_tie_out, confidence,
+             crop_png_path, validation_status, reviewer_id, reviewer_reason, updated_at)
+        VALUES (?, ?, 'v1.0', 'Policy_Scan.pdf', 1, 'POL-06 (Bank Holding)',
+                'Bank holding strictly below 1.00%', '< 1.00%', 0.97, 0.50, 0.0, 0.76,
+                'dummy.png', 'NEEDS_REVIEW', NULL, NULL, ?)
+        """,
+        (f"OCR-POL-06-{deal_id}", deal_id, now),
+    )
+    conn.commit()
+
+
+@pytest.fixture(scope="module")
+def compiled_v10(tmp_path_factory: pytest.TempPathFactory) -> Dict[str, Any]:
+    """Builds one isolated v1.0 deal with live Headless LibreOffice parity for TC-01..TC-05."""
+    mp = pytest.MonkeyPatch()
+    tmp_dir = tmp_path_factory.mktemp("au_nirnay_v10")
+    tmp_db, tmp_art = _bind_isolated_env(mp, tmp_dir)
+
+    conn = db_mod.init_all_tables()
+    deal_id = "TEST-IPO-2026"
+    _seed_test_deal(conn, deal_id)
+    conn.close()
+
+    res = p2_mod.run_phase2(deal_id=deal_id, version="v1.0", actor_id="pytest_bot", verbose=False)
+
+    conn = db_mod.get_conn()
+    metrics = {r["metric_code"]: dict(r) for r in conn.execute("SELECT * FROM calculated_metrics WHERE deal_id=? AND version='v1.0'", (deal_id,))}
+    exceptions = {r["exception_id"].split("@")[0]: dict(r) for r in conn.execute("SELECT * FROM exceptions WHERE deal_id=? AND version='v1.0'", (deal_id,))}
+    conn.close()
+
+    yield {"deal_id": deal_id, "res": res, "metrics": metrics, "exceptions": exceptions, "db_path": tmp_db, "art_dir": tmp_art}
+    mp.undo()
+
+
+@pytest.fixture()
+def isolated_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dict[str, Any]:
+    """Fresh isolated DB + artifacts workspace per test for mutating governance tests (TC-06..TC-10)."""
+    tmp_db, tmp_art = _bind_isolated_env(monkeypatch, tmp_path)
+    conn = db_mod.init_all_tables()
+    deal_id = "TEST-IPO-2026"
+    _seed_test_deal(conn, deal_id)
+    conn.close()
+    return {"deal_id": deal_id, "db_path": tmp_db, "art_dir": tmp_art}
+
+
+# ---------------------------------------------------------------------------
+# TC-01 .. TC-05: Math Guards & Headless LibreOffice Formula Parity
+# ---------------------------------------------------------------------------
+def test_tc01_period_mismatch_guard(compiled_v10: Dict[str, Any]) -> None:
+    """TC-01: Blocks 30-Jun Q1 stub debt from entering 31-Mar D/E."""
+    gt1 = compiled_v10["metrics"]["GT-01"]
+    assert gt1["display_value"] == "PERIOD_MISMATCH_BLOCKED"
+    assert gt1["libreoffice_value"] == "PERIOD_MISMATCH_BLOCKED"
+    assert gt1["parity_passed"] == 1
+    assert "EX-GUARD-PERIOD" in compiled_v10["exceptions"]
+    assert compiled_v10["exceptions"]["EX-GUARD-PERIOD"]["adjudication_status"] == "ENGINE_FIXED"
+
+
+def test_tc02_basis_mismatch_guard(compiled_v10: Dict[str, Any]) -> None:
+    """TC-02: Blocks mixed-basis 2-Yr CAGR across FY24 Standalone and FY26 Consolidated."""
+    gt2 = compiled_v10["metrics"]["GT-02"]
+    assert gt2["display_value"] == "BASIS_MISMATCH_BLOCKED"
+    assert gt2["libreoffice_value"] == "BASIS_MISMATCH_BLOCKED"
+    assert gt2["parity_passed"] == 1
+    assert "EX-GUARD-BASIS" in compiled_v10["exceptions"]
+    assert compiled_v10["exceptions"]["EX-GUARD-BASIS"]["adjudication_status"] == "ENGINE_FIXED"
+
+
+def test_tc03_negative_eps_masks_pe_to_nm(compiled_v10: Dict[str, Any]) -> None:
+    """TC-03: Negative Q1 FY27 EPS (-3.20) masks P/E strictly to 'NM'."""
+    m11 = compiled_v10["metrics"]["M-11"]
+    assert m11["display_value"] == "NM"
+    assert m11["libreoffice_value"] == "NM"
+    assert m11["exception_status"] == "NEG_DENOM_NM"
+    assert m11["parity_passed"] == 1
+    assert "EX-GUARD-NEGEPS" in compiled_v10["exceptions"]
+
+
+def test_tc04_disclosure_date_lag_guard(compiled_v10: Dict[str, Any]) -> None:
+    """TC-04: Flags 2026-10-07 peer prices lagging 2026-10-15 appraisal as-of date."""
+    gt3 = compiled_v10["metrics"]["GT-03"]
+    assert gt3["display_value"] == "DISCLOSURE_DATE_LAG"
+    assert gt3["libreoffice_value"] == "DISCLOSURE_DATE_LAG"
+    assert gt3["parity_passed"] == 1
+    assert "EX-GUARD-PEERLAG" in compiled_v10["exceptions"]
+    assert compiled_v10["exceptions"]["EX-GUARD-PEERLAG"]["adjudication_status"] == "OPEN"
+
+
+def test_tc05_headless_libreoffice_parity_all_formulas(compiled_v10: Dict[str, Any]) -> None:
+    """TC-05: 100% of Excel formulas match Python Decimal within |Delta| < 1e-6 under LibreOffice."""
+    res = compiled_v10["res"]
+    assert res["parity_total"] == 25
+    assert res["parity_passed"] == res["parity_total"]
+    for code, row in compiled_v10["metrics"].items():
+        assert row["parity_passed"] == 1, f"Parity failed on {code}: delta={row['parity_delta']}"
+        assert Decimal(row["parity_delta"]) < Decimal("1e-6")
+
+
+# ---------------------------------------------------------------------------
+# TC-06 .. TC-07: Fail-Closed Policy Engine & Stop-Loss Lock-In Conflict
+# ---------------------------------------------------------------------------
+def test_tc06_policy_fail_closed_and_unlock(isolated_workspace: Dict[str, Any]) -> None:
+    """TC-06: Policy stays BLOCKED without CME/verified policy, and unlocks to PASS when both are supplied."""
+    deal_id = isolated_workspace["deal_id"]
+    conn = db_mod.get_conn()
+    mctx = {
+        "cap_price": Decimal("700"), "mcap_cr": Decimal("4009.75"), "ex_anchor_ff": Decimal("0.1488"),
+        "offer_total_shares": Decimal("12174046"),
+        "pat_24": Decimal("68.54"), "pat_25": Decimal("72.76"), "pat_26": Decimal("50.88"),
+        "rating_s": "BBB+/Stable", "rating_cit": "RHP p.75",
+    }
+
+    # 1. Missing CME & unverified OCR policy -> BLOCKED
+    r_blocked = evaluate_policy_rules(
+        conn, deal_id, db_mod.CONFIG_DIR / "policy_rules.yaml", {},
+        {"profile": "MAINBOARD", "proposed_bid_cr": "25.00", "bid_route": "QIB_NON_ANCHOR", "stop_loss_waiver": 0},
+        mctx, [],
+    )
+    assert r_blocked["overall_policy"] == "BLOCKED"
+    assert r_blocked["cme_loaded"] is False
+    assert r_blocked["policy_verified"] is False
+
+    # 2. Verify OCR policy clause + supply live CME balances -> unlocks to PASS
+    conn.execute("UPDATE ocr_review_items SET validation_status='HUMAN_VERIFIED' WHERE deal_id=?", (deal_id,))
+    conn.commit()
+    live_cme = {
+        ("CME_TIER1_CAPITAL_CR", "AS_OF_CME"): {"raw_value": "15200.00"},
+        ("CME_AGGREGATE_EXPOSURE_CR", "AS_OF_CME"): {"raw_value": "1800.00"},
+        ("CME_DIRECT_EXPOSURE_CR", "AS_OF_CME"): {"raw_value": "650.00"},
+        ("CME_SECTOR_EXPOSURE_CR", "AS_OF_CME"): {"raw_value": "12.00"},
+        ("CME_ISSUER_EXISTING_CR", "AS_OF_CME"): {"raw_value": "0.00"},
+        ("CME_YTD_IPO_ALLOTMENT_CR", "AS_OF_CME"): {"raw_value": "45.00"},
+    }
+    r_pass = evaluate_policy_rules(
+        conn, deal_id, db_mod.CONFIG_DIR / "policy_rules.yaml", live_cme,
+        {"profile": "MAINBOARD", "proposed_bid_cr": "25.00", "bid_route": "QIB_NON_ANCHOR", "stop_loss_waiver": 0},
+        mctx, [],
+    )
+    conn.close()
+    assert r_pass["overall_policy"] == "PASS"
+    assert r_pass["cme_loaded"] is True
+    assert r_pass["policy_verified"] is True
+
+
+def test_tc07_stop_loss_anchor_lockin_conflict(isolated_workspace: Dict[str, Any]) -> None:
+    """TC-07: ANCHOR route triggers POL-11 LOCKIN_CONFLICT FAIL; QIB_NON_ANCHOR passes."""
+    deal_id = isolated_workspace["deal_id"]
+    conn = db_mod.get_conn()
+    conn.execute("UPDATE ocr_review_items SET validation_status='HUMAN_VERIFIED' WHERE deal_id=?", (deal_id,))
+    conn.commit()
+
+    live_cme = {
+        ("CME_TIER1_CAPITAL_CR", "AS_OF_CME"): {"raw_value": "15200.00"},
+        ("CME_AGGREGATE_EXPOSURE_CR", "AS_OF_CME"): {"raw_value": "1800.00"},
+        ("CME_DIRECT_EXPOSURE_CR", "AS_OF_CME"): {"raw_value": "650.00"},
+        ("CME_SECTOR_EXPOSURE_CR", "AS_OF_CME"): {"raw_value": "12.00"},
+        ("CME_ISSUER_EXISTING_CR", "AS_OF_CME"): {"raw_value": "0.00"},
+        ("CME_YTD_IPO_ALLOTMENT_CR", "AS_OF_CME"): {"raw_value": "45.00"},
+    }
+    mctx = {
+        "cap_price": Decimal("700"), "mcap_cr": Decimal("4009.75"), "ex_anchor_ff": Decimal("0.1488"),
+        "offer_total_shares": Decimal("12174046"),
+        "pat_24": Decimal("68.54"), "pat_25": Decimal("72.76"), "pat_26": Decimal("50.88"),
+        "rating_s": "BBB+/Stable", "rating_cit": "RHP p.75",
+    }
+
+    r_anchor = evaluate_policy_rules(
+        conn, deal_id, db_mod.CONFIG_DIR / "policy_rules.yaml", live_cme,
+        {"profile": "MAINBOARD", "proposed_bid_cr": "25.00", "bid_route": "ANCHOR", "stop_loss_waiver": 0},
+        mctx, [],
+    )
+    pol11_anchor = next(x for x in r_anchor["rows"] if x[0] == "POL-11")
+    assert r_anchor["overall_policy"] == "FAIL"
+    assert pol11_anchor[6] == "FAIL"
+    assert "LOCKIN_CONFLICT" in pol11_anchor[4]
+
+    r_qib = evaluate_policy_rules(
+        conn, deal_id, db_mod.CONFIG_DIR / "policy_rules.yaml", live_cme,
+        {"profile": "MAINBOARD", "proposed_bid_cr": "25.00", "bid_route": "QIB_NON_ANCHOR", "stop_loss_waiver": 0},
+        mctx, [],
+    )
+    pol11_qib = next(x for x in r_qib["rows"] if x[0] == "POL-11")
+    conn.close()
+    assert r_qib["overall_policy"] == "PASS"
+    assert pol11_qib[6] == "PASS"
+
+
+# ---------------------------------------------------------------------------
+# TC-08 .. TC-10: 4-Eyes Governance, Additive v1.1 Recompile & SHA-256 Tamper
+# ---------------------------------------------------------------------------
+def test_tc08_four_eyes_approval_lock(isolated_workspace: Dict[str, Any]) -> None:
+    """TC-08: 4-Eyes returns 409 when checker_id == maker_id, 403 for MAKER/AUDITOR, 200 for distinct CHECKER."""
+    deal_id = isolated_workspace["deal_id"]
+    client = TestClient(api_mod.app)
+
+    # Same actor as maker_id ('maker_dcm_01') attempting Checker sign-off -> 409 Conflict
+    r_same = client.post(
+        f"/api/v1/deals/{deal_id}/approve",
+        json={"approval_note": "Self-approval attempt"},
+        headers={"X-Actor-Id": "maker_dcm_01", "X-Actor-Role": "CHECKER"},
+    )
+    assert r_same.status_code == 409
+
+    # MAKER role attempting approval -> 403 Forbidden
+    r_maker = client.post(
+        f"/api/v1/deals/{deal_id}/approve",
+        json={"approval_note": "Maker approval attempt"},
+        headers={"X-Actor-Id": "maker_dcm_02", "X-Actor-Role": "MAKER"},
+    )
+    assert r_maker.status_code == 403
+
+    # AUDITOR_READONLY attempting approval -> 403 Forbidden
+    r_aud = client.post(
+        f"/api/v1/deals/{deal_id}/approve",
+        json={"approval_note": "Auditor attempt"},
+        headers={"X-Actor-Id": "auditor_ro_01", "X-Actor-Role": "AUDITOR_READONLY"},
+    )
+    assert r_aud.status_code == 403
+
+    # Distinct CHECKER -> 200 OK
+    r_ok = client.post(
+        f"/api/v1/deals/{deal_id}/approve",
+        json={"approval_note": "Independent Checker verified all gates"},
+        headers={"X-Actor-Id": "checker_dcm_02", "X-Actor-Role": "CHECKER"},
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["approval_status"] == "CHECKER_APPROVED"
+    assert r_ok.json()["checker_id"] == "checker_dcm_02"
+
+
+def test_tc09_additive_v11_regeneration_preserves_v10_immutability(isolated_workspace: Dict[str, Any]) -> None:
+    """TC-09: Additive v1.1 applies FLOOR_PRICE override + LibreOffice parity while keeping v1.0 untouched."""
+    deal_id = isolated_workspace["deal_id"]
+    art_dir = isolated_workspace["art_dir"]
+
+    p2_v10 = p2_mod.run_phase2(deal_id=deal_id, version="v1.0", actor_id="maker_dcm_01", verbose=False)
+    p3_v10 = p3_mod.run_phase3(deal_id=deal_id, version="v1.0", actor_id="maker_dcm_01", use_llm=False, skip_ocr=True, reuse_narratives=True, verbose=False)
+
+    v10_xlsx = Path(p2_v10["xlsx_path"])
+    v10_docx = Path(p3_v10["docx_path"])
+    xlsx_hash_before = db_mod.sha256_file(v10_xlsx)
+    docx_hash_before = db_mod.sha256_file(v10_docx)
+
+    client = TestClient(api_mod.app)
+    r_ov = client.post(
+        f"/api/v1/deals/{deal_id}/overrides",
+        json={"field_name": "FLOOR_PRICE", "period": "AS_OF_OFFER", "override_value": "665", "unit": "INR", "reason": "Price Band Ad"},
+        headers={"X-Actor-Id": "maker_dcm_01", "X-Actor-Role": "MAKER"},
+    )
+    assert r_ov.status_code == 200
+    assert r_ov.json()["applies_to_version"] == "v1.1"
+
+    r_reg = client.post(
+        f"/api/v1/deals/{deal_id}/regenerate",
+        json={"reason": "Apply Floor Price 665 override", "use_llm": False},
+        headers={"X-Actor-Id": "maker_dcm_01", "X-Actor-Role": "MAKER"},
+    )
+    assert r_reg.status_code == 200
+    body = r_reg.json()
+    assert body["previous_version"] == "v1.0"
+    assert body["new_version"] == "v1.1"
+    assert body["parity"] == "25/25"
+
+    # Assert v1.0 raw artifacts are 100% byte-for-byte immutable
+    assert db_mod.sha256_file(v10_xlsx) == xlsx_hash_before
+    assert db_mod.sha256_file(v10_docx) == docx_hash_before
+
+    # Assert v1.1 applied FLOOR_PRICE=665 -> M-10 changed from MISSING_INPUT to 74.89x & cleared EX-MISS-FLOOR_PRICE
+    m10_delta = next((m for m in body["diff"]["metrics_changed"] if m["metric_code"] == "M-10"), None)
+    assert m10_delta is not None
+    assert m10_delta["before"] == "MISSING_INPUT"
+    assert m10_delta["after"] == "74.89x"
+    cleared_ids = [e["base_id"] for e in body["diff"]["exceptions_changed"] if e["change"] == "CLEARED"]
+    assert "EX-MISS-FLOOR_PRICE" in cleared_ids
+    assert (art_dir / body["artifacts"]["excel"]).exists()
+    assert (art_dir / body["artifacts"]["exceptions_xlsx"]).exists()
+
+
+def test_tc10_audit_chain_detects_single_byte_tamper(isolated_workspace: Dict[str, Any]) -> None:
+    """TC-10: Mutating 1 byte in SQLite audit_events causes verify_audit_chain() to return intact=False."""
+    deal_id = isolated_workspace["deal_id"]
+    conn = db_mod.get_conn()
+    db_mod.append_audit(conn, deal_id, "v1.0", "maker_dcm_01", "INGEST", "DOC-01", "RHP", "Initial ingest")
+    db_mod.append_audit(conn, deal_id, "v1.0", "maker_dcm_01", "COMPILE", "v1.0", "25/25", "Compiled workbook")
+
+    ok_before = db_mod.verify_audit_chain(conn)
+    assert ok_before["intact"] is True
+    assert ok_before["total"] >= 2
+
+    # Tamper 1 byte in seq_no=1 directly in SQLite
+    conn.execute("UPDATE audit_events SET after_value = after_value || '!' WHERE seq_no = 1")
+    conn.commit()
+
+    after_tamper = db_mod.verify_audit_chain(conn)
+    conn.close()
+    assert after_tamper["intact"] is False
+    assert after_tamper["broken_at"] == 0

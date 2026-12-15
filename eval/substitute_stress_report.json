@@ -1,0 +1,63 @@
+{
+  "evaluated_at_utc": "2026-12-15T09:39:02.262161+00:00",
+  "fixtures": {
+    "policy_pdf": "Synthetic_Scanned_Policy_Test.pdf",
+    "cme_pdf": "AU_SFB_Pillar3_CME_Substitute.pdf",
+    "price_band_pdf": "Tonbo_Scanned_PriceBand_Ad_Substitute.pdf",
+    "rating_pdf": "CRISIL_Rating_Rationale_Substitute.pdf",
+    "sample_pdf": "Prior_Sample_IC_Note_Template.pdf",
+    "stale_csv": "Public_Portal_Snapshot_Stale.csv"
+  },
+  "checks": {
+    "baseline_blocked": {
+      "passed": true,
+      "overall_policy": "BLOCKED",
+      "parity": "25/25"
+    },
+    "scanned_price_band_ocr": {
+      "passed": true,
+      "extracted_count": 4,
+      "ocr_crops": 2
+    },
+    "cme_pillar3_parse": {
+      "passed": true,
+      "extracted_count": 6,
+      "license_flag": "RESTRICTED_INTERNAL"
+    },
+    "rating_rationale_license": {
+      "passed": true,
+      "extracted_count": 1,
+      "license_flag": "RESTRICTED_LICENSE"
+    },
+    "sample_note_blocked": {
+      "passed": true,
+      "primary_evidence_allowed": false,
+      "extracted_count": 0
+    },
+    "policy_unlocked_to_pass": {
+      "passed": true,
+      "overall_policy": "PASS",
+      "m10_floor_pe": "74.89x",
+      "parity": "25/25"
+    },
+    "portal_conflict_and_stale_ttl": {
+      "passed": true,
+      "portal_conflict_detected": true,
+      "stale_exception_id": "EX-STALE-SUB-STALE@TONBO-SUB-2026-v1.0"
+    },
+    "stale_watermark_stamped": {
+      "passed": true,
+      "excel_03_peers_watermarked": true,
+      "word_ic_note_watermarked": true
+    },
+    "restricted_license_auditor_block": {
+      "passed": true,
+      "http_status": 403
+    },
+    "audit_chain_intact": {
+      "passed": true,
+      "events": 18
+    }
+  },
+  "all_passed": true
+}

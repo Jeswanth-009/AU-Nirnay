@@ -1,0 +1,639 @@
+{
+  "evaluated_at_utc": "2026-12-15T08:41:35.996262+00:00",
+  "dataset": "Tonbo Imaging India Ltd. \u2014 57-Field Verified Gold Benchmark",
+  "deal_id": "TONBO-2026",
+  "summary": {
+    "total_gold_fields": 57,
+    "extracted_present": 57,
+    "exact_value_matches": 56,
+    "citation_matches": 57,
+    "precision_pct": 98.25,
+    "recall_pct": 100.0,
+    "f1_pct": 99.12,
+    "exact_accuracy_pct": 98.25,
+    "citation_accuracy_pct": 100.0,
+    "rubric_target_95_passed": true
+  },
+  "by_category": {
+    "Offer & Structure": {
+      "total": 7,
+      "present": 7,
+      "exact": 7,
+      "citation": 7
+    },
+    "Anchor Book": {
+      "total": 8,
+      "present": 8,
+      "exact": 8,
+      "citation": 8
+    },
+    "Restated P&L": {
+      "total": 13,
+      "present": 13,
+      "exact": 13,
+      "citation": 13
+    },
+    "Restated Balance Sheet": {
+      "total": 7,
+      "present": 7,
+      "exact": 6,
+      "citation": 7
+    },
+    "Restated Cash Flow": {
+      "total": 17,
+      "present": 17,
+      "exact": 17,
+      "citation": 17
+    },
+    "Listed Peers": {
+      "total": 5,
+      "present": 5,
+      "exact": 5,
+      "citation": 5
+    }
+  },
+  "mismatches": [
+    {
+      "id": "G-31",
+      "category": "Restated Balance Sheet",
+      "key": "SHORT_TERM_BORROWINGS[Q1_FY27]",
+      "expected": "1297.20",
+      "actual": "1297.16",
+      "exact_match": false,
+      "citation_ok": true,
+      "citation": "RHP p.328 (PDF 333)"
+    }
+  ],
+  "details": [
+    {
+      "id": "G-01",
+      "category": "Offer & Structure",
+      "key": "FACE_VALUE[AS_OF_OFFER]",
+      "expected": "2",
+      "actual": "2",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.Cover (PDF 1)"
+    },
+    {
+      "id": "G-02",
+      "category": "Offer & Structure",
+      "key": "OFS_SHARES[AS_OF_OFFER]",
+      "expected": "12174046",
+      "actual": "12174046",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.Cover (PDF 1)"
+    },
+    {
+      "id": "G-03",
+      "category": "Offer & Structure",
+      "key": "FRESH_ISSUE_SHARES[AS_OF_OFFER]",
+      "expected": "0",
+      "actual": "0",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.Cover (PDF 1)"
+    },
+    {
+      "id": "G-04",
+      "category": "Offer & Structure",
+      "key": "POST_ISSUE_SHARES[AS_OF_OFFER]",
+      "expected": "57282100",
+      "actual": "57282100",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.106 (PDF 111)"
+    },
+    {
+      "id": "G-05",
+      "category": "Offer & Structure",
+      "key": "ORDER_BOOK[FY26]",
+      "expected": "2790.16",
+      "actual": "2790.16",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.144 (PDF 149)"
+    },
+    {
+      "id": "G-06",
+      "category": "Offer & Structure",
+      "key": "CREDIT_RATING[AS_OF_OFFER]",
+      "expected": "BBB+/Stable",
+      "actual": "BBB+/Stable",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.70 (PDF 75)"
+    },
+    {
+      "id": "G-07",
+      "category": "Offer & Structure",
+      "key": "PEER_DISCLOSURE_DATE[AS_OF_OFFER]",
+      "expected": "2026-10-07",
+      "actual": "2026-10-07",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.140 (PDF 145)"
+    },
+    {
+      "id": "G-08",
+      "category": "Anchor Book",
+      "key": "CAP_PRICE[AS_OF_OFFER]",
+      "expected": "700.00",
+      "actual": "700.00",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "ANCHOR_LETTER p.1 (PDF 1)"
+    },
+    {
+      "id": "G-09",
+      "category": "Anchor Book",
+      "key": "ANCHOR_TOTAL_SHARES[AS_OF_OFFER]",
+      "expected": "3648013",
+      "actual": "3648013",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "ANCHOR_LETTER p.1 (PDF 1)"
+    },
+    {
+      "id": "G-10",
+      "category": "Anchor Book",
+      "key": "ANCHOR_MF_SHARES[AS_OF_OFFER]",
+      "expected": "2105565",
+      "actual": "2105565",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "ANCHOR_LETTER p.1 (PDF 1)"
+    },
+    {
+      "id": "G-11",
+      "category": "Anchor Book",
+      "key": "ANCHOR_INSURER_SHARES[AS_OF_OFFER]",
+      "expected": "285810",
+      "actual": "285810",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "ANCHOR_LETTER p.1 (PDF 1)"
+    },
+    {
+      "id": "G-12",
+      "category": "Anchor Book",
+      "key": "ANCHOR_MF_PCT[AS_OF_OFFER]",
+      "expected": "57.72",
+      "actual": "57.72",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "ANCHOR_LETTER p.1 (PDF 1)"
+    },
+    {
+      "id": "G-13",
+      "category": "Anchor Book",
+      "key": "ANCHOR_INSURER_PCT[AS_OF_OFFER]",
+      "expected": "7.83",
+      "actual": "7.83",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "ANCHOR_LETTER p.1 (PDF 1)"
+    },
+    {
+      "id": "G-14",
+      "category": "Anchor Book",
+      "key": "ANCHOR_FPI_OTHER_PCT[AS_OF_OFFER]",
+      "expected": "34.45",
+      "actual": "34.45",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "ANCHOR_LETTER p.1 (PDF 1)"
+    },
+    {
+      "id": "G-15",
+      "category": "Anchor Book",
+      "key": "ANCHOR_TOP5_PCT[AS_OF_OFFER]",
+      "expected": "31.69",
+      "actual": "31.69",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "ANCHOR_LETTER p.1 (PDF 1)"
+    },
+    {
+      "id": "G-16",
+      "category": "Restated P&L",
+      "key": "REVENUE_FROM_OPS[FY26]",
+      "expected": "3626.48",
+      "actual": "3626.48",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.329 (PDF 334)"
+    },
+    {
+      "id": "G-17",
+      "category": "Restated P&L",
+      "key": "REVENUE_FROM_OPS[FY25]",
+      "expected": "4690.80",
+      "actual": "4690.80",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.329 (PDF 334)"
+    },
+    {
+      "id": "G-18",
+      "category": "Restated P&L",
+      "key": "REVENUE_FROM_OPS[FY24]",
+      "expected": "4281.89",
+      "actual": "4281.89",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.329 (PDF 334)"
+    },
+    {
+      "id": "G-19",
+      "category": "Restated P&L",
+      "key": "OTHER_INCOME[FY26]",
+      "expected": "72.91",
+      "actual": "72.91",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.329 (PDF 334)"
+    },
+    {
+      "id": "G-20",
+      "category": "Restated P&L",
+      "key": "TOTAL_INCOME[FY26]",
+      "expected": "3699.39",
+      "actual": "3699.39",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.329 (PDF 334)"
+    },
+    {
+      "id": "G-21",
+      "category": "Restated P&L",
+      "key": "FINANCE_COSTS[FY26]",
+      "expected": "106.16",
+      "actual": "106.16",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.329 (PDF 334)"
+    },
+    {
+      "id": "G-22",
+      "category": "Restated P&L",
+      "key": "DEPRECIATION[FY26]",
+      "expected": "313.35",
+      "actual": "313.35",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.329 (PDF 334)"
+    },
+    {
+      "id": "G-23",
+      "category": "Restated P&L",
+      "key": "RESTATED_PBT[FY26]",
+      "expected": "699.59",
+      "actual": "699.59",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.329 (PDF 334)"
+    },
+    {
+      "id": "G-24",
+      "category": "Restated P&L",
+      "key": "RESTATED_PAT[FY26]",
+      "expected": "508.80",
+      "actual": "508.80",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.329 (PDF 334)"
+    },
+    {
+      "id": "G-25",
+      "category": "Restated P&L",
+      "key": "RESTATED_PAT[FY25]",
+      "expected": "727.57",
+      "actual": "727.57",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.329 (PDF 334)"
+    },
+    {
+      "id": "G-26",
+      "category": "Restated P&L",
+      "key": "RESTATED_PAT[FY24]",
+      "expected": "685.43",
+      "actual": "685.43",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.329 (PDF 334)"
+    },
+    {
+      "id": "G-27",
+      "category": "Restated P&L",
+      "key": "DILUTED_EPS[FY26]",
+      "expected": "8.88",
+      "actual": "8.88",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.330 (PDF 335)"
+    },
+    {
+      "id": "G-28",
+      "category": "Restated P&L",
+      "key": "DILUTED_EPS[Q1_FY27]",
+      "expected": "-3.20",
+      "actual": "-3.20",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.330 (PDF 335)"
+    },
+    {
+      "id": "G-29",
+      "category": "Restated Balance Sheet",
+      "key": "TOTAL_EQUITY[FY26]",
+      "expected": "5531.59",
+      "actual": "5531.59",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.327 (PDF 332)"
+    },
+    {
+      "id": "G-30",
+      "category": "Restated Balance Sheet",
+      "key": "SHORT_TERM_BORROWINGS[FY26]",
+      "expected": "1160.64",
+      "actual": "1160.64",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.328 (PDF 333)"
+    },
+    {
+      "id": "G-31",
+      "category": "Restated Balance Sheet",
+      "key": "SHORT_TERM_BORROWINGS[Q1_FY27]",
+      "expected": "1297.20",
+      "actual": "1297.16",
+      "exact_match": false,
+      "citation_ok": true,
+      "citation": "RHP p.328 (PDF 333)"
+    },
+    {
+      "id": "G-32",
+      "category": "Restated Balance Sheet",
+      "key": "CASH_AND_BANK[FY26]",
+      "expected": "161.79",
+      "actual": "161.79",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.327 (PDF 332)"
+    },
+    {
+      "id": "G-33",
+      "category": "Restated Balance Sheet",
+      "key": "OTHER_BANK_BALANCES[FY26]",
+      "expected": "224.53",
+      "actual": "224.53",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.327 (PDF 332)"
+    },
+    {
+      "id": "G-34",
+      "category": "Restated Balance Sheet",
+      "key": "TOTAL_ASSETS[FY26]",
+      "expected": "7824.98",
+      "actual": "7824.98",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.327 (PDF 332)"
+    },
+    {
+      "id": "G-35",
+      "category": "Restated Balance Sheet",
+      "key": "TOTAL_LIABILITIES[FY26]",
+      "expected": "2293.39",
+      "actual": "2293.39",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.328 (PDF 333)"
+    },
+    {
+      "id": "G-36",
+      "category": "Restated Cash Flow",
+      "key": "NET_OCF[Q1_FY27]",
+      "expected": "-146.83",
+      "actual": "-146.83",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.331 (PDF 336)"
+    },
+    {
+      "id": "G-37",
+      "category": "Restated Cash Flow",
+      "key": "NET_OCF[FY26]",
+      "expected": "-632.16",
+      "actual": "-632.16",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.331 (PDF 336)"
+    },
+    {
+      "id": "G-38",
+      "category": "Restated Cash Flow",
+      "key": "NET_OCF[FY25]",
+      "expected": "-1361.19",
+      "actual": "-1361.19",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.331 (PDF 336)"
+    },
+    {
+      "id": "G-39",
+      "category": "Restated Cash Flow",
+      "key": "NET_OCF[FY24]",
+      "expected": "783.33",
+      "actual": "783.33",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.331 (PDF 336)"
+    },
+    {
+      "id": "G-40",
+      "category": "Restated Cash Flow",
+      "key": "NET_ICF[Q1_FY27]",
+      "expected": "-59.99",
+      "actual": "-59.99",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.331 (PDF 336)"
+    },
+    {
+      "id": "G-41",
+      "category": "Restated Cash Flow",
+      "key": "NET_ICF[FY26]",
+      "expected": "-322.65",
+      "actual": "-322.65",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.331 (PDF 336)"
+    },
+    {
+      "id": "G-42",
+      "category": "Restated Cash Flow",
+      "key": "NET_ICF[FY25]",
+      "expected": "-246.86",
+      "actual": "-246.86",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.331 (PDF 336)"
+    },
+    {
+      "id": "G-43",
+      "category": "Restated Cash Flow",
+      "key": "NET_ICF[FY24]",
+      "expected": "-1901.66",
+      "actual": "-1901.66",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.331 (PDF 336)"
+    },
+    {
+      "id": "G-44",
+      "category": "Restated Cash Flow",
+      "key": "NET_FCF[Q1_FY27]",
+      "expected": "108.23",
+      "actual": "108.23",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.332 (PDF 337)"
+    },
+    {
+      "id": "G-45",
+      "category": "Restated Cash Flow",
+      "key": "NET_FCF[FY26]",
+      "expected": "321.90",
+      "actual": "321.90",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.332 (PDF 337)"
+    },
+    {
+      "id": "G-46",
+      "category": "Restated Cash Flow",
+      "key": "NET_FCF[FY25]",
+      "expected": "1470.56",
+      "actual": "1470.56",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.332 (PDF 337)"
+    },
+    {
+      "id": "G-47",
+      "category": "Restated Cash Flow",
+      "key": "NET_FCF[FY24]",
+      "expected": "1878.06",
+      "actual": "1878.06",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.332 (PDF 337)"
+    },
+    {
+      "id": "G-48",
+      "category": "Restated Cash Flow",
+      "key": "ENDING_CASH[Q1_FY27]",
+      "expected": "287.74",
+      "actual": "287.74",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.332 (PDF 337)"
+    },
+    {
+      "id": "G-49",
+      "category": "Restated Cash Flow",
+      "key": "ENDING_CASH[FY26]",
+      "expected": "386.32",
+      "actual": "386.32",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.332 (PDF 337)"
+    },
+    {
+      "id": "G-50",
+      "category": "Restated Cash Flow",
+      "key": "ENDING_CASH[FY25]",
+      "expected": "1019.24",
+      "actual": "1019.24",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.332 (PDF 337)"
+    },
+    {
+      "id": "G-51",
+      "category": "Restated Cash Flow",
+      "key": "ENDING_CASH[FY24]",
+      "expected": "1156.73",
+      "actual": "1156.73",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.332 (PDF 337)"
+    },
+    {
+      "id": "G-52",
+      "category": "Restated Cash Flow",
+      "key": "NET_CASH_CHANGE[FY26]",
+      "expected": "-632.91",
+      "actual": "-632.91",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.332 (PDF 337)"
+    },
+    {
+      "id": "G-53",
+      "category": "Listed Peers",
+      "key": "PEER[Paras Defence and Space Technologies Limited]",
+      "expected": "Paras Defence and Space Technologies Limited",
+      "actual": "Paras Defence and Space Technologies Limited",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.141 (PDF 146)"
+    },
+    {
+      "id": "G-54",
+      "category": "Listed Peers",
+      "key": "PEER[Data Patterns (India) Limited]",
+      "expected": "Data Patterns (India) Limited",
+      "actual": "Data Patterns (India) Limited",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.141 (PDF 146)"
+    },
+    {
+      "id": "G-55",
+      "category": "Listed Peers",
+      "key": "PEER[Astra Microwave Products Limited]",
+      "expected": "Astra Microwave Products Limited",
+      "actual": "Astra Microwave Products Limited",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.141 (PDF 146)"
+    },
+    {
+      "id": "G-56",
+      "category": "Listed Peers",
+      "key": "PEER[Zen Technologies Limited]",
+      "expected": "Zen Technologies Limited",
+      "actual": "Zen Technologies Limited",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.141 (PDF 146)"
+    },
+    {
+      "id": "G-57",
+      "category": "Listed Peers",
+      "key": "PEER[Bharat Electronics Limited]",
+      "expected": "Bharat Electronics Limited",
+      "actual": "Bharat Electronics Limited",
+      "exact_match": true,
+      "citation_ok": true,
+      "citation": "RHP p.141 (PDF 146)"
+    }
+  ]
+}

@@ -1,0 +1,53 @@
+{
+  "evaluated_at_utc": "2026-12-15T09:38:50.077706+00:00",
+  "unseen_ipo_test": {
+    "source_mode": "UNSEEN_SYNTHETIC_AEROSPACE_RHP",
+    "source_file": "Apex_Precision_Aero_RHP.pdf",
+    "deal_id": "APEX-AERO-2026",
+    "fields_extracted": 102,
+    "peers_extracted": 3,
+    "parity": "25/25",
+    "parity_100_pct": true,
+    "cf_tie_out": "Delta = 0.000 Cr (PASS)",
+    "charts_embedded": [
+      "financial_trajectory",
+      "peer_valuation"
+    ],
+    "pdf_generated": true,
+    "tonbo_leakage_tokens": [],
+    "zero_tonbo_leakage": true,
+    "audit_chain_intact": true,
+    "sample_metrics": {
+      "M-01": "572.00",
+      "M-02": "156.00",
+      "M-03": "22.83%",
+      "M-04": "0.22x",
+      "M-05": "29.33%",
+      "M-09": "8.20x",
+      "M-17": "21.64%",
+      "M-21": "0.89x"
+    },
+    "runtime_sec": {
+      "phase1": 0.44,
+      "phase2": 5.43,
+      "phase3": 11.5,
+      "total": 17.37
+    }
+  },
+  "productivity_benchmark": {
+    "tonbo_docs_ingested": 3,
+    "tonbo_fields_extracted": 236,
+    "tonbo_parity": "25/25",
+    "automation_runtime_sec": {
+      "phase1_ingest_extract": 7.88,
+      "phase2_decimal_excel_libreoffice": 3.96,
+      "phase3_ocr_narratives_word_pdf": 9.93,
+      "total_automation_sec": 21.76
+    },
+    "manual_analyst_baseline_min": 390.0,
+    "human_maker_checker_review_min": 25.0,
+    "au_nirnay_end_to_end_min": 25.36,
+    "productivity_savings_pct": 93.5,
+    "rubric_target_60pct_passed": true
+  }
+}

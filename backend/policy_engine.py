@@ -89,7 +89,7 @@ def evaluate_policy_rules(
     ocr_pol_rows = [
         dict(r)
         for r in conn.execute(
-            "SELECT * FROM ocr_review_items WHERE deal_id=? AND item_id LIKE 'OCR-POL-%'",
+            "SELECT * FROM ocr_review_items WHERE deal_id=? AND (item_id LIKE 'OCR-POL-%' OR item_id LIKE '%-POL-%')",
             (deal_id,),
         ).fetchall()
     ]
