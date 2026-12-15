@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import shutil
 import sqlite3
 import subprocess
@@ -19,6 +18,7 @@ import yaml
 if str(Path(__file__).resolve().parent.parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from backend.arbitrator import build_live_exceptions
 from backend.db import (
     ARTIFACTS_DIR,
     CONFIG_DIR,
@@ -27,6 +27,7 @@ from backend.db import (
     init_all_tables,
     utc_now_iso,
 )
+from backend.policy_engine import evaluate_policy_rules
 
 POLICY_YAML = CONFIG_DIR / "policy_rules.yaml"
 CATALOG_YAML = CONFIG_DIR / "field_catalog.yaml"
@@ -40,7 +41,6 @@ def load_field_catalog() -> Dict[str, Dict[str, Any]]:
 
 
 def load_live_fields(conn: sqlite3.Connection, deal_id: str, version: str) -> Dict[Tuple[str, str], Dict[str, Any]]:
-    """Loads best primary-evidence fields (RHP > Exchange/PriceBand > Anchor/Rating > Policy/CME > DRHP) + human overrides."""
     rows = conn.execute(
         """
         SELECT ef.*, d.file_name, d.detected_type, d.source_rank
@@ -143,7 +143,6 @@ def resolve_catalog_text(
 
 
 def safe_xl(req_cells: List[str], expr: str) -> str:
-    """Wraps Excel formulas in ISNUMBER guards so missing inputs cleanly return 'MISSING_INPUT' without #VALUE!."""
     cond = f"ISNUMBER({req_cells[0]})" if len(req_cells) == 1 else f"AND({','.join(f'ISNUMBER({x})' for x in req_cells)})"
     return f'=IF({cond},{expr},"MISSING_INPUT")'
 
@@ -286,7 +285,6 @@ def run_phase2(
     conn = init_all_tables()
     deal = ensure_deal(conn, deal_id, version=version)
     effective_as_of = as_of_date or deal["as_of_date"]
-    policy_cfg = yaml.safe_load(POLICY_YAML.read_text(encoding="utf-8"))
     catalog = load_field_catalog()
     live = load_live_fields(conn, deal_id, version)
     anc_data = load_anchor_summary(conn, deal_id, version)
@@ -295,10 +293,10 @@ def run_phase2(
     missing_log: List[Tuple[str, str, str]] = []
 
     if verbose:
-        print(f"=== AU NIRNAY PHASE 2: GUARD ENGINE, CATALOG & 8-TAB EXCEL ({deal_id} | {version}) ===\n")
+        print(f"=== AU NIRNAY PHASE 2: GUARD ENGINE, EXECUTABLE POLICY & 8-TAB EXCEL ({deal_id} | {version}) ===\n")
         print(f"Loaded {len(live)} fields | {anc_data['all_count']} anchor rows | {len(peers_db)} peers | {len(catalog)} catalog rules.\n")
 
-    # Resolve ALL inputs strictly from SQLite via field_catalog.yaml (ZERO hardcoded Tonbo defaults)
+    # Resolve all inputs strictly from SQLite via field_catalog.yaml
     rev_26, rev_26_dt, rev_26_b, rev_26_cit, _ = resolve_catalog_decimal(live, catalog, "REVENUE_FROM_OPS_FY26", missing_log)
     rev_25, rev_25_dt, rev_25_b, rev_25_cit, _ = resolve_catalog_decimal(live, catalog, "REVENUE_FROM_OPS_FY25", missing_log)
     rev_24, rev_24_dt, rev_24_b, rev_24_cit, _ = resolve_catalog_decimal(live, catalog, "REVENUE_FROM_OPS_FY24", missing_log)
@@ -320,6 +318,17 @@ def run_phase2(
     eps_q1, eps_q1_dt, _, eps_q1_cit, _ = resolve_catalog_decimal(live, catalog, "DILUTED_EPS_Q1", missing_log)
     tot_assets_26, _, _, _, _ = resolve_catalog_decimal(live, catalog, "TOTAL_ASSETS_FY26", missing_log)
     tot_liab_26, _, _, _, _ = resolve_catalog_decimal(live, catalog, "TOTAL_LIABILITIES_FY26", missing_log)
+
+    # P-12: COGS, Working Capital & Cash Flow fields
+    mat_26, _, _, mat_26_cit, _ = resolve_catalog_decimal(live, catalog, "COST_OF_MATERIALS_FY26", missing_log)
+    inv_chg_26, _, _, inv_chg_cit, _ = resolve_catalog_decimal(live, catalog, "CHANGES_IN_INVENTORIES_FY26", missing_log)
+    inv_26, _, _, inv_26_cit, _ = resolve_catalog_decimal(live, catalog, "INVENTORIES_FY26", missing_log)
+    tr_26, _, _, tr_26_cit, _ = resolve_catalog_decimal(live, catalog, "TRADE_RECEIVABLES_FY26", missing_log)
+    tp_26, _, _, tp_26_cit, _ = resolve_catalog_decimal(live, catalog, "TRADE_PAYABLES_FY26", missing_log)
+    ocf_26, _, _, ocf_26_cit, _ = resolve_catalog_decimal(live, catalog, "NET_OCF_FY26", missing_log)
+    icf_26, _, _, _, _ = resolve_catalog_decimal(live, catalog, "NET_ICF_FY26", missing_log)
+    fcf_26, _, _, _, _ = resolve_catalog_decimal(live, catalog, "NET_FCF_FY26", missing_log)
+    net_cash_chg_26, _, _, _, _ = resolve_catalog_decimal(live, catalog, "NET_CASH_CHANGE_FY26", missing_log)
 
     post_shares, post_sh_dt, _, post_sh_cit, _ = resolve_catalog_decimal(live, catalog, "POST_ISSUE_SHARES", missing_log)
     ofs_shares, ofs_sh_dt, _, ofs_sh_cit, _ = resolve_catalog_decimal(live, catalog, "OFS_SHARES", missing_log)
@@ -354,10 +363,12 @@ def run_phase2(
         else None
     )
     total_cash_26: Optional[Decimal] = (cash_26 or Decimal("0")) + (obank_26 or Decimal("0"))
+    cogs_26: Optional[Decimal] = (mat_26 or Decimal("0")) + (inv_chg_26 or Decimal("0"))
+    nwc_26: Optional[Decimal] = (inv_26 or Decimal("0")) + (tr_26 or Decimal("0")) - (tp_26 or Decimal("0"))
 
+    crit_miss = [m[0] for m in missing_log if m[1] == "BLOCKER"]
+    warn_miss = [m[0] for m in missing_log if m[1] != "BLOCKER"]
     if verbose:
-        crit_miss = [m[0] for m in missing_log if m[1] == "BLOCKER"]
-        warn_miss = [m[0] for m in missing_log if m[1] != "BLOCKER"]
         print(f"Catalog Check : Missing CRITICAL={crit_miss} | Missing NON_CRITICAL={warn_miss}\n")
 
     def xl_val(v: Optional[Decimal]) -> Any:
@@ -388,6 +399,9 @@ def run_phase2(
         ("ORDER_BOOK_26", "Confirmed Order Book (31-Mar-26)", order_book_26, ob_b, ob_dt, "INR_Cr", ob_cit),
         ("PEER_DATE", "Listed Peer Price Disclosure Date", peer_dt_s or "MISSING_INPUT", "STATIC", peer_dt_s or "MISSING_INPUT", "DATE", peer_dt_cit),
         ("AS_OF_DATE", "Appraisal Reference As-Of Date", effective_as_of, "STATIC", effective_as_of, "DATE", "Appraisal As-Of Date"),
+        ("COGS_FY26", "Direct COGS (Materials + Inv Change, FY26)", cogs_26, "CONSOLIDATED", "2026-03-31", "INR_Cr", f"{mat_26_cit} + {inv_chg_cit}"),
+        ("NWC_FY26", "Net Working Capital (Inv + Rec - Pay, FY26)", nwc_26, "CONSOLIDATED", "2026-03-31", "INR_Cr", f"{inv_26_cit} + {tr_26_cit} - {tp_26_cit}"),
+        ("OCF_FY26", "Net Operating Cash Flow (FY26)", ocf_26, "CONSOLIDATED", "2026-03-31", "INR_Cr", ocf_26_cit),
     ]
     rmap = {row[0]: idx + 2 for idx, row in enumerate(inputs_rows)}
 
@@ -400,7 +414,7 @@ def run_phase2(
     def e(k: str) -> str:
         return f"'01_Inputs'!E{rmap[k]}"
 
-    # Safe Python Decimal computations (never fabricate on None)
+    # Python Decimal calculations (M-01..M-21)
     mcap_cr: Any = (post_shares * cap_price) / Decimal("10000000") if (post_shares and cap_price) else "MISSING_INPUT"
     ofs_cr: Any = (offer_total_shares * cap_price) / Decimal("10000000") if (offer_total_shares and cap_price) else "MISSING_INPUT"
     rev_yoy: Any = (rev_26 - rev_25) / rev_25 if (rev_26 is not None and rev_25) else "MISSING_INPUT"
@@ -422,6 +436,14 @@ def run_phase2(
     ex_anchor_ff: Any = (offer_total_shares - anchor_sh) / post_shares if (offer_total_shares is not None and post_shares) else "MISSING_INPUT"
     bank_1pct_cr: Any = mcap_cr * Decimal("0.01") if isinstance(mcap_cr, Decimal) else "MISSING_INPUT"
     ob_cover: Any = order_book_26 / rev_26 if (order_book_26 is not None and rev_26) else "MISSING_INPUT"
+
+    # P-12: 5 New Standard Ratios (M-17..M-21)
+    cap_emp_26: Optional[Decimal] = (eq_26 + debt_26) if (eq_26 is not None and debt_26 is not None and (eq_26 + debt_26) > 0) else None
+    roce_26: Any = ebit_26 / cap_emp_26 if (ebit_26 is not None and cap_emp_26) else "MISSING_INPUT"
+    roe_26: Any = pat_26 / eq_26 if (pat_26 is not None and eq_26 and eq_26 > 0) else "MISSING_INPUT"
+    wc_days_26: Any = (nwc_26 / rev_26) * Decimal("365") if (nwc_26 is not None and rev_26 and rev_26 > 0) else "MISSING_INPUT"
+    gross_m_26: Any = (rev_26 - cogs_26) / rev_26 if (rev_26 is not None and cogs_26 is not None and rev_26 > 0) else "MISSING_INPUT"
+    ocf_pat_26: Any = ("NM" if pat_26 <= 0 else ocf_26 / pat_26) if (ocf_26 is not None and pat_26 is not None) else "MISSING_INPUT"
 
     cap_lbl = f"{cap_price:.0f}" if cap_price else "Cap"
     floor_lbl = f"{floor_price:.0f}" if floor_price else "Floor"
@@ -447,6 +469,11 @@ def run_phase2(
         ("M-14", "Ex-Anchor Offer Free Float", ex_anchor_ff, safe_xl([c("OFS_SHARES"), c("ANCHOR_SHARES"), c("POST_SHARES")], f"({c('OFS_SHARES')}-{c('ANCHOR_SHARES')})/{c('POST_SHARES')}"), "0.00%", f"Excl. {anchor_sh:,.0f} locked anchor shares", _st(ex_anchor_ff)),
         ("M-15", "Bank 1% Holding Ceiling (Cr)", bank_1pct_cr, safe_xl([c("POST_SHARES"), c("CAP_PRICE")], f"({c('POST_SHARES')}*{c('CAP_PRICE')}/10000000)*0.01"), "#,##0.00", "AU Policy <1% holding ceiling", _st(bank_1pct_cr)),
         ("M-16", "FY26 Order Book Cover (31-Mar)", ob_cover, safe_xl([c("ORDER_BOOK_26"), c("REV_FY26")], f"{c('ORDER_BOOK_26')}/{c('REV_FY26')}"), "0.00\"x\"" if isinstance(ob_cover, Decimal) else "@", f"Order Book / FY26 Rev ({ob_cit})", _st(ob_cover)),
+        ("M-17", "FY26 ROCE (EBIT / Capital Employed)", roce_26, safe_xl([c("EBIT_FY26"), c("EQUITY_FY26"), c("DEBT_FY26")], f"{c('EBIT_FY26')}/({c('EQUITY_FY26')}+{c('DEBT_FY26')})"), "0.00%", "EBIT / (Closing Equity + Debt)", _st(roce_26)),
+        ("M-18", "FY26 ROE / RoNW (PAT / Closing Equity)", roe_26, safe_xl([c("PAT_FY26"), c("EQUITY_FY26")], f"{c('PAT_FY26')}/{c('EQUITY_FY26')}"), "0.00%", "Restated PAT / Closing Net Worth", _st(roe_26)),
+        ("M-19", "FY26 Net Working Capital Days", wc_days_26, safe_xl([c("NWC_FY26"), c("REV_FY26")], f"({c('NWC_FY26')}/{c('REV_FY26')})*365"), "#,##0.0\" d\"", "((Inv + Rec - Pay) / Rev) x 365", _st(wc_days_26)),
+        ("M-20", "FY26 Gross Margin (%)", gross_m_26, safe_xl([c("REV_FY26"), c("COGS_FY26")], f"({c('REV_FY26')}-{c('COGS_FY26')})/{c('REV_FY26')}"), "0.00%", "(Rev - Direct Materials & Inv Chg) / Rev", _st(gross_m_26)),
+        ("M-21", "FY26 Cash Conversion (OCF / PAT)", ocf_pat_26, safe_xl([c("OCF_FY26"), c("PAT_FY26")], f'IF({c("PAT_FY26")}<=0,"NM",{c("OCF_FY26")}/{c("PAT_FY26")})'), "0.00\"x\"" if isinstance(ocf_pat_26, Decimal) else "@", f"Operating Cash Flow / PAT ({ocf_26_cit})", _st(ocf_pat_26)),
     ]
 
     gt1_exp: Any = "MISSING_INPUT" if (debt_q1 is None or eq_26 is None) else ("PERIOD_MISMATCH_BLOCKED" if debt_q1_dt != eq_26_dt else debt_q1 / eq_26)
@@ -465,65 +492,56 @@ def run_phase2(
          f"Flags static RHP peer prices ({peer_dt_s or 'N/A'}) for pre-IC market refresh", gt3_exp),
     ]
 
-    policy_verified = bool(policy_cfg["policy_metadata"]["policy_verified_by_human"])
-    cme_loaded = policy_cfg["policy_metadata"]["cme_as_of_date"] is not None
-    prov_pass = "PASS" if policy_verified else "PASS (Provisional)"
-    overall_policy = "BLOCKED" if (not policy_verified or not cme_loaded or any(m[1] == "BLOCKER" for m in missing_log)) else "PASS"
+    # P-11: Execute dynamic Policy-as-Code rules from config/policy_rules.yaml + CME + Proposed Bid
+    pol_res = evaluate_policy_rules(
+        conn=conn,
+        deal_id=deal_id,
+        policy_yaml_path=POLICY_YAML,
+        live_fields=live,
+        deal_state=deal,
+        metrics_ctx={
+            "cap_price": cap_price,
+            "mcap_cr": mcap_cr,
+            "ex_anchor_ff": ex_anchor_ff,
+            "pat_24": pat_24,
+            "pat_25": pat_25,
+            "pat_26": pat_26,
+            "rating_s": rating_s,
+            "rating_cit": rating_cit,
+        },
+        critical_missing=crit_miss,
+    )
+    compliance_rows = pol_res["rows"]
+    overall_policy = pol_res["overall_policy"]
 
-    mcap_disp = f"INR {mcap_cr:.2f} Cr" if isinstance(mcap_cr, Decimal) else "MISSING_INPUT"
-    mcap_head = f"+INR {mcap_cr - 2000:.2f} Cr" if isinstance(mcap_cr, Decimal) else "N/A"
-    pat_ok = all(x is not None and x > 0 for x in (pat_24, pat_25, pat_26))
-    pat_disp = " / ".join(f"{x:.2f}" if x is not None else "N/A" for x in (pat_24, pat_25, pat_26)) + " Cr"
-    ff_disp = f"{ex_anchor_ff * 100:.2f}% (ex-anchor)" if isinstance(ex_anchor_ff, Decimal) else "MISSING_INPUT"
-    ff_head = f"+{(ex_anchor_ff * 100) - 10:.2f}%" if isinstance(ex_anchor_ff, Decimal) else "N/A"
-    b1_disp = f"<= INR {bank_1pct_cr:.2f} Cr" if isinstance(bank_1pct_cr, Decimal) else "MISSING_INPUT"
-    sl_disp = f"INR {cap_price * Decimal('0.95'):.2f} (5% off cap)" if cap_price else "MISSING_INPUT"
+    # P-09 & P-10: Live Exceptions & Stale Watermark
+    exceptions_live, has_stale_snapshot = build_live_exceptions(
+        conn=conn,
+        deal_id=deal_id,
+        context={
+            "debt_q1": debt_q1,
+            "debt_26": debt_26,
+            "debt_q1_dt": debt_q1_dt,
+            "eq_26_dt": eq_26_dt,
+            "rev_24_b": rev_24_b,
+            "rev_26_b": rev_26_b,
+            "rev_yoy": rev_yoy,
+            "eps_q1": eps_q1,
+            "peer_dt_s": peer_dt_s,
+            "effective_as_of": effective_as_of,
+            "policy_verified": pol_res["policy_verified"],
+            "cme_loaded": pol_res["cme_loaded"],
+            "has_anchor_book": anc_data["has_rows"] or (anchor_sh > 0),
+            "missing_log": missing_log,
+        },
+    )
+    stale_banner_active = bool(deal.get("stale_watermark")) or has_stale_snapshot
+    stale_banner_text = (
+        deal.get("stale_watermark_note")
+        or "STALE MARKET DATA WATERMARK (>24h TTL) — Public snapshot exceeded 24h freshness window; verify before IC."
+    )
 
-    compliance_rows = [
-        ("POL-01", "Credit Rating", "AU Policy Cl. [TBD]", ">= BBB- / Stable", rating_s or "MISSING_INPUT", "N/A", prov_pass if rating_s else "MANUAL REVIEW", f"Source: {rating_cit}"),
-        ("POL-02", "Post-Issue Market Cap", "AU Policy Cl. [TBD]", ">= INR 2,000 Cr", mcap_disp, mcap_head, (prov_pass if mcap_cr >= 2000 else "FAIL") if isinstance(mcap_cr, Decimal) else "BLOCKED", f"Evaluated at INR {cap_lbl} cap"),
-        ("POL-03", "3-Year Profitability", "AU Policy Cl. [TBD]", "Positive PAT (3 yrs)", pat_disp, "N/A", prov_pass if pat_ok else "MANUAL REVIEW", "FY24 Standalone; OCF negative separately"),
-        ("POL-04", "Post-Issue Free Float", "AU Policy Cl. [TBD]", ">= 10.0%", ff_disp, ff_head, (prov_pass if ex_anchor_ff >= Decimal("0.10") else "FAIL") if isinstance(ex_anchor_ff, Decimal) else "BLOCKED", "Ex-anchor free float"),
-        ("POL-05", "Single-Issuer IPO Limit", "AU Policy Cl. [TBD]", "Pending AU Policy", "Pending CME", "PENDING", "MANUAL REVIEW", "Upload AU Policy PDF"),
-        ("POL-06", "Bank Holding (<1%)", "AU Policy Cl. [TBD]", b1_disp, "Pending CME", "PENDING", "MANUAL REVIEW", "Bank1% - (Existing + Bid)"),
-        ("POL-07", "Sector / Group Cap", "AU Policy Cl. [TBD]", "<= INR 50.00 Cr", "Pending CME", "PENDING", "MANUAL REVIEW", "50.00 - (SectorCME + Bid)"),
-        ("POL-08", "Annual IPO Allotment Cap", "AU Policy Cl. [TBD]", "Pending AU Policy", "Pending CME", "PENDING", "MANUAL REVIEW", "CapFY27 - (YTD + Bid)"),
-        ("POL-09", "SFB Aggregate CME", "RBI/2025-26/217 Para 31A", "<= 40% Tier 1", "Pending 30-Sep CME", "PENDING", "MANUAL REVIEW", "0.40*T1 - (CME + Bid)"),
-        ("POL-10", "SFB Direct Exposure", "RBI/2025-26/217 Para 40A", "<= 20% Tier 1", "Pending 30-Sep CME", "PENDING", "MANUAL REVIEW", "0.20*T1 - (Direct + Bid)"),
-        ("POL-11", "5% Stop-Loss Covenant", "AU Policy Cl. [TBD]", sl_disp, "QIB Non-Anchor Assumed", "N/A", "CONDITIONAL", "Anchor route triggers LOCKIN_CONFLICT"),
-    ]
-
-    exceptions_rows: List[Tuple[Any, ...]] = [
-        ("EX-001", "CODE_GUARD", "PERIOD_MISMATCH", "BLOCKER", f"Blocked Q1 30-Jun debt ({debt_q1:.2f} Cr) in 31-Mar D/E; kept 31-Mar debt ({debt_26:.2f} Cr)." if (debt_q1 and debt_26) else "Period-mismatch guard armed.", None, f"{debt_26:.2f} Cr" if debt_26 else None, "ENGINE_FIXED"),
-        ("EX-002", "CODE_GUARD", "BASIS_MISMATCH", "BLOCKER", "Blocked 2-Yr CAGR across FY24 Standalone and FY26 Consolidated; reported Consol YoY.", None, f"{rev_yoy * 100:.2f}% YoY" if isinstance(rev_yoy, Decimal) else None, "ENGINE_FIXED"),
-        ("EX-003", "CODE_GUARD", "NEG_DENOM", "MEDIUM", f"Q1 FY27 stub EPS ({eps_q1:.2f}) invalidates P/E; masked to NM." if eps_q1 is not None else "Negative-denominator guard armed.", None, "NM", "ENGINE_FIXED"),
-        ("EX-004", "CODE_GUARD", "DISCLOSURE_LAG", "MEDIUM", f"Listed peer P/Es dated {peer_dt_s or 'UNKNOWN'} vs {effective_as_of} appraisal date; refresh before IC.", None, None, "OPEN"),
-        ("EX-005", "POLICY_ENGINE", "MISSING_DOCS", "BLOCKER", "AU 13-p Investment Policy & 30-Sep-2026 CME absent; overall verdict locked BLOCKED.", None, "BLOCKED", "OPEN"),
-        ("EX-006", "POLICY_ENGINE", "LOCKIN_CONFLICT", "HIGH", "5% stop-loss covenant conflicts with SEBI 30d/90d anchor lock-in if bidding via Anchor route.", None, None, "OPEN"),
-        (
-            "EX-007", "SOURCE_ARBITRATOR", "PORTAL_CONFLICT", "HIGH",
-            f"FY26 Revenue conflict: Oct 10 RHP ({rev_26:.2f} Cr) vs Public Portal Snapshot (360.61 Cr)." if rev_26 is not None else "Portal conflict check pending FY26 Revenue.",
-            json.dumps([
-                {"rank": 1, "source": f"Oct 10 RHP ({rev_26_cit})", "value": f"{rev_26:.2f}" if rev_26 is not None else "MISSING"},
-                {"rank": 5, "source": "Public Portal Snapshot (14-Oct)", "value": "360.61"},
-            ]),
-            None, "OPEN",
-        ),
-    ]
-    for cat_key, sev, desc in missing_log:
-        exceptions_rows.append(
-            (
-                f"EX-MISS-{cat_key}",
-                "FIELD_CATALOG",
-                "MISSING_MANDATORY_FIELD",
-                sev,
-                f"Catalog field {cat_key} not found in ingested documents ({desc}). Dependent metrics set to MISSING_INPUT without fabrication.",
-                None,
-                None,
-                "OPEN",
-            )
-        )
-
+    # Build 8-Tab Excel Workbook
     wb = openpyxl.Workbook()
     hdr_fill = PatternFill("solid", fgColor="111827")
     hdr_font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
@@ -561,7 +579,15 @@ def run_phase2(
         expected_parity.append(("02_Financials", f"C{idx}", py_val, code))
 
     ws3 = wb.create_sheet("03_Peers")
-    style_header(ws3, ["Company", "Basis", "Face Value", "FY26 Rev (Cr)", "EPS", "NAV", f"P/E ({peer_dt_s or 'N/A'})", "RoNW %", "Source Page / Freshness"])
+    ws3_hdr_row = 1
+    if stale_banner_active:
+        ws3.append(["STALE DATA WATERMARK", stale_banner_text])
+        ws3["A1"].fill = blk_fill
+        ws3["A1"].font = blk_font
+        ws3["B1"].fill = blk_fill
+        ws3["B1"].font = blk_font
+        ws3_hdr_row = 2
+    style_header(ws3, ["Company", "Basis", "Face Value", "FY26 Rev (Cr)", "EPS", "NAV", f"P/E ({peer_dt_s or 'N/A'})", "RoNW %", "Source Page / Freshness"], row_idx=ws3_hdr_row)
     ws3.append([
         f"{deal['issuer_name']} (Cap {cap_lbl})", "Consolidated", 2,
         round(float(rev_26), 2) if rev_26 is not None else "MISSING_INPUT",
@@ -610,9 +636,13 @@ def run_phase2(
             ws4.cell(r_no, 5).number_format = "0.00%"
 
     ws5 = wb.create_sheet("05_Limits")
-    ws5.append(["OVERALL POLICY CONCLUSION:", overall_policy, "Fail-closed until AU Investment Policy, CME & all CRITICAL fields are verified"])
-    ws5["B1"].fill = blk_fill if overall_policy == "BLOCKED" else ok_fill
-    ws5["B1"].font = blk_font if overall_policy == "BLOCKED" else ok_font
+    ws5.append([
+        "OVERALL POLICY CONCLUSION:",
+        overall_policy,
+        f"Bid={pol_res['proposed_bid_cr']} Cr | Route={pol_res['bid_route']} | PolicyVerified={pol_res['policy_verified']} | CMELoaded={pol_res['cme_loaded']}",
+    ])
+    ws5["B1"].fill = ok_fill if overall_policy == "PASS" else blk_fill
+    ws5["B1"].font = ok_font if overall_policy == "PASS" else blk_font
     ws5.append([])
     style_header(ws5, ["Rule ID", "Rule Name", "Policy / RBI Clause", "Threshold", "Actual", "Headroom", "Status", "Notes"], row_idx=3)
     for r in compliance_rows:
@@ -620,8 +650,12 @@ def run_phase2(
 
     ws6 = wb.create_sheet("06_Exceptions")
     style_header(ws6, ["ID", "Origin", "Category", "Severity", "Detected Condition", "Competing Values", "Selected", "Status"])
-    for ex in exceptions_rows:
-        ws6.append(list(ex))
+    for ex in exceptions_live:
+        ws6.append([
+            ex["base_id"], ex["origin"], ex["category"], ex["severity"],
+            ex["detected_condition"], ex["competing_values_json"],
+            ex["selected_value"], ex["adjudication_status"],
+        ])
 
     ws7 = wb.create_sheet("07_Audit")
     style_header(ws7, ["Doc ID", "File Name", "Detected Type", "Filing Date", "Pages", "Primary?", "License", "SHA-256 Checksum"])
@@ -631,11 +665,25 @@ def run_phase2(
     ):
         ws7.append(list(doc_row))
     ws7.append([])
+    bs_delta_str = "INCOMPLETE"
     if all(x is not None for x in (eq_26, tot_liab_26, tot_assets_26)):
         bs_delta = (eq_26 + tot_liab_26) - tot_assets_26
-        ws7.append(["TIE-OUT CHECK", "FY26 Balance Sheet (Eq + Liab - Assets)", f"Delta = {bs_delta:.3f} Cr", "PASS" if abs(bs_delta) <= Decimal("0.002") else "FAIL"])
+        bs_delta_str = f"{bs_delta:.3f} Cr"
+        ws7.append(["TIE-OUT CHECK", "FY26 Balance Sheet (Eq + Liab - Assets)", f"Delta = {bs_delta_str}", "PASS" if abs(bs_delta) <= Decimal("0.002") else "FAIL"])
+
+    # P-12: Cash Flow Unrounded Tie-Out
+    cf_tie_status = "INCOMPLETE"
+    if all(x is not None for x in (ocf_26, icf_26, fcf_26, net_cash_chg_26)):
+        cf_delta = (ocf_26 + icf_26 + fcf_26) - net_cash_chg_26
+        cf_tie_status = f"Delta = {cf_delta:.3f} Cr ({'PASS' if abs(cf_delta) <= Decimal('0.02') else 'FAIL'})"
+        ws7.append(["TIE-OUT CHECK", "FY26 Cash Flow (OCF + ICF + FCF - Net Cash Chg)", f"Delta = {cf_delta:.3f} Cr", "PASS" if abs(cf_delta) <= Decimal("0.02") else "FAIL"])
+    else:
+        ws7.append(["TIE-OUT CHECK", "FY26 Cash Flow (OCF + ICF + FCF - Net Cash Chg)", "Fields incomplete", "MANUAL REVIEW"])
+
     anc_delta = Decimal(mf_sh + ins_sh + fpi_sh) - anchor_sh
     ws7.append(["TIE-OUT CHECK", f"BSE Anchor Book ({anc_data['all_count']} investor rows)", f"Delta = {anc_delta} shares", "PASS" if anc_delta == 0 else "FAIL"])
+    if stale_banner_active:
+        ws7.append(["FRESHNESS WATERMARK", "STALE_SNAPSHOT (>24h TTL)", stale_banner_text, "WATERMARKED"])
 
     ws8 = wb.create_sheet("08_Guard_Tests")
     style_header(ws8, ["Test ID", "Regression Trap Description", "Guard Formula Result", "Expected Behavior"])
@@ -646,7 +694,7 @@ def run_phase2(
     for ws in wb.worksheets:
         for col in ws.columns:
             max_len = max((len(str(cell.value or "")) for cell in col), default=12)
-            ws.column_dimensions[col[0].column_letter].width = min(max_len + 4, 50)
+            ws.column_dimensions[col[0].column_letter].width = min(max_len + 4, 52)
 
     file_prefix = "Tonbo" if deal_id == "TONBO-2026" else deal_id
     xlsx_out = ARTIFACTS_DIR / f"{file_prefix}_IPO_Working_{version}.xlsx"
@@ -656,7 +704,8 @@ def run_phase2(
     if verbose:
         print(f"Workbook Built      : {xlsx_out}")
         print(f"LibreOffice Parity  : {passed}/{total} formulas verified (|Delta| < 1e-6)")
-        print(f"Overall Policy Gate : {overall_policy}\n")
+        print(f"Tie-Outs (FY26)     : BS Delta={bs_delta_str} | CF {cf_tie_status}")
+        print(f"Overall Policy Gate : {overall_policy} (PolicyVerified={pol_res['policy_verified']} | CMELoaded={pol_res['cme_loaded']})\n")
 
     conn.execute("DELETE FROM calculated_metrics WHERE deal_id=? AND version=?", (deal_id, version))
     conn.execute("DELETE FROM compliance_tests WHERE deal_id=? AND version=?", (deal_id, version))
@@ -668,7 +717,11 @@ def run_phase2(
     for code, name, py_val, f_xl, num_fmt, note, status in clean_metrics:
         p = parity_by_code[code]
         disp = py_val if isinstance(py_val, str) else (
-            f"{py_val * 100:.2f}%" if "%" in num_fmt else (f"{py_val:.2f}x" if "x" in num_fmt else f"{py_val:,.2f}")
+            f"{py_val * 100:.2f}%" if "%" in num_fmt else (
+                f"{py_val:.1f} d" if "d" in num_fmt else (
+                    f"{py_val:.2f}x" if "x" in num_fmt else f"{py_val:,.2f}"
+                )
+            )
         )
         conn.execute(
             """
@@ -708,8 +761,8 @@ def run_phase2(
             (f"CMP-{r[0]}{ver_suffix}", deal_id, version, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]),
         )
 
-    for ex in exceptions_rows:
-        ex_pk = ex[0] if (deal_id == "TONBO-2026" and version == "v1.0") else f"{ex[0]}@{deal_id}-{version}"
+    for ex in exceptions_live:
+        ex_pk = ex["base_id"] if (deal_id == "TONBO-2026" and version == "v1.0") else f"{ex['base_id']}@{deal_id}-{version}"
         conn.execute(
             """
             INSERT INTO exceptions
@@ -717,7 +770,11 @@ def run_phase2(
                  competing_values_json, selected_value, adjudication_status, reviewer_id, rationale, resolved_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (ex_pk, deal_id, version, ex[1], ex[2], ex[3], ex[4], ex[5], ex[6], ex[7], None, None, None),
+            (
+                ex_pk, deal_id, version, ex["origin"], ex["category"], ex["severity"],
+                ex["detected_condition"], ex["competing_values_json"], ex["selected_value"],
+                ex["adjudication_status"], ex["reviewer_id"], ex["rationale"], ex["resolved_at"],
+            ),
         )
 
     conn.execute(
@@ -736,7 +793,9 @@ def run_phase2(
         "parity_passed": passed,
         "parity_total": total,
         "overall_policy": overall_policy,
+        "policy_result": pol_res,
         "missing_fields": missing_log,
+        "cf_tie_out": cf_tie_status,
         "peers_count": len(peers_db),
         "anchor_rows": anc_data["all_count"],
         "audit_hash": ev_hash,

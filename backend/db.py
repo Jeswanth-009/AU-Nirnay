@@ -285,6 +285,12 @@ def init_all_tables(conn: Optional[sqlite3.Connection] = None) -> sqlite3.Connec
     )
 
     _ensure_column(conn, "deal_state", "profile", "TEXT NOT NULL DEFAULT 'MAINBOARD'")
+    _ensure_column(conn, "deal_state", "stale_watermark", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "deal_state", "stale_watermark_note", "TEXT")
+    _ensure_column(conn, "deal_state", "proposed_bid_cr", "TEXT DEFAULT '25.00'")
+    _ensure_column(conn, "deal_state", "bid_price", "TEXT")
+    _ensure_column(conn, "deal_state", "bid_route", "TEXT NOT NULL DEFAULT 'QIB_NON_ANCHOR'")
+    _ensure_column(conn, "deal_state", "stop_loss_waiver", "INTEGER NOT NULL DEFAULT 0")
     _ensure_column(conn, "documents", "retrieval_ts", "TEXT")
     _ensure_column(conn, "documents", "version_date", "TEXT")
     _ensure_column(conn, "documents", "source_owner", "TEXT DEFAULT 'FILING'")

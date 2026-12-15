@@ -283,6 +283,12 @@ def build_ic_note_docx(
         return metrics[code]["display_value"] if code in metrics else "N/A"
 
     policy_status = deal["overall_policy_status"]
+    has_stale_ex = any(ex.get("category") == "STALE_SNAPSHOT" for ex in exceptions)
+    stale_wm_active = bool(deal.get("stale_watermark")) or has_stale_ex
+    stale_wm_text = (
+        deal.get("stale_watermark_note")
+        or "STALE MARKET DATA WATERMARK (>24h TTL): One or more public snapshots exceeded 24h freshness window."
+    )
     sections_spec = [
         (1, "Executive Summary",
          [
@@ -343,7 +349,8 @@ def build_ic_note_docx(
         sec.right_margin = Inches(0.75)
         hdr = sec.header.paragraphs[0]
         hdr.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        r_hdr = hdr.add_run(f"AU NIRNAY DRAFT IC NOTE — POLICY STATUS: {policy_status} (HUMAN APPROVAL REQUIRED — ZERO AUTO-DECISIONS)")
+        wm_suffix = "  |  STALE DATA WATERMARK (>24h TTL)" if stale_wm_active else ""
+        r_hdr = hdr.add_run(f"AU NIRNAY DRAFT IC NOTE — POLICY STATUS: {policy_status} (HUMAN APPROVAL REQUIRED — ZERO AUTO-DECISIONS){wm_suffix}")
         r_hdr.font.size = Pt(8)
         r_hdr.font.bold = True
         r_hdr.font.color.rgb = RGBColor(0x99, 0x1B, 0x1B)
@@ -360,6 +367,13 @@ def build_ic_note_docx(
         f"Deal ID: {deal_id}  |  Version: {version}  |  As-Of Date: {deal['as_of_date']}  |  "
         f"Excel Parity: {passed_cnt}/{len(metrics)} Verified  |  Overall Policy Gate: {policy_status}"
     ).font.size = Pt(9.5)
+
+    if stale_wm_active:
+        p_wm = doc_word.add_paragraph()
+        r_wm = p_wm.add_run(f"[!] {stale_wm_text}")
+        r_wm.bold = True
+        r_wm.font.size = Pt(9.5)
+        r_wm.font.color.rgb = RGBColor(0x99, 0x1B, 0x1B)
 
     conn.execute("DELETE FROM ic_note_sections WHERE deal_id=? AND version=?", (deal_id, version))
     llm_stats = {"ollama_calls": 0, "fallbacks": 0, "dropped_claims": 0}

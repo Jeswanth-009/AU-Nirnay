@@ -32,6 +32,7 @@ from backend.db import (
     verify_audit_chain,
 )
 from backend.phase1_run import ingest_single_document
+from backend.phase2_engine import run_phase2
 from backend.phase3_ocr_and_ic import run_scanned_policy_ocr
 
 APP_MODE = os.getenv("APP_MODE", "LOCAL").upper()
@@ -73,6 +74,11 @@ METRIC_LINEAGE_MAP: Dict[str, List[tuple]] = {
     "M-14": [("OFS_SHARES", "AS_OF_OFFER"), ("ANCHOR_TOTAL_SHARES", "AS_OF_OFFER"), ("POST_ISSUE_SHARES", "AS_OF_OFFER")],
     "M-15": [("POST_ISSUE_SHARES", "AS_OF_OFFER"), ("CAP_PRICE", "AS_OF_OFFER")],
     "M-16": [("ORDER_BOOK", "FY26"), ("REVENUE_FROM_OPS", "FY26")],
+    "M-17": [("RESTATED_PBT", "FY26"), ("TOTAL_EQUITY", "FY26"), ("SHORT_TERM_BORROWINGS", "FY26")],
+    "M-18": [("RESTATED_PAT", "FY26"), ("TOTAL_EQUITY", "FY26")],
+    "M-19": [("INVENTORIES", "FY26"), ("TRADE_RECEIVABLES", "FY26"), ("REVENUE_FROM_OPS", "FY26")],
+    "M-20": [("REVENUE_FROM_OPS", "FY26"), ("COST_OF_MATERIALS", "FY26")],
+    "M-21": [("NET_OCF", "FY26"), ("RESTATED_PAT", "FY26")],
     "GT-01": [("SHORT_TERM_BORROWINGS", "Q1_FY27"), ("TOTAL_EQUITY", "FY26")],
     "GT-02": [("REVENUE_FROM_OPS", "FY24"), ("REVENUE_FROM_OPS", "FY26")],
     "GT-03": [("PEER_DISCLOSURE_DATE", "AS_OF_OFFER")],
@@ -104,6 +110,13 @@ class RegenerateReq(BaseModel):
 
 class ApproveReq(BaseModel):
     approval_note: str
+
+
+class SimulateBidReq(BaseModel):
+    proposed_bid_cr: float
+    bid_price: Optional[float] = None
+    bid_route: str = "QIB_NON_ANCHOR"
+    stop_loss_waiver: bool = False
 
 
 @app.get("/api/v1/health")
@@ -348,17 +361,47 @@ def resolve_exception(exception_id: str, req: ExceptionResolveReq, x_actor_id: s
     if not row:
         conn.close()
         raise HTTPException(status_code=404, detail="Exception not found")
+
+    now_ts = utc_now_iso()
     conn.execute(
         """
         UPDATE exceptions
         SET selected_value=?, adjudication_status='RESOLVED', reviewer_id=?, rationale=?, resolved_at=?
         WHERE exception_id=? AND version=?
         """,
-        (f"{req.selected_value} ({req.selected_source})", x_actor_id, req.rationale, utc_now_iso(), exception_id, row["version"]),
+        (f"{req.selected_value} ({req.selected_source})", x_actor_id, req.rationale, now_ts, exception_id, row["version"]),
     )
+
+    watermark_applied = False
+    if row["category"] == "STALE_SNAPSHOT":
+        choice = req.selected_value.upper()
+        if "WATERMARK" in choice or "PROCEED" in choice:
+            note = f"STALE MARKET DATA WATERMARK — Approved by {x_actor_id} ({now_ts[:10]}): {req.rationale}"
+            conn.execute(
+                "UPDATE deal_state SET stale_watermark=1, stale_watermark_note=?, updated_at=? WHERE deal_id=?",
+                (note, now_ts, row["deal_id"]),
+            )
+            append_audit(conn, row["deal_id"], row["version"], x_actor_id, "STALE_WATERMARK_APPLIED", exception_id, "WATERMARK=ON", req.rationale)
+            watermark_applied = True
+        elif "EXCLUDE" in choice:
+            # Extract doc_id from EX-STALE-<DOC_ID> and exclude it from primary evidence
+            base_id = exception_id.split("@")[0]
+            stale_doc_id = base_id.replace("EX-STALE-", "", 1)
+            conn.execute(
+                "UPDATE documents SET primary_evidence_allowed=0 WHERE deal_id=? AND doc_id=?",
+                (row["deal_id"], stale_doc_id),
+            )
+            append_audit(conn, row["deal_id"], row["version"], x_actor_id, "STALE_DOC_EXCLUDED", stale_doc_id, "primary_evidence_allowed=0", req.rationale)
+
     ev_hash = append_audit(conn, row["deal_id"], row["version"], x_actor_id, "RESOLVE_EXCEPTION", exception_id, req.selected_value, req.rationale)
     conn.close()
-    return {"exception_id": exception_id, "adjudication_status": "RESOLVED", "original_source_preserved": True, "audit_hash": ev_hash}
+    return {
+        "exception_id": exception_id,
+        "adjudication_status": "RESOLVED",
+        "original_source_preserved": True,
+        "stale_watermark_applied": watermark_applied,
+        "audit_hash": ev_hash,
+    }
 
 
 @app.post("/api/v1/deals/{deal_id}/comments")
@@ -422,6 +465,55 @@ def regenerate_version(deal_id: str, req: RegenerateReq, x_actor_id: str = Heade
     ev_hash = append_audit(conn, deal_id, new_ver, x_actor_id, "REGENERATE_ADDITIVE", deal_id, f"{old_ver} -> {new_ver}", req.reason)
     conn.close()
     return {"deal_id": deal_id, "previous_version": old_ver, "new_version": new_ver, "audit_hash": ev_hash}
+
+
+@app.post("/api/v1/deals/{deal_id}/simulate-bid")
+def simulate_bid(
+    deal_id: str,
+    req: SimulateBidReq,
+    x_actor_id: str = Header("maker_dcm_01"),
+) -> Dict[str, Any]:
+    conn = get_conn()
+    st = conn.execute("SELECT * FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
+    if not st:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Deal not found")
+    route = req.bid_route.upper()
+    if route not in ("QIB_NON_ANCHOR", "ANCHOR"):
+        conn.close()
+        raise HTTPException(status_code=400, detail="bid_route must be QIB_NON_ANCHOR or ANCHOR")
+
+    conn.execute(
+        """
+        UPDATE deal_state
+        SET proposed_bid_cr=?, bid_price=?, bid_route=?, stop_loss_waiver=?, updated_at=?
+        WHERE deal_id=?
+        """,
+        (
+            f"{req.proposed_bid_cr:.2f}",
+            f"{req.bid_price:.2f}" if req.bid_price else None,
+            route,
+            int(req.stop_loss_waiver),
+            utc_now_iso(),
+            deal_id,
+        ),
+    )
+    conn.commit()
+    append_audit(
+        conn, deal_id, st["current_version"], x_actor_id, "SIMULATE_BID", deal_id,
+        f"Bid={req.proposed_bid_cr:.2f} Cr | Route={route} | Waiver={req.stop_loss_waiver}",
+        "Updated proposed bid & route for live Policy/CME evaluation",
+    )
+    conn.close()
+
+    res = run_phase2(deal_id=deal_id, version=st["current_version"], actor_id=x_actor_id, verbose=False)
+    return {
+        "deal_id": deal_id,
+        "version": st["current_version"],
+        "overall_policy": res["overall_policy"],
+        "policy_result": res["policy_result"],
+        "parity": f"{res['parity_passed']}/{res['parity_total']}",
+    }
 
 
 @app.post("/api/v1/deals/{deal_id}/approve")

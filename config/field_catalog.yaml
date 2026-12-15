@@ -179,3 +179,59 @@ fields:
     unit: DATE
     severity: NON_CRITICAL
     description: "Listed peer closing market price disclosure date"
+
+  # --- P-12: WORKING CAPITAL, GROSS MARGIN & CASH FLOW TIE-OUT ---
+  COST_OF_MATERIALS_FY26:
+    field_name: COST_OF_MATERIALS
+    period: FY26
+    unit: INR_Cr
+    severity: OPTIONAL_ZERO
+    description: "FY26 Cost of Materials Consumed"
+  CHANGES_IN_INVENTORIES_FY26:
+    field_name: CHANGES_IN_INVENTORIES
+    period: FY26
+    unit: INR_Cr
+    severity: OPTIONAL_ZERO
+    description: "FY26 Changes in Inventories of Finished Goods / WIP"
+  INVENTORIES_FY26:
+    field_name: INVENTORIES
+    period: FY26
+    unit: INR_Cr
+    severity: OPTIONAL_ZERO
+    description: "FY26 Closing Inventories"
+  TRADE_RECEIVABLES_FY26:
+    field_name: TRADE_RECEIVABLES
+    period: FY26
+    unit: INR_Cr
+    severity: OPTIONAL_ZERO
+    description: "FY26 Closing Trade Receivables"
+  TRADE_PAYABLES_FY26:
+    field_name: TRADE_PAYABLES
+    period: FY26
+    unit: INR_Cr
+    severity: OPTIONAL_ZERO
+    description: "FY26 Closing Trade Payables"
+  NET_OCF_FY26:
+    field_name: NET_OCF
+    period: FY26
+    unit: INR_Cr
+    severity: NON_CRITICAL
+    description: "FY26 Net Cash Flow from Operating Activities"
+  NET_ICF_FY26:
+    field_name: NET_ICF
+    period: FY26
+    unit: INR_Cr
+    severity: NON_CRITICAL
+    description: "FY26 Net Cash Flow from Investing Activities"
+  NET_FCF_FY26:
+    field_name: NET_FCF
+    period: FY26
+    unit: INR_Cr
+    severity: NON_CRITICAL
+    description: "FY26 Net Cash Flow from Financing Activities"
+  NET_CASH_CHANGE_FY26:
+    field_name: NET_CASH_CHANGE
+    period: FY26
+    unit: INR_Cr
+    severity: NON_CRITICAL
+    description: "FY26 Net Increase/(Decrease) in Cash & Cash Equivalents"

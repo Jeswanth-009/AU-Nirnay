@@ -147,9 +147,10 @@ def find_statement_pages(doc: pymupdf.Document, start_pdf: int, end_pdf: int) ->
         is_bs = "total equity" in txt and "total assets" in txt
         is_bs_cont = "total current liabilities" in txt and "total equity and liabilities" in txt
         is_pl = "revenue from operations" in txt and ("profit" in txt or "loss" in txt)
+        is_pl_cont = ("earnings per" in txt and "diluted" in txt) or ("other comprehensive income" in txt and "total comprehensive income" in txt)
         is_cf = "operating activities" in txt and ("investing activities" in txt or "taxes paid" in txt)
-        is_cf_cont = "cash and cash equivalents at the end" in txt
-        if is_bs or is_bs_cont or is_pl or is_cf or is_cf_cont:
+        is_cf_cont = "cash and cash equivalents at the end" in txt or "net increase" in txt and "cash and cash equivalents" in txt
+        if is_bs or is_bs_cont or is_pl or is_pl_cont or is_cf or is_cf_cont:
             matched.append(pno)
     return matched
 
@@ -281,6 +282,7 @@ def extract_financial_rows(
         ("OTHER_INCOME", r"^other\s+income$", "PL"),
         ("TOTAL_INCOME", r"total\s+income", "PL"),
         ("COST_OF_MATERIALS", r"cost\s+of\s+materials\s+consumed", "PL"),
+        ("CHANGES_IN_INVENTORIES", r"changes?\s+in\s+inventories", "PL"),
         ("EMPLOYEE_BENEFITS", r"employee\s+benefits?\s+expense", "PL"),
         ("FINANCE_COSTS", r"finance\s+costs?", "PL"),
         ("DEPRECIATION", r"depreciation\s+and\s+amortis", "PL"),
@@ -288,7 +290,7 @@ def extract_financial_rows(
         ("TOTAL_EXPENSES", r"total\s+expenses", "PL"),
         ("RESTATED_PBT", r"restated\s+profit.*before\s+tax|profit\s+before\s+tax", "PL"),
         ("RESTATED_PAT", r"restated\s+profit.*(?:for\s+the\s+(?:year|period)|after\s+tax)|profit\s+for\s+the\s+(?:year|period)", "PL"),
-        ("DILUTED_EPS", r"diluted\s+(?:earnings|eps)", "PL"),
+        ("DILUTED_EPS", r"^(?:diluted(?:\s*(?:\(|in\s*(?:₹|rs\.?|inr)|₹|rs\.?)|$)|diluted\s+(?:earnings|eps))", "PL"),
         ("INTANGIBLE_ASSETS", r"intangible\s+assets$", "BS"),
         ("INVENTORIES", r"^inventories$", "BS"),
         ("TRADE_RECEIVABLES", r"trade\s+receivables$", "BS"),
@@ -296,8 +298,9 @@ def extract_financial_rows(
         ("OTHER_BANK_BALANCES", r"other\s+bank\s+balances", "BS"),
         ("TOTAL_ASSETS", r"^total\s+assets$", "BS"),
         ("TOTAL_EQUITY", r"^total\s+equity$", "BS"),
-        ("LONG_TERM_BORROWINGS", r"(?:long\s+term\s+)?borrowings$", "BS_NCL"),
-        ("SHORT_TERM_BORROWINGS", r"(?:short\s+term\s+)?borrowings$", "BS_CL"),
+        ("LONG_TERM_BORROWINGS", r"^(?:long[- ]term\s+)?borrowings\b", "BS_NCL"),
+        ("SHORT_TERM_BORROWINGS", r"^(?:short[- ]term\s+)?borrowings\b", "BS_CL"),
+        ("TRADE_PAYABLES", r"^(?:total\s+)?trade\s+payables\b|total\s+outstanding\s+dues\s+of\s+creditors\s+other\s+than\s+micro", "BS_CL"),
         ("OTHER_CURRENT_LIABILITIES", r"other\s+current\s+liabilities", "BS_CL"),
         ("TOTAL_CURRENT_LIABILITIES", r"total\s+current\s+liabilities", "BS"),
         ("TOTAL_LIABILITIES", r"^total\s+liabilities$", "BS"),
@@ -305,13 +308,18 @@ def extract_financial_rows(
         ("NET_OCF", r"net\s+cash.*operating\s+activities", "CF"),
         ("NET_ICF", r"net\s+cash.*investing\s+activities", "CF"),
         ("NET_FCF", r"net\s+cash.*financing\s+activities", "CF"),
-        ("NET_CASH_CHANGE", r"net\s+increase/\s*\(decrease\)\s+in\s+cash", "CF"),
+        ("NET_CASH_CHANGE", r"net\s+(?:increase|decrease).{0,35}in\s+cash|\(\s*a\s*\+\s*b\s*\+\s*c\s*\)", "CF"),
         ("ENDING_CASH", r"cash\s+and\s+cash\s+equivalents\s+at\s+the\s+end", "CF"),
     ]
 
     extracted: List[Dict[str, Any]] = []
     seen: set = set()
     bs_subctx = "BS"
+
+    doc_has_q1 = any(
+        bool(re.search(r"june\s+30,?\s*2026|30\s+june,?\s*2026|30[-/\.]06[-/\.]2026", doc[p - 1].get_text("text").lower()))
+        for p in target_pdf_pages
+    )
 
     with pdfplumber.open(pdf_path) as plumber_pdf:
         for pdf_pno in target_pdf_pages:
@@ -322,14 +330,27 @@ def extract_financial_rows(
             printed = read_printed_page_number(f_page)
             offset = (pdf_pno - printed) if printed is not None else None
 
-            if "statement of profit and loss" in lower_txt or "revenue from operations" in lower_txt:
+            if (
+                "statement of cash flow" in lower_txt
+                or "cash flow from operating activities" in lower_txt
+                or "cash flows from operating activities" in lower_txt
+                or "cash flow from financing activities" in lower_txt
+                or "cash and cash equivalents at the end" in lower_txt
+            ):
+                stmt_type = "CF"
+            elif (
+                "statement of profit and loss" in lower_txt
+                or "revenue from operations" in lower_txt
+                or ("earnings per" in lower_txt and "diluted" in lower_txt)
+                or "other comprehensive income" in lower_txt
+            ):
                 stmt_type = "PL"
-            elif "cash flow" in lower_txt or "operating activities" in lower_txt:
+            elif "operating activities" in lower_txt:
                 stmt_type = "CF"
             else:
                 stmt_type = "BS"
 
-            has_q1 = bool(re.search(r"june\s+30,\s*2026|30\s+june\s+2026", lower_txt))
+            has_q1 = doc_has_q1 or bool(re.search(r"june\s+30,\s*2026|30\s+june\s+2026", lower_txt))
             periods = (
                 [("Q1_FY27", "2026-06-30", "CONSOLIDATED"), ("FY26", "2026-03-31", "CONSOLIDATED"),
                  ("FY25", "2025-03-31", "CONSOLIDATED"), ("FY24", "2024-03-31", "STANDALONE")]
@@ -345,77 +366,101 @@ def extract_financial_rows(
             label_cutoff = col_x1s[0] - 58.0
             plumber_words = p_page.extract_words(x_tolerance=1.2, y_tolerance=3) or []
 
+            pending_wrapped_label = ""
             for line in group_words_into_lines(words):
-                label_words = [w[4] for w in line if w[2] < label_cutoff]
+                num_words = [w for w in line if w[0] > f_page.rect.width * 0.35 and DEC_TOKEN_RE.match(w[4])]
+                # Dynamic per-line cutoff prevents truncating long labels (e.g. Investing Activities (B))
+                line_cutoff = (min(w[0] for w in num_words) - 2.0) if num_words else label_cutoff
+                label_words = [w[4] for w in line if w[2] < line_cutoff]
                 raw_label = " ".join(label_words).strip()
-                clean_label = re.sub(r"^(?:[IVX]+\.|[0-9]+\.|[a-z]\)|[-–—•])\s*", "", raw_label, flags=re.IGNORECASE).strip()
+                clean_label = re.sub(
+                    r"^(?:(?:\([a-z0-9ivx]+\)|[IVX]+\.|[0-9]+\.|[a-z]\)|[-–—•])\s*)+",
+                    "",
+                    raw_label,
+                    flags=re.IGNORECASE,
+                ).strip()
+                clean_label = re.sub(r"\s+\d{1,2}[A-Za-z]?(?:\([a-z0-9]+\))?$", "", clean_label).strip()
                 low_lbl = clean_label.lower()
 
                 if stmt_type == "BS":
-                    if "non-current liabilities" in low_lbl or "non current liabilities" in low_lbl:
+                    if "total non-current liabilities" in low_lbl or "total non current liabilities" in low_lbl:
+                        bs_subctx = "BS_CL"
+                    elif "non-current liabilities" in low_lbl or "non current liabilities" in low_lbl:
                         bs_subctx = "BS_NCL"
                     elif "current liabilities" in low_lbl and "total" not in low_lbl and "other" not in low_lbl:
                         bs_subctx = "BS_CL"
-                    elif "assets" in low_lbl and "non-current" in low_lbl:
+                    elif "assets" in low_lbl and "non-current" in low_lbl and "total" not in low_lbl:
                         bs_subctx = "BS"
 
-                num_words = [w for w in line if w[0] > f_page.rect.width * 0.35 and DEC_TOKEN_RE.match(w[4])]
-                if not num_words or not clean_label:
+                if not num_words:
+                    # Remember 2-line wrapped labels (e.g. "Net Increase/(Decrease) in cash & cash equivalents")
+                    pending_wrapped_label = clean_label if (4 <= len(clean_label) <= 95) else ""
                     continue
 
-                for field_key, pat, req_ctx in label_rules:
-                    if req_ctx == "PL" and stmt_type != "PL":
-                        continue
-                    if req_ctx == "CF" and stmt_type != "CF":
-                        continue
-                    if req_ctx == "BS" and stmt_type != "BS":
-                        continue
-                    if req_ctx in ("BS_NCL", "BS_CL") and (stmt_type != "BS" or bs_subctx != req_ctx):
-                        continue
+                candidates = [c for c in (clean_label, f"{pending_wrapped_label} {clean_label}".strip() if pending_wrapped_label else "") if c]
+                pending_wrapped_label = ""
+                if not candidates:
+                    continue
 
-                    if re.search(pat, clean_label, re.IGNORECASE):
-                        for nw in num_words:
-                            best_col = min(range(len(col_x1s)), key=lambda i: abs(nw[2] - col_x1s[i]))
-                            if abs(nw[2] - col_x1s[best_col]) > 22.0 or best_col >= len(periods):
-                                continue
-                            per, pdate, basis = periods[best_col]
-                            dedup = (field_key, per)
-                            if dedup in seen:
-                                continue
-                            val = clean_decimal(nw[4])
-                            if val is None:
-                                continue
-                            seen.add(dedup)
-
-                            s_agree = 1.0 if matches_plumber_word(nw, val, plumber_words) else 0.5
-                            conf = round(0.40 * 1.0 + 0.35 * s_agree + 0.25 * 1.0, 2)
-                            bbox = {
-                                "x0": round(nw[0], 2),
-                                "y0": round(nw[1], 2),
-                                "x1": round(nw[2], 2),
-                                "y1": round(nw[3], 2),
-                                "pageWidth": round(f_page.rect.width, 2),
-                                "pageHeight": round(f_page.rect.height, 2),
-                            }
-                            extracted.append(
-                                {
-                                    "field_name": field_key,
-                                    "raw_value": str(val),
-                                    "unit": "INR" if field_key == "DILUTED_EPS" else "INR_Mn",
-                                    "period": per,
-                                    "period_date": pdate,
-                                    "basis": basis,
-                                    "printed_page": str(printed) if printed else None,
-                                    "pdf_page": pdf_pno,
-                                    "page_offset": offset,
-                                    "section_ref": f"Restated {stmt_type}",
-                                    "bbox": bbox,
-                                    "s_parser_agree": s_agree,
-                                    "confidence": conf,
-                                    "validation_status": "VERIFIED" if conf >= 0.85 else "NEEDS_REVIEW",
-                                }
-                            )
+                matched_rule = None
+                for cand_lbl in candidates:
+                    for field_key, pat, req_ctx in label_rules:
+                        if req_ctx == "PL" and stmt_type != "PL":
+                            continue
+                        if req_ctx == "CF" and stmt_type != "CF":
+                            continue
+                        if req_ctx == "BS" and stmt_type != "BS":
+                            continue
+                        if req_ctx in ("BS_NCL", "BS_CL") and (stmt_type != "BS" or bs_subctx != req_ctx):
+                            continue
+                        if re.search(pat, cand_lbl, re.IGNORECASE):
+                            matched_rule = field_key
+                            break
+                    if matched_rule:
                         break
+
+                if matched_rule:
+                    for nw in num_words:
+                        best_col = min(range(len(col_x1s)), key=lambda i: abs(nw[2] - col_x1s[i]))
+                        if abs(nw[2] - col_x1s[best_col]) > 22.0 or best_col >= len(periods):
+                            continue
+                        per, pdate, basis = periods[best_col]
+                        dedup = (matched_rule, per)
+                        if dedup in seen:
+                            continue
+                        val = clean_decimal(nw[4])
+                        if val is None:
+                            continue
+                        seen.add(dedup)
+
+                        s_agree = 1.0 if matches_plumber_word(nw, val, plumber_words) else 0.5
+                        conf = round(0.40 * 1.0 + 0.35 * s_agree + 0.25 * 1.0, 2)
+                        bbox = {
+                            "x0": round(nw[0], 2),
+                            "y0": round(nw[1], 2),
+                            "x1": round(nw[2], 2),
+                            "y1": round(nw[3], 2),
+                            "pageWidth": round(f_page.rect.width, 2),
+                            "pageHeight": round(f_page.rect.height, 2),
+                        }
+                        extracted.append(
+                            {
+                                "field_name": matched_rule,
+                                "raw_value": str(val),
+                                "unit": "INR" if matched_rule == "DILUTED_EPS" else "INR_Mn",
+                                "period": per,
+                                "period_date": pdate,
+                                "basis": basis,
+                                "printed_page": str(printed) if printed else None,
+                                "pdf_page": pdf_pno,
+                                "page_offset": offset,
+                                "section_ref": f"Restated {stmt_type}",
+                                "bbox": bbox,
+                                "s_parser_agree": s_agree,
+                                "confidence": conf,
+                                "validation_status": "VERIFIED" if conf >= 0.85 else "NEEDS_REVIEW",
+                            }
+                        )
     return extracted
 
 
