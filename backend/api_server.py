@@ -57,25 +57,25 @@ def on_startup() -> None:
 
 
 METRIC_LINEAGE_MAP: Dict[str, List[tuple]] = {
-    "M-01": [("TOTAL_EQUITY", "FY26")],
-    "M-02": [("ANCHOR_TOTAL_SHARES", "AS_OF_OFFER")],
+    "M-01": [("POST_ISSUE_SHARES", "AS_OF_OFFER"), ("CAP_PRICE", "AS_OF_OFFER")],
+    "M-02": [("OFS_SHARES", "AS_OF_OFFER"), ("CAP_PRICE", "AS_OF_OFFER")],
     "M-03": [("REVENUE_FROM_OPS", "FY26"), ("REVENUE_FROM_OPS", "FY25")],
     "M-04": [("SHORT_TERM_BORROWINGS", "FY26"), ("TOTAL_EQUITY", "FY26")],
     "M-05": [("RESTATED_PBT", "FY26"), ("REVENUE_FROM_OPS", "FY26"), ("DEPRECIATION", "FY26")],
     "M-06": [("RESTATED_PAT", "FY26"), ("REVENUE_FROM_OPS", "FY26")],
     "M-07": [("RESTATED_PAT", "FY26"), ("TOTAL_INCOME", "FY26")],
     "M-08": [("FINANCE_COSTS", "FY26"), ("RESTATED_PBT", "FY26")],
-    "M-09": [("DILUTED_EPS", "FY26")],
+    "M-09": [("CAP_PRICE", "AS_OF_OFFER"), ("DILUTED_EPS", "FY26")],
     "M-10": [("DILUTED_EPS", "FY26")],
     "M-11": [("DILUTED_EPS", "Q1_FY27")],
-    "M-12": [("TOTAL_EQUITY", "FY26")],
+    "M-12": [("TOTAL_EQUITY", "FY26"), ("POST_ISSUE_SHARES", "AS_OF_OFFER")],
     "M-13": [("SHORT_TERM_BORROWINGS", "FY26"), ("CASH_AND_BANK", "FY26"), ("OTHER_BANK_BALANCES", "FY26")],
-    "M-14": [("ANCHOR_TOTAL_SHARES", "AS_OF_OFFER")],
-    "M-15": [("TOTAL_EQUITY", "FY26")],
-    "M-16": [("REVENUE_FROM_OPS", "FY26")],
+    "M-14": [("OFS_SHARES", "AS_OF_OFFER"), ("ANCHOR_TOTAL_SHARES", "AS_OF_OFFER"), ("POST_ISSUE_SHARES", "AS_OF_OFFER")],
+    "M-15": [("POST_ISSUE_SHARES", "AS_OF_OFFER"), ("CAP_PRICE", "AS_OF_OFFER")],
+    "M-16": [("ORDER_BOOK", "FY26"), ("REVENUE_FROM_OPS", "FY26")],
     "GT-01": [("SHORT_TERM_BORROWINGS", "Q1_FY27"), ("TOTAL_EQUITY", "FY26")],
     "GT-02": [("REVENUE_FROM_OPS", "FY24"), ("REVENUE_FROM_OPS", "FY26")],
-    "GT-03": [("REVENUE_FROM_OPS", "FY26")],
+    "GT-03": [("PEER_DISCLOSURE_DATE", "AS_OF_OFFER")],
 }
 
 
@@ -177,6 +177,23 @@ def get_deal_summary(deal_id: str) -> Dict[str, Any]:
     ocr_items = [dict(r) for r in conn.execute("SELECT * FROM ocr_review_items WHERE deal_id=? ORDER BY item_id", (deal_id,))]
     comments = [dict(r) for r in conn.execute("SELECT * FROM reviewer_comments WHERE deal_id=? ORDER BY created_at DESC", (deal_id,))]
     audit_rows = [dict(r) for r in conn.execute("SELECT * FROM audit_events WHERE deal_id=? ORDER BY seq_no DESC LIMIT 50", (deal_id,))]
+    peers = [dict(r) for r in conn.execute("SELECT * FROM listed_peers WHERE deal_id=? ORDER BY company_name", (deal_id,))]
+    anchor_rows = [dict(r) for r in conn.execute("SELECT * FROM anchor_allocations WHERE deal_id=? ORDER BY category, sno", (deal_id,))]
+    narrative_facts = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM narrative_facts WHERE deal_id=? AND version=? ORDER BY section_key, rowid",
+            (deal_id, ver),
+        ).fetchall()
+    ]
+    if not narrative_facts:
+        narrative_facts = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM narrative_facts WHERE deal_id=? ORDER BY section_key, rowid",
+                (deal_id,),
+            ).fetchall()
+        ]
     chain = verify_audit_chain(conn)
     conn.close()
 
@@ -189,6 +206,9 @@ def get_deal_summary(deal_id: str) -> Dict[str, Any]:
         "compliance": compliance,
         "exceptions": exceptions,
         "ocr_items": ocr_items,
+        "listed_peers": peers,
+        "anchor_allocations": anchor_rows,
+        "narrative_facts": narrative_facts,
         "comments": comments,
         "audit_events": audit_rows,
         "audit_chain": chain,
@@ -220,9 +240,13 @@ def get_crop_image(filename: str) -> FileResponse:
 async def ingest_document(
     deal_id: str,
     file: UploadFile = File(...),
-    doc_type: str = Form("PUBLIC_SNAPSHOT"),
+    doc_type: str = Form("AUTO"),
     confidentiality: str = Form("PUBLIC"),
     retrieval_ts: Optional[str] = Form(None),
+    version_date: Optional[str] = Form(None),
+    source_owner: str = Form("FILING"),
+    primary_evidence_allowed: bool = Form(True),
+    license_flag: str = Form("STANDARD"),
     x_actor_id: str = Header("maker_dcm_01"),
 ) -> Dict[str, Any]:
     if APP_MODE == "SANDBOX" and confidentiality.upper() == "RESTRICTED":
@@ -244,6 +268,10 @@ async def ingest_document(
         confidentiality=confidentiality,
         actor_id=x_actor_id,
         retrieval_ts=retrieval_ts,
+        version_date=version_date,
+        source_owner=source_owner,
+        primary_evidence_allowed=primary_evidence_allowed,
+        license_flag=license_flag,
         verbose=False,
     )
     conn.close()

@@ -51,7 +51,6 @@ def _ensure_column(conn: sqlite3.Connection, table: str, col: str, ddl: str) -> 
 
 
 def init_all_tables(conn: Optional[sqlite3.Connection] = None) -> sqlite3.Connection:
-    owns_conn = conn is None
     if conn is None:
         conn = get_conn()
 
@@ -136,6 +135,41 @@ def init_all_tables(conn: Optional[sqlite3.Connection] = None) -> sqlite3.Connec
             investor_name TEXT NOT NULL,
             shares INTEGER NOT NULL,
             pdf_page INTEGER NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS listed_peers (
+            peer_id TEXT PRIMARY KEY,
+            deal_id TEXT NOT NULL,
+            version TEXT NOT NULL,
+            source_doc_id TEXT NOT NULL,
+            company_name TEXT NOT NULL,
+            basis TEXT NOT NULL,
+            face_value TEXT,
+            revenue_cr TEXT,
+            eps TEXT,
+            nav TEXT,
+            pe_ratio TEXT,
+            ronw_pct TEXT,
+            disclosure_date TEXT,
+            printed_page TEXT,
+            pdf_page INTEGER NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS narrative_facts (
+            fact_id TEXT PRIMARY KEY,
+            deal_id TEXT NOT NULL,
+            version TEXT NOT NULL,
+            source_doc_id TEXT NOT NULL,
+            section_key TEXT NOT NULL,
+            fact_category TEXT NOT NULL,
+            fact_text TEXT NOT NULL,
+            printed_page TEXT,
+            pdf_page INTEGER NOT NULL,
+            engine_used TEXT NOT NULL,
+            claim_verified INTEGER NOT NULL DEFAULT 1,
+            dropped_claims_json TEXT NOT NULL DEFAULT '[]',
             created_at TEXT NOT NULL
         );
 
@@ -250,7 +284,6 @@ def init_all_tables(conn: Optional[sqlite3.Connection] = None) -> sqlite3.Connec
         """
     )
 
-    # Safe non-destructive migrations for pre-existing au_nirnay.db tables
     _ensure_column(conn, "deal_state", "profile", "TEXT NOT NULL DEFAULT 'MAINBOARD'")
     _ensure_column(conn, "documents", "retrieval_ts", "TEXT")
     _ensure_column(conn, "documents", "version_date", "TEXT")

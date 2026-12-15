@@ -29,6 +29,7 @@ from backend.db import (
     utc_now_iso,
     verify_audit_chain,
 )
+from backend.narrative_extractor import extract_rhp_narratives
 
 OLLAMA_URL = "http://127.0.0.1:11434/api/generate"
 OLLAMA_MODEL = "qwen2.5:7b"
@@ -266,6 +267,17 @@ def build_ic_note_docx(
     compliance = [dict(r) for r in conn.execute("SELECT * FROM compliance_tests WHERE deal_id=? AND version=? ORDER BY rule_id", (deal_id, version))]
     exceptions = [dict(r) for r in conn.execute("SELECT * FROM exceptions WHERE deal_id=? AND version=? ORDER BY exception_id", (deal_id, version))]
     docs = [dict(r) for r in conn.execute("SELECT * FROM documents WHERE deal_id=? ORDER BY doc_id", (deal_id,))]
+    nar_rows = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM narrative_facts WHERE deal_id=? AND version=? ORDER BY section_key, rowid",
+            (deal_id, version),
+        ).fetchall()
+    ]
+    nar_by_sec: Dict[str, List[str]] = {}
+    for nr in nar_rows:
+        tag = f"[EXT | p.{nr['printed_page']} / PDF {nr['pdf_page']}] {nr['fact_text']}"
+        nar_by_sec.setdefault(nr["section_key"], []).append(tag)
 
     def mv(code: str) -> str:
         return metrics[code]["display_value"] if code in metrics else "N/A"
@@ -280,15 +292,13 @@ def build_ic_note_docx(
              f"[EXT] Credit Rating: CRISIL BBB+ / Stable; Policy Status: {policy_status}.",
          ], True),
         (2, "Company & Industry Overview",
-         [
-             "[EXT] Bengaluru-based defence electro-optics OEM designing thermal imaging, night-vision, and EO/IR systems across land, air, and naval platforms (DRHP/RHP Our Business).",
-             "[EXT] Export exposure sensitive to geopolitical procurement cycles and West Asia logistics delays (RHP Risk Factors).",
-         ], False),
+         nar_by_sec.get("OUR_BUSINESS") or [f"[EXT] {deal['issuer_name']} — see RHP Our Business section."], False),
         (3, "Issue Details & Objects of the Issue",
          [
              f"[EXT] Price Band: INR 665–700 (Face Value INR 2); 100% Offer for Sale (INR 0 proceeds to issuer; Objects: N/A).",
              f"[CALC] Ex-Anchor Offer Free Float {mv('M-14')}; Bank 1% Holding Ceiling INR {mv('M-15')} Cr.",
              "[EXT] Promoter pre-offer holding 17.43% (~14.01% post-offer after selling 19.60L shares), requiring CEAQ lock-in contribution.",
+             *nar_by_sec.get("OBJECTS_OF_OFFER", [])[:2],
          ], False),
         (4, "Financial Analysis (Unrounded Decimal Verified)",
          [
@@ -304,11 +314,8 @@ def build_ic_note_docx(
              "[EXT] Strong institutional anchor participation: 57.72% Domestic Mutual Funds (25 schemes) and 7.83% Domestic Life Insurers (9 schemes).",
          ], False),
         (6, "Key Risks & Governance Diligence",
-         [
-             "[EXT] Negative operating cash flow across FY25 (-136.12 Cr) and FY26 (-63.22 Cr) with elevated working capital.",
-             "[EXT] Related-party IP acquisition from CEAQ Singapore (~INR 183.19 Cr in late FY24) and INR 0.27/sh adjusted seller cost warrant IC diligence questions.",
-             f"[CALC] 31-Mar-2026 Confirmed Order Book Cover is {mv('M-16')} of FY26 revenue; Q1 FY27 posted net loss (EPS -3.20 -> {mv('M-11')}).",
-         ], True),
+         (nar_by_sec.get("RISK_FACTORS", [])[:3] + nar_by_sec.get("LITIGATION", [])[:2])
+         or [f"[CALC] 31-Mar-2026 Order Book Cover is {mv('M-16')}; Q1 FY27 Stub P/E: {mv('M-11')}."], True),
         (7, "Peer Valuation & Sensitivity",
          [
              f"[CALC] At INR 700 Cap: {mv('M-09')} Price/FY26 Diluted EPS, {mv('M-12')} P/B, and {mv('M-13')} EV/EBITDA (31-Mar basis).",
@@ -459,6 +466,7 @@ def run_phase3(
         for it in ocr_items:
             print(f"      - {it['item_id']} | Conf={it['confidence']:.2f} (OCR={it['s_ocr']}) | {it['validation_status']} | Crop={it['crop_png_path']}")
 
+    nar_stats = extract_rhp_narratives(conn, deal_id, version, use_llm=use_llm, actor_id=actor_id, verbose=verbose)
     docx_path, llm_stats = build_ic_note_docx(conn, deal_id, version, use_llm=use_llm)
     if verbose:
         print(f"\n[2/3] Automated IC Note   : {docx_path}")
@@ -479,6 +487,7 @@ def run_phase3(
         "deal_id": deal_id,
         "version": version,
         "ocr_count": len(ocr_items),
+        "narrative_stats": nar_stats,
         "docx_path": str(docx_path),
         "llm_stats": llm_stats,
         "audit_chain": chain,

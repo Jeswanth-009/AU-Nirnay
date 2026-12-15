@@ -1,0 +1,181 @@
+catalog_version: "1.0"
+description: "Mandatory Field Catalog for AU Nirnay IPO Appraisal Engine (P-08)"
+
+fields:
+  # --- CRITICAL OFFER & CAPITAL STRUCTURE ---
+  POST_ISSUE_SHARES:
+    period: AS_OF_OFFER
+    unit: SHARES
+    severity: CRITICAL
+    description: "Post-issue paid-up equity shares (Capital Structure)"
+  OFS_SHARES:
+    period: AS_OF_OFFER
+    unit: SHARES
+    severity: OPTIONAL_ZERO
+    description: "Offer for Sale equity shares (0 if 100% Fresh Issue)"
+  FRESH_ISSUE_SHARES:
+    period: AS_OF_OFFER
+    unit: SHARES
+    severity: OPTIONAL_ZERO
+    description: "Fresh Issue equity shares (0 if 100% OFS)"
+  CAP_PRICE:
+    period: AS_OF_OFFER
+    unit: INR
+    severity: CRITICAL
+    description: "Upper Price Band / Anchor Allocation Price"
+  FLOOR_PRICE:
+    period: AS_OF_OFFER
+    unit: INR
+    severity: NON_CRITICAL
+    description: "Lower Price Band (from Price Band Ad; needed for Floor P/E sensitivity)"
+  ANCHOR_TOTAL_SHARES:
+    period: AS_OF_OFFER
+    unit: SHARES
+    severity: OPTIONAL_ZERO
+    description: "Total locked Anchor shares (0 if pre-anchor)"
+
+  # --- CRITICAL RESTATED FINANCIALS (FY26 & FY25) ---
+  REVENUE_FROM_OPS_FY26:
+    field_name: REVENUE_FROM_OPS
+    period: FY26
+    unit: INR_Cr
+    severity: CRITICAL
+    description: "FY26 Revenue from Operations"
+  REVENUE_FROM_OPS_FY25:
+    field_name: REVENUE_FROM_OPS
+    period: FY25
+    unit: INR_Cr
+    severity: CRITICAL
+    description: "FY25 Revenue from Operations"
+  REVENUE_FROM_OPS_FY24:
+    field_name: REVENUE_FROM_OPS
+    period: FY24
+    unit: INR_Cr
+    severity: NON_CRITICAL
+    description: "FY24 Revenue from Operations"
+  TOTAL_INCOME_FY26:
+    field_name: TOTAL_INCOME
+    period: FY26
+    unit: INR_Cr
+    severity: CRITICAL
+    description: "FY26 Total Income"
+  RESTATED_PAT_FY26:
+    field_name: RESTATED_PAT
+    period: FY26
+    unit: INR_Cr
+    severity: CRITICAL
+    description: "FY26 Restated Profit After Tax"
+  RESTATED_PAT_FY25:
+    field_name: RESTATED_PAT
+    period: FY25
+    unit: INR_Cr
+    severity: CRITICAL
+    description: "FY25 Restated Profit After Tax"
+  RESTATED_PAT_FY24:
+    field_name: RESTATED_PAT
+    period: FY24
+    unit: INR_Cr
+    severity: NON_CRITICAL
+    description: "FY24 Restated Profit After Tax"
+  RESTATED_PBT_FY26:
+    field_name: RESTATED_PBT
+    period: FY26
+    unit: INR_Cr
+    severity: CRITICAL
+    description: "FY26 Restated Profit Before Tax"
+  FINANCE_COSTS_FY26:
+    field_name: FINANCE_COSTS
+    period: FY26
+    unit: INR_Cr
+    severity: CRITICAL
+    description: "FY26 Finance Costs"
+  DEPRECIATION_FY26:
+    field_name: DEPRECIATION
+    period: FY26
+    unit: INR_Cr
+    severity: CRITICAL
+    description: "FY26 Depreciation & Amortisation"
+  OTHER_INCOME_FY26:
+    field_name: OTHER_INCOME
+    period: FY26
+    unit: INR_Cr
+    severity: OPTIONAL_ZERO
+    description: "FY26 Other Income"
+  TOTAL_EQUITY_FY26:
+    field_name: TOTAL_EQUITY
+    period: FY26
+    unit: INR_Cr
+    severity: CRITICAL
+    description: "FY26 Total Equity (Net Worth)"
+  SHORT_TERM_BORROWINGS_FY26:
+    field_name: SHORT_TERM_BORROWINGS
+    period: FY26
+    unit: INR_Cr
+    severity: OPTIONAL_ZERO
+    description: "FY26 Short-Term Borrowings"
+  LONG_TERM_BORROWINGS_FY26:
+    field_name: LONG_TERM_BORROWINGS
+    period: FY26
+    unit: INR_Cr
+    severity: OPTIONAL_ZERO
+    description: "FY26 Long-Term Borrowings"
+  SHORT_TERM_BORROWINGS_Q1:
+    field_name: SHORT_TERM_BORROWINGS
+    period: Q1_FY27
+    unit: INR_Cr
+    severity: NON_CRITICAL
+    description: "Q1 FY27 Stub Borrowings (used for Period-Mismatch guard test)"
+  CASH_AND_BANK_FY26:
+    field_name: CASH_AND_BANK
+    period: FY26
+    unit: INR_Cr
+    severity: OPTIONAL_ZERO
+    description: "FY26 Cash and Cash Equivalents"
+  OTHER_BANK_BALANCES_FY26:
+    field_name: OTHER_BANK_BALANCES
+    period: FY26
+    unit: INR_Cr
+    severity: OPTIONAL_ZERO
+    description: "FY26 Other Bank Balances"
+  DILUTED_EPS_FY26:
+    field_name: DILUTED_EPS
+    period: FY26
+    unit: INR
+    severity: CRITICAL
+    description: "FY26 Diluted EPS"
+  DILUTED_EPS_Q1:
+    field_name: DILUTED_EPS
+    period: Q1_FY27
+    unit: INR
+    severity: NON_CRITICAL
+    description: "Q1 FY27 Stub Diluted EPS"
+  TOTAL_ASSETS_FY26:
+    field_name: TOTAL_ASSETS
+    period: FY26
+    unit: INR_Cr
+    severity: CRITICAL
+    description: "FY26 Total Assets (Balance Sheet tie-out)"
+  TOTAL_LIABILITIES_FY26:
+    field_name: TOTAL_LIABILITIES
+    period: FY26
+    unit: INR_Cr
+    severity: CRITICAL
+    description: "FY26 Total Liabilities (Balance Sheet tie-out)"
+
+  # --- NON-CRITICAL KPI & COMPLIANCE ENRICHMENT ---
+  ORDER_BOOK_FY26:
+    field_name: ORDER_BOOK
+    period: FY26
+    unit: INR_Cr
+    severity: NON_CRITICAL
+    description: "Confirmed Order Book (applicable to EPC/Defence/Capital Goods)"
+  CREDIT_RATING:
+    period: AS_OF_OFFER
+    unit: RATING
+    severity: NON_CRITICAL
+    description: "Long-term issuer credit rating"
+  PEER_DISCLOSURE_DATE:
+    period: AS_OF_OFFER
+    unit: DATE
+    severity: NON_CRITICAL
+    description: "Listed peer closing market price disclosure date"
