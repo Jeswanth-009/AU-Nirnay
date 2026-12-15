@@ -1,0 +1,27 @@
+profiles:
+  MAINBOARD:
+    label: "Mainboard IPO (NSE / BSE)"
+    sebi_regulation: "SEBI (ICDR) Regulations, 2018 — Reg 6(1) / 6(2)"
+    exchange_board: "NSE Mainboard / BSE Mainboard"
+    min_post_issue_mcap_cr: 2000.0
+    anchor_allowed: true
+    market_maker_required: false
+    min_market_maker_pct: 0.0
+    min_lot_application_inr: 15000
+    sme_liquidity_disclosure: false
+    ic_note_disclosures: []
+
+  SME:
+    label: "SME IPO (NSE Emerge / BSE SME)"
+    sebi_regulation: "SEBI (ICDR) Regulations, 2018 — Chapter IX / Reg 261"
+    exchange_board: "NSE Emerge / BSE SME"
+    min_post_issue_mcap_cr: 25.0
+    anchor_allowed: true
+    market_maker_required: true
+    min_market_maker_pct: 5.0
+    min_lot_application_inr: 200000
+    sme_liquidity_disclosure: true
+    ic_note_disclosures:
+      - "[EXT | SME PROFILE] SEBI ICDR Reg 261 requires mandatory 3-year Market Making with minimum 5.00% of total issue size reserved for the Market Maker."
+      - "[EXT | SME PROFILE] Minimum trading lot size is fixed at 2 lots (>= INR 2.00 Lakh), creating elevated post-listing exit illiquidity and wider bid-ask spreads vs. Mainboard issues."
+      - "[EXT | SME PROFILE] Mandatory 5% stop-loss execution carries heightened gap-down risk on SME circuit-filtered order books; IC liquidity waiver or exit plan required."

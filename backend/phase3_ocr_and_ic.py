@@ -3,10 +3,14 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
 import sqlite3
+import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -19,8 +23,10 @@ from rapidocr_onnxruntime import RapidOCR
 if str(Path(__file__).resolve().parent.parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from backend.chart_builder import build_ic_charts
 from backend.db import (
     ARTIFACTS_DIR,
+    CONFIG_DIR,
     CROPS_DIR,
     SUB_DIR,
     append_audit,
@@ -30,13 +36,15 @@ from backend.db import (
     verify_audit_chain,
 )
 from backend.narrative_extractor import extract_rhp_narratives
+from backend.phase2_engine import find_soffice, load_anchor_summary, load_live_fields, load_peers_rows
+from backend.policy_engine import load_profile_config
 
 OLLAMA_URL = "http://127.0.0.1:11434/api/generate"
 OLLAMA_MODEL = "qwen2.5:7b"
 
 
 # ---------------------------------------------------------------------------
-# 1. Scanned Policy OCR & PNG Crop Pipeline (Line-Merged RapidOCR)
+# 1. Scanned Policy OCR & PNG Crop Pipeline
 # ---------------------------------------------------------------------------
 def ensure_scanned_policy_fixture() -> Path:
     existing = sorted(SUB_DIR.glob("*Policy*.pdf")) + sorted(SUB_DIR.glob("*policy*.pdf"))
@@ -82,12 +90,21 @@ def run_scanned_policy_ocr(
     policy_pdf: Optional[Path] = None,
     skip_if_exists: bool = False,
 ) -> List[Dict[str, Any]]:
-    if skip_if_exists:
-        existing = conn.execute(
-            "SELECT * FROM ocr_review_items WHERE deal_id=? AND version=?", (deal_id, version)
+    existing_all = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM ocr_review_items WHERE deal_id=? AND item_id LIKE 'OCR-POL-%'",
+            (deal_id,),
         ).fetchall()
-        if existing:
-            return [dict(r) for r in existing]
+    ]
+    if skip_if_exists and existing_all:
+        return existing_all
+
+    verified_ids = {
+        r["item_id"]
+        for r in existing_all
+        if r["validation_status"] in ("HUMAN_VERIFIED", "REJECTED_REENTERED")
+    }
 
     target_pdf = policy_pdf or ensure_scanned_policy_fixture()
     doc = pymupdf.open(target_pdf)
@@ -140,6 +157,13 @@ def run_scanned_policy_ocr(
                     continue
                 if re.search(pat, full_txt, re.IGNORECASE):
                     matched_ids.add(rule_id)
+                    item_id = f"OCR-{rule_id}" if deal_id == "TONBO-2026" else f"OCR-{deal_id}-{rule_id}"
+                    if item_id in verified_ids:
+                        existing_row = next((r for r in existing_all if r["item_id"] == item_id), None)
+                        if existing_row:
+                            review_items.append(existing_row)
+                        continue
+
                     clip = pymupdf.Rect(
                         max(0, min(xs) - 20),
                         max(0, min(ys) - 16),
@@ -151,7 +175,6 @@ def run_scanned_policy_ocr(
 
                     s_agree = 0.50 if raw_text_len < 50 else 1.0
                     conf = round(0.55 * avg_ocr + 0.45 * s_agree, 2)
-                    item_id = f"OCR-{rule_id}" if deal_id == "TONBO-2026" else f"OCR-{deal_id}-{rule_id}"
                     item = {
                         "item_id": item_id,
                         "source_file": target_pdf.name,
@@ -195,7 +218,7 @@ def extract_number_tokens(text: str) -> Set[str]:
     norm = set()
     for t in raw:
         clean = t.replace(",", "")
-        if clean in {"2024", "2025", "2026", "2027", "1", "2", "3", "4", "5", "6", "7", "10", "14", "15", "30", "31", "90"}:
+        if clean in {"2023", "2024", "2025", "2026", "2027", "1", "2", "3", "4", "5", "6", "7", "10", "14", "15", "30", "31", "90"}:
             continue
         norm.add(clean.rstrip("0").rstrip(".") if "." in clean else clean)
     return norm
@@ -254,103 +277,253 @@ def call_local_ollama(section_name: str, verified_bullets: List[str]) -> Tuple[s
 
 
 # ---------------------------------------------------------------------------
-# 3. 10-Section Word IC Note Builder
+# 3. Headless LibreOffice DOCX -> PDF Converter (P-15)
+# ---------------------------------------------------------------------------
+def convert_docx_to_pdf(docx_path: Path) -> Optional[Path]:
+    soffice = find_soffice()
+    if not soffice or not docx_path.exists():
+        return None
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        profile_uri = (tmp / "lo_pdf_profile").as_uri()
+        cmd = [
+            soffice,
+            f"-env:UserInstallation={profile_uri}",
+            "--headless",
+            "--nofirststartwizard",
+            "--norestore",
+            "--convert-to",
+            "pdf",
+            "--outdir",
+            str(tmp),
+            str(docx_path),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+        gen_pdf = tmp / f"{docx_path.stem}.pdf"
+        if res.returncode == 0 and gen_pdf.exists():
+            dest_pdf = docx_path.with_suffix(".pdf")
+            shutil.copy2(gen_pdf, dest_pdf)
+            return dest_pdf
+    return None
+
+
+def _add_styled_table(doc_word: docx.Document, headers: List[str], rows: List[List[str]]) -> None:
+    if not rows:
+        return
+    tbl = doc_word.add_table(rows=1 + len(rows), cols=len(headers))
+    tbl.style = "Table Grid"
+    for ci, h in enumerate(headers):
+        cell = tbl.cell(0, ci)
+        cell.text = h
+        for p in cell.paragraphs:
+            for r in p.runs:
+                r.bold = True
+                r.font.size = Pt(8.5)
+    for ri, row in enumerate(rows, start=1):
+        for ci, val in enumerate(row):
+            cell = tbl.cell(ri, ci)
+            cell.text = str(val)
+            for p in cell.paragraphs:
+                for r in p.runs:
+                    r.font.size = Pt(8.0)
+
+
+# ---------------------------------------------------------------------------
+# 4. 100% SQLite-Driven 10-Section Word & PDF IC Note Builder (P-15 & P-16)
 # ---------------------------------------------------------------------------
 def build_ic_note_docx(
     conn: sqlite3.Connection,
     deal_id: str,
     version: str,
     use_llm: bool = True,
-) -> Tuple[Path, Dict[str, Any]]:
+) -> Tuple[Path, Optional[Path], Dict[str, Any], Dict[str, str]]:
     deal = ensure_deal(conn, deal_id, version=version)
+    profile_cfg = load_profile_config(CONFIG_DIR, str(deal.get("profile") or "MAINBOARD"))
+    is_sme = profile_cfg["profile"] == "SME"
+
+    live = load_live_fields(conn, deal_id, version)
+    anc_data = load_anchor_summary(conn, deal_id, version)
+    peers = load_peers_rows(conn, deal_id, version)
+
     metrics = {r["metric_code"]: dict(r) for r in conn.execute("SELECT * FROM calculated_metrics WHERE deal_id=? AND version=?", (deal_id, version))}
     compliance = [dict(r) for r in conn.execute("SELECT * FROM compliance_tests WHERE deal_id=? AND version=? ORDER BY rule_id", (deal_id, version))]
-    exceptions = [dict(r) for r in conn.execute("SELECT * FROM exceptions WHERE deal_id=? AND version=? ORDER BY exception_id", (deal_id, version))]
+    exceptions = [dict(r) for r in conn.execute("SELECT * FROM exceptions WHERE deal_id=? AND version=? ORDER BY severity, exception_id", (deal_id, version))]
     docs = [dict(r) for r in conn.execute("SELECT * FROM documents WHERE deal_id=? ORDER BY doc_id", (deal_id,))]
-    nar_rows = [
-        dict(r)
-        for r in conn.execute(
-            "SELECT * FROM narrative_facts WHERE deal_id=? AND version=? ORDER BY section_key, rowid",
-            (deal_id, version),
-        ).fetchall()
-    ]
+    nar_rows = [dict(r) for r in conn.execute("SELECT * FROM narrative_facts WHERE deal_id=? AND version=? ORDER BY section_key, rowid", (deal_id, version))]
+
     nar_by_sec: Dict[str, List[str]] = {}
     for nr in nar_rows:
-        tag = f"[EXT | p.{nr['printed_page']} / PDF {nr['pdf_page']}] {nr['fact_text']}"
-        nar_by_sec.setdefault(nr["section_key"], []).append(tag)
+        nar_by_sec.setdefault(nr["section_key"], []).append(
+            f"[EXT | p.{nr['printed_page']} / PDF {nr['pdf_page']}] {nr['fact_text']}"
+        )
 
     def mv(code: str) -> str:
-        return metrics[code]["display_value"] if code in metrics else "N/A"
+        return metrics[code]["display_value"] if code in metrics else "MISSING_INPUT"
 
+    def lf(name: str, period: str = "AS_OF_OFFER", default: str = "Not Disclosed") -> str:
+        rec = live.get((name, period))
+        return str(rec["raw_value"]) if rec else default
+
+    def lf_cit(name: str, period: str = "AS_OF_OFFER") -> str:
+        rec = live.get((name, period))
+        return f"{rec['detected_type']} p.{rec['printed_page']} (PDF {rec['pdf_page']})" if rec else "Pending source"
+
+    def lf_cr_str(name: str, period: str) -> str:
+        rec = live.get((name, period))
+        if not rec:
+            return "N/A"
+        try:
+            v = Decimal(rec["raw_value"])
+            if rec["unit"] == "INR_Mn":
+                v = v / Decimal("10")
+            return f"INR {v:,.2f} Cr"
+        except InvalidOperation:
+            return str(rec["raw_value"])
+
+    ofs_raw = lf("OFS_SHARES", "AS_OF_OFFER", "0")
+    fresh_raw = lf("FRESH_ISSUE_SHARES", "AS_OF_OFFER", "0")
+    try:
+        ofs_i = int(Decimal(ofs_raw))
+        fresh_i = int(Decimal(fresh_raw))
+    except InvalidOperation:
+        ofs_i, fresh_i = 0, 0
+    offer_type_desc = (
+        f"100% Offer for Sale of {ofs_i:,} equity shares (INR 0 fresh proceeds to issuer)"
+        if (ofs_i > 0 and fresh_i == 0)
+        else (
+            f"100% Fresh Issue of {fresh_i:,} equity shares"
+            if (fresh_i > 0 and ofs_i == 0)
+            else f"Combined Issue: Fresh {fresh_i:,} + OFS {ofs_i:,} equity shares"
+        )
+    )
+
+    cap_s = lf("CAP_PRICE", "AS_OF_OFFER", "TBD")
+    floor_s = lf("FLOOR_PRICE", "AS_OF_OFFER", "TBD")
+    fv_s = lf("FACE_VALUE", "AS_OF_OFFER", "TBD")
+    rating_s = lf("CREDIT_RATING", "AS_OF_OFFER", "Not Disclosed")
+    peer_dt_s = lf("PEER_DISCLOSURE_DATE", "AS_OF_OFFER", "N/A")
     policy_status = deal["overall_policy_status"]
+
     has_stale_ex = any(ex.get("category") == "STALE_SNAPSHOT" for ex in exceptions)
     stale_wm_active = bool(deal.get("stale_watermark")) or has_stale_ex
     stale_wm_text = (
         deal.get("stale_watermark_note")
         or "STALE MARKET DATA WATERMARK (>24h TTL): One or more public snapshots exceeded 24h freshness window."
     )
+
+    # Generate 3 SQLite-driven matplotlib charts
+    issuer_pe_float: Optional[float] = None
+    if "M-09" in metrics and metrics["M-09"].get("result_decimal"):
+        try:
+            issuer_pe_float = float(Decimal(metrics["M-09"]["result_decimal"]))
+        except Exception:
+            pass
+    chart_paths = build_ic_charts(
+        conn=conn,
+        deal_id=deal_id,
+        version=version,
+        issuer_name=deal["issuer_name"],
+        issuer_pe=issuer_pe_float,
+        peers=peers,
+        anchor_summary=anc_data,
+    )
+
+    # Dynamic Anchor summary bullets (zero hardcoded numbers)
+    anc_tot = anc_data["total_shares"]
+    if anc_tot > 0:
+        mf_pct = 100.0 * anc_data["mf_shares"] / anc_tot
+        ins_pct = 100.0 * anc_data["ins_shares"] / anc_tot
+        fpi_pct = max(0.0, 100.0 - mf_pct - ins_pct)
+        top5_sh = sum(r["shares"] for r in anc_data["top10"][:5])
+        top5_pct = 100.0 * top5_sh / anc_tot
+        anc_bullets = [
+            f"[EXT] Parsed all {anc_data['all_count']} investor rows from Anchor Intimation Letter: exact tie-out = {anc_tot:,} shares (Top-5 concentration: {top5_pct:.2f}%).",
+            f"[CALC] Domestic Mutual Funds: {mf_pct:.2f}% ({anc_data['mf_count']} schemes; >=33.33% SEBI floor -> {'PASS' if mf_pct >= 33.33 else 'FAIL'}); Life Insurers: {ins_pct:.2f}% ({anc_data['ins_count']} schemes; >=6.67% floor -> {'PASS' if ins_pct >= 6.67 else 'FAIL'}); FPIs/Others: {fpi_pct:.2f}%.",
+            "[EXT] Mandatory SEBI 50% 30-day / 50% 90-day anchor lock-in triggers LOCKIN_CONFLICT against a 5% stop-loss on anchor bids.",
+        ]
+    else:
+        anc_bullets = [
+            "[EXT] Anchor Intimation Letter not yet ingested for this deal — anchor investor mix pending upload.",
+        ]
+
+    # Dynamic Strengths & Risks strictly from SQLite metrics + extracted narratives + open exceptions
+    strengths_bullets = [
+        f"[CALC] Operating EBITDA Margin: {mv('M-05')} | Gross Margin: {mv('M-20')} | PAT Margin (on Rev): {mv('M-06')}.",
+        f"[CALC] Balance Sheet & Return Profile: Debt/Equity {mv('M-04')}, Interest Coverage {mv('M-08')}, ROCE {mv('M-17')}, ROE {mv('M-18')}.",
+    ]
+    if mv("M-16") != "MISSING_INPUT":
+        strengths_bullets.append(f"[CALC] Confirmed Order Book Cover: {mv('M-16')} of FY26 Revenue ({lf_cit('ORDER_BOOK', 'FY26')}).")
+    if anc_tot > 0:
+        strengths_bullets.append(f"[EXT] Institutional Anchor Book participation across {anc_data['all_count']} investors ({anc_data['mf_count']} domestic MF schemes).")
+    strengths_bullets.extend(nar_by_sec.get("OUR_BUSINESS", [])[:2])
+
+    risks_bullets: List[str] = []
+    if mv("M-21") != "MISSING_INPUT":
+        risks_bullets.append(f"[CALC] Cash Flow & Working Capital Watch: Cash Conversion (OCF/PAT) = {mv('M-21')} (FY26 OCF: {lf_cr_str('NET_OCF', 'FY26')}); Net Working Capital Days = {mv('M-19')}.")
+    if mv("M-11") == "NM":
+        risks_bullets.append(f"[CALC] Stub Period Profitability: Q1 FY27 Diluted EPS is negative ({lf('DILUTED_EPS', 'Q1_FY27')}); Q1 Stub P/E masked to NM ({lf_cit('DILUTED_EPS', 'Q1_FY27')}).")
+    risks_bullets.extend(nar_by_sec.get("RISK_FACTORS", [])[:3])
+    risks_bullets.extend(nar_by_sec.get("LITIGATION", [])[:2])
+    if is_sme:
+        risks_bullets.extend(profile_cfg.get("ic_note_disclosures", []))
+
+    open_ex = [ex for ex in exceptions if ex["adjudication_status"] == "OPEN"]
+    fail_rules = [c for c in compliance if c["status"] == "FAIL"]
+
     sections_spec = [
         (1, "Executive Summary",
          [
-             f"[EXT] {deal['issuer_name']} — 100% Offer for Sale of 1,21,74,046 shares at INR 665–700 (Oct 10 RHP).",
-             f"[CALC] Offer Size INR {mv('M-02')} Cr; Post-Issue Market Cap INR {mv('M-01')} Cr at INR 700 cap.",
-             f"[CALC] FY26 Consolidated Revenue YoY {mv('M-03')}; PAT Margin {mv('M-06')}; Price/FY26 Diluted EPS {mv('M-09')}.",
-             f"[EXT] Credit Rating: CRISIL BBB+ / Stable; Policy Status: {policy_status}.",
+             f"[EXT] {deal['issuer_name']} ({profile_cfg['label']}) — {offer_type_desc} ({lf_cit('OFS_SHARES')}).",
+             f"[CALC] Price Band: INR {floor_s}–{cap_s} (Face Value INR {fv_s}) | Issue Size: INR {mv('M-02')} Cr | Post-Issue Market Cap: INR {mv('M-01')} Cr.",
+             f"[CALC] FY26 Revenue {lf_cr_str('REVENUE_FROM_OPS', 'FY26')} (YoY {mv('M-03')}) | FY26 PAT {lf_cr_str('RESTATED_PAT', 'FY26')} (Margin {mv('M-06')}) | P/E @ Cap {mv('M-09')}.",
+             f"[EXT] Credit Rating: {rating_s} ({lf_cit('CREDIT_RATING')}) | Overall Policy Gate: {policy_status} ({len(open_ex)} open exception(s)).",
          ], True),
         (2, "Company & Industry Overview",
-         nar_by_sec.get("OUR_BUSINESS") or [f"[EXT] {deal['issuer_name']} — see RHP Our Business section."], False),
+         nar_by_sec.get("OUR_BUSINESS") or [f"[EXT] {deal['issuer_name']} business overview pending full RHP narrative routing."],
+         False),
         (3, "Issue Details & Objects of the Issue",
          [
-             f"[EXT] Price Band: INR 665–700 (Face Value INR 2); 100% Offer for Sale (INR 0 proceeds to issuer; Objects: N/A).",
-             f"[CALC] Ex-Anchor Offer Free Float {mv('M-14')}; Bank 1% Holding Ceiling INR {mv('M-15')} Cr.",
-             "[EXT] Promoter pre-offer holding 17.43% (~14.01% post-offer after selling 19.60L shares), requiring CEAQ lock-in contribution.",
-             *nar_by_sec.get("OBJECTS_OF_OFFER", [])[:2],
-         ], False),
+             f"[EXT] Offer Profile: {profile_cfg['label']} under {profile_cfg['sebi_regulation']}.",
+             f"[EXT] Structure: {offer_type_desc}; Price Band INR {floor_s}–{cap_s} (Face Value INR {fv_s}).",
+             f"[CALC] Ex-Anchor Offer Free Float: {mv('M-14')} | Bank 1% Holding Ceiling: INR {mv('M-15')} Cr.",
+         ] + nar_by_sec.get("OBJECTS_OF_OFFER", [])[:2] + (profile_cfg.get("ic_note_disclosures", [])[:1] if is_sme else []),
+         False),
         (4, "Financial Analysis (Unrounded Decimal Verified)",
          [
-             f"[CALC] FY26 Consolidated Revenue YoY: {mv('M-03')} (2-Yr CAGR from FY24 Standalone blocked via BASIS_MISMATCH_BLOCKED).",
-             f"[CALC] FY26 Operating EBITDA Margin: {mv('M-05')}; PAT Margin on Revenue: {mv('M-06')} (on Total Income: {mv('M-07')}).",
-             f"[CALC] 31-Mar-2026 Debt/Equity: {mv('M-04')} (30-Jun Q1 debt blocked from 31-Mar column); Interest Coverage: {mv('M-08')}.",
-             "[EXT] FY26 Balance Sheet Tie-Out verified (Delta = 0.00 Cr); Q1 FY27 posted negative stub EPS (-3.20; P/E masked to NM).",
-         ], True),
-        (5, "Key Strengths",
-         [
-             "[EXT] Vertically integrated electro-optics IP ownership post-FY24 acquisition (royalty fell from INR 10.51 Cr to Nil).",
-             f"[CALC] Healthy operating margin profile ({mv('M-05')} EBITDA margin) with modest leverage ({mv('M-04')} D/E, {mv('M-08')} ICR).",
-             "[EXT] Strong institutional anchor participation: 57.72% Domestic Mutual Funds (25 schemes) and 7.83% Domestic Life Insurers (9 schemes).",
-         ], False),
-        (6, "Key Risks & Governance Diligence",
-         (nar_by_sec.get("RISK_FACTORS", [])[:3] + nar_by_sec.get("LITIGATION", [])[:2])
-         or [f"[CALC] 31-Mar-2026 Order Book Cover is {mv('M-16')}; Q1 FY27 Stub P/E: {mv('M-11')}."], True),
+             f"[CALC] Revenue Trajectory: FY24 {lf_cr_str('REVENUE_FROM_OPS', 'FY24')} -> FY25 {lf_cr_str('REVENUE_FROM_OPS', 'FY25')} -> FY26 {lf_cr_str('REVENUE_FROM_OPS', 'FY26')} (FY25-26 Consolidated YoY: {mv('M-03')}).",
+             f"[CALC] Margins & Returns: Gross {mv('M-20')}, EBITDA {mv('M-05')}, PAT on Rev {mv('M-06')} (on Total Inc. {mv('M-07')}), ROCE {mv('M-17')}, ROE {mv('M-18')}.",
+             f"[CALC] Leverage & Cash Flow: 31-Mar Debt/Equity {mv('M-04')}, Interest Coverage {mv('M-08')}, Working Capital Days {mv('M-19')}, Cash Conversion (OCF/PAT) {mv('M-21')}.",
+         ] + nar_by_sec.get("MDA", [])[:2],
+         True),
+        (5, "Key Strengths", strengths_bullets, False),
+        (6, "Key Risks & Governance Diligence", risks_bullets or ["[EXT] Review RHP Risk Factors & Outstanding Litigation prior to IC."], True),
         (7, "Peer Valuation & Sensitivity",
          [
-             f"[CALC] At INR 700 Cap: {mv('M-09')} Price/FY26 Diluted EPS, {mv('M-12')} P/B, and {mv('M-13')} EV/EBITDA (31-Mar basis).",
-             f"[CALC] Floor Sensitivity (INR 665): {mv('M-10')} Price/FY26 Diluted EPS; Q1 FY27 Stub P/E: {mv('M-11')}.",
-             "[EXT] Five listed defence peers dated 7-Oct-2026 — flagged DISCLOSURE_DATE_LAG for pre-IC refresh.",
+             f"[CALC] Valuation @ Cap ({cap_s}): Price/FY26 Diluted EPS {mv('M-09')} | P/B {mv('M-12')} | EV/EBITDA {mv('M-13')}.",
+             f"[CALC] Sensitivity @ Floor ({floor_s}): Price/FY26 Diluted EPS {mv('M-10')} | Q1 FY27 Stub P/E {mv('M-11')}.",
+             f"[EXT] Benchmarked against {len(peers)} listed industry peer(s) extracted from RHP Basis for Offer Price (closing prices dated {peer_dt_s}).",
          ], False),
-        (8, "Anchor Book Assessment (14 Oct 2026)",
-         [
-             "[EXT] Parsed all 43 investor rows from BSE Anchor Intimation Letter: exact tie-out = 36,48,013 shares (INR 255.36 Cr at INR 700; Top-5 = 31.69%).",
-             "[CALC] Domestic Mutual Funds: 57.72% (>= 33.33% SEBI floor -> PASS); Domestic Life Insurers: 7.83% (>= 6.67% SEBI floor -> PASS); FPIs/Others: 34.45%.",
-             "[EXT] Mandatory 50% 30-day / 50% 90-day anchor lock-in triggers LOCKIN_CONFLICT against a 5% stop-loss on anchor bids.",
-         ], False),
+        (8, "Anchor Book Assessment", anc_bullets, False),
         (9, "Policy Compliance, Exposure Limits & Exceptions",
          [
-             f"[CALC] OVERALL POLICY CONCLUSION: {policy_status} — fail-closed until AU Bank's Investment Policy clauses and CME balances are verified.",
-             f"[CALC] Evaluated {len(compliance)} policy/RBI SFB CME rules (40% Tier 1 aggregate / 20% Tier 1 direct) and logged {len(exceptions)} exceptions.",
+             f"[CALC] OVERALL POLICY CONCLUSION: {policy_status} | Proposed Bid: INR {deal.get('proposed_bid_cr', '25.00')} Cr | Route: {deal.get('bid_route', 'QIB_NON_ANCHOR')}.",
+             f"[CALC] Evaluated {len(compliance)} policy/regulatory rules ({len(fail_rules)} FAIL) and logged {len(exceptions)} exceptions ({len(open_ex)} OPEN).",
          ], True),
     ]
 
+    # Build Word Document
     doc_word = docx.Document()
     for sec in doc_word.sections:
-        sec.top_margin = Inches(0.7)
-        sec.bottom_margin = Inches(0.7)
-        sec.left_margin = Inches(0.75)
-        sec.right_margin = Inches(0.75)
+        sec.top_margin = Inches(0.65)
+        sec.bottom_margin = Inches(0.65)
+        sec.left_margin = Inches(0.7)
+        sec.right_margin = Inches(0.7)
         hdr = sec.header.paragraphs[0]
         hdr.alignment = WD_ALIGN_PARAGRAPH.CENTER
         wm_suffix = "  |  STALE DATA WATERMARK (>24h TTL)" if stale_wm_active else ""
-        r_hdr = hdr.add_run(f"AU NIRNAY DRAFT IC NOTE — POLICY STATUS: {policy_status} (HUMAN APPROVAL REQUIRED — ZERO AUTO-DECISIONS){wm_suffix}")
+        r_hdr = hdr.add_run(
+            f"AU NIRNAY DRAFT IC NOTE ({profile_cfg['profile']}) — POLICY: {policy_status} (HUMAN APPROVAL REQUIRED — ZERO AUTO-DECISIONS){wm_suffix}"
+        )
         r_hdr.font.size = Pt(8)
         r_hdr.font.bold = True
         r_hdr.font.color.rgb = RGBColor(0x99, 0x1B, 0x1B)
@@ -364,9 +537,9 @@ def build_ic_note_docx(
     passed_cnt = sum(1 for m in metrics.values() if m["parity_passed"] == 1)
     meta = doc_word.add_paragraph()
     meta.add_run(
-        f"Deal ID: {deal_id}  |  Version: {version}  |  As-Of Date: {deal['as_of_date']}  |  "
-        f"Excel Parity: {passed_cnt}/{len(metrics)} Verified  |  Overall Policy Gate: {policy_status}"
-    ).font.size = Pt(9.5)
+        f"Deal ID: {deal_id}  |  Profile: {profile_cfg['label']}  |  Version: {version}  |  "
+        f"As-Of Date: {deal['as_of_date']}  |  Excel Parity: {passed_cnt}/{len(metrics)} Verified  |  Policy Gate: {policy_status}"
+    ).font.size = Pt(9.0)
 
     if stale_wm_active:
         p_wm = doc_word.add_paragraph()
@@ -386,7 +559,41 @@ def build_ic_note_docx(
             p = doc_word.add_paragraph(b, style="List Bullet")
             p.paragraph_format.space_after = Pt(2)
             for run in p.runs:
-                run.font.size = Pt(9.5)
+                run.font.size = Pt(9.2)
+
+        # Embed dynamic SQLite tables & charts inside Sections 4, 7, 8, and 9
+        if num == 4:
+            fin_codes = ["M-03", "M-04", "M-05", "M-06", "M-08", "M-17", "M-18", "M-19", "M-20", "M-21"]
+            fin_rows = [
+                [c, metrics[c]["metric_name"], metrics[c]["display_value"], metrics[c]["exception_status"]]
+                for c in fin_codes if c in metrics
+            ]
+            _add_styled_table(doc_word, ["Code", "Verified Metric", "Value", "Guard Status"], fin_rows)
+            if "financial_trajectory" in chart_paths:
+                doc_word.add_picture(str(chart_paths["financial_trajectory"]), width=Inches(6.2))
+
+        elif num == 7:
+            peer_rows_tbl = [
+                [
+                    pr["company_name"], pr["basis"], pr["revenue_cr"] or "N/A",
+                    pr["eps"] or "N/A", pr["pe_ratio"] or "N/A", pr["nav"] or "N/A",
+                    f"p.{pr['printed_page']} ({pr['disclosure_date'] or peer_dt_s})",
+                ]
+                for pr in peers
+            ]
+            _add_styled_table(doc_word, ["Listed Peer", "Basis", "Rev (Cr)", "EPS", "P/E", "NAV", "Source"], peer_rows_tbl)
+            if "peer_valuation" in chart_paths:
+                doc_word.add_picture(str(chart_paths["peer_valuation"]), width=Inches(6.2))
+
+        elif num == 8 and "anchor_mix" in chart_paths:
+            doc_word.add_picture(str(chart_paths["anchor_mix"]), width=Inches(5.6))
+
+        elif num == 9:
+            cmp_rows_tbl = [
+                [c["rule_id"], c["rule_name"], c["threshold_expr"], c["actual_value"] or "", c["headroom_value"] or "", c["status"]]
+                for c in compliance
+            ]
+            _add_styled_table(doc_word, ["Rule", "Check", "Threshold", "Actual", "Headroom", "Status"], cmp_rows_tbl)
 
         ai_text = ""
         dropped: List[str] = []
@@ -403,11 +610,11 @@ def build_ic_note_docx(
             p_ai = doc_word.add_paragraph()
             r_tag = p_ai.add_run(f"[AI-SYNTH | {engine_used} | ClaimVerifier={'PASS' if verifier_ok else 'FILTERED'}] ")
             r_tag.bold = True
-            r_tag.font.size = Pt(9)
+            r_tag.font.size = Pt(8.8)
             r_tag.font.color.rgb = RGBColor(0x1D, 0x4E, 0xD8)
             r_body = p_ai.add_run(ai_text)
             r_body.italic = True
-            r_body.font.size = Pt(9.5)
+            r_body.font.size = Pt(9.2)
 
         conn.execute(
             """
@@ -419,8 +626,8 @@ def build_ic_note_docx(
             """,
             (
                 f"SEC-{num:02d}{ver_suffix}", deal_id, version, num, name,
-                json.dumps([b for b in bullets if b.startswith("[EXT]")]),
-                json.dumps([b for b in bullets if b.startswith("[CALC]")]),
+                json.dumps([b for b in bullets if b.startswith("[EXT")]),
+                json.dumps([b for b in bullets if b.startswith("[CALC")]),
                 ai_text, int(verifier_ok), json.dumps(dropped),
                 json.dumps([d["file_name"] for d in docs]), "PENDING",
             ),
@@ -429,14 +636,13 @@ def build_ic_note_docx(
     doc_word.add_heading("10. Human Investment Committee Decision & Approval Fields (Blank — Never Auto-Filled)", level=2)
     tbl = doc_word.add_table(rows=5, cols=2)
     tbl.style = "Table Grid"
-    blank_fields = [
+    for idx, (k, v) in enumerate([
         ("Final Committee View (Bid / Do Not Bid / Defer)", "[   BLANK — COMPLETED STRICTLY BY AU BANKERS   ]"),
         ("Approved Bid Size (INR Cr) & Price / Cut-Off", "[   ]"),
         ("Proposed Route (QIB Non-Anchor / Anchor w/ Waiver)", "[   ]"),
         ("Conditions / Covenants / Management Clarifications", "[   ]"),
         ("4-Eyes Sign-Off (Maker ≠ Checker, Name & Timestamp)", "Maker: [               ]   |   Checker: [               ]"),
-    ]
-    for idx, (k, v) in enumerate(blank_fields):
+    ]):
         tbl.cell(idx, 0).text = k
         tbl.cell(idx, 1).text = v
 
@@ -455,41 +661,79 @@ def build_ic_note_docx(
     file_prefix = "Tonbo" if deal_id == "TONBO-2026" else deal_id
     out_docx = ARTIFACTS_DIR / f"{file_prefix}_IC_Note_{version}.docx"
     doc_word.save(out_docx)
-    return out_docx, llm_stats
+    out_pdf = convert_docx_to_pdf(out_docx)
+
+    return out_docx, out_pdf, llm_stats, {k: str(v) for k, v in chart_paths.items()}
 
 
 # ---------------------------------------------------------------------------
-# 4. Reusable Service Entrypoint
+# 5. Reusable Service Entrypoint
 # ---------------------------------------------------------------------------
 def run_phase3(
     deal_id: str = "TONBO-2026",
     version: str = "v1.0",
     actor_id: str = "SYSTEM",
     use_llm: bool = True,
+    skip_ocr: bool = False,
+    reuse_narratives: bool = False,
     verbose: bool = True,
 ) -> Dict[str, Any]:
     conn = init_all_tables()
     ensure_deal(conn, deal_id, version=version)
 
     if verbose:
-        print(f"=== AU NIRNAY PHASE 3: SCANNED OCR CROPS + LOCAL QWEN2.5-7B + WORD IC NOTE ({deal_id} | {version}) ===\n")
+        print(f"=== AU NIRNAY PHASE 3: OCR + NARRATIVES + DYNAMIC WORD/PDF IC NOTE ({deal_id} | {version}) ===\n")
 
-    ocr_items = run_scanned_policy_ocr(conn, deal_id, version)
+    ocr_items = run_scanned_policy_ocr(conn, deal_id, version, skip_if_exists=skip_ocr)
     if verbose:
-        print(f"[1/3] Scanned Policy OCR  : {len(ocr_items)} policy clauses detected & cropped -> {CROPS_DIR}")
+        print(f"[1/3] Scanned Policy OCR  : {len(ocr_items)} policy clauses active -> {CROPS_DIR}")
         for it in ocr_items:
             print(f"      - {it['item_id']} | Conf={it['confidence']:.2f} (OCR={it['s_ocr']}) | {it['validation_status']} | Crop={it['crop_png_path']}")
 
-    nar_stats = extract_rhp_narratives(conn, deal_id, version, use_llm=use_llm, actor_id=actor_id, verbose=verbose)
-    docx_path, llm_stats = build_ic_note_docx(conn, deal_id, version, use_llm=use_llm)
+    nar_stats: Dict[str, Any] = {"reused": False, "extracted": 0}
+    if reuse_narratives:
+        existing_nar = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM narrative_facts WHERE deal_id=? ORDER BY created_at DESC", (deal_id,)).fetchall()
+        ]
+        if existing_nar:
+            latest_ver = existing_nar[0]["version"]
+            src_rows = [r for r in existing_nar if r["version"] == latest_ver]
+            if latest_ver != version:
+                conn.execute("DELETE FROM narrative_facts WHERE deal_id=? AND version=?", (deal_id, version))
+                for r in src_rows:
+                    conn.execute(
+                        """
+                        INSERT INTO narrative_facts
+                            (fact_id, deal_id, version, source_doc_id, section_key, fact_category,
+                             fact_text, printed_page, pdf_page, engine_used, claim_verified,
+                             dropped_claims_json, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            f"{r['fact_id'].split('@')[0]}@{version}", deal_id, version,
+                            r["source_doc_id"], r["section_key"], r["fact_category"],
+                            r["fact_text"], r["printed_page"], r["pdf_page"],
+                            r["engine_used"], r["claim_verified"], r["dropped_claims_json"], utc_now_iso(),
+                        ),
+                    )
+                conn.commit()
+            nar_stats = {"reused": True, "reused_from": latest_ver, "extracted": len(src_rows)}
+        else:
+            nar_stats = extract_rhp_narratives(conn, deal_id, version, use_llm=use_llm, actor_id=actor_id, verbose=verbose)
+    else:
+        nar_stats = extract_rhp_narratives(conn, deal_id, version, use_llm=use_llm, actor_id=actor_id, verbose=verbose)
+
+    docx_path, pdf_path, llm_stats, charts = build_ic_note_docx(conn, deal_id, version, use_llm=use_llm)
     if verbose:
         print(f"\n[2/3] Automated IC Note   : {docx_path}")
+        print(f"      PDF Export          : {pdf_path or 'SKIPPED'} | Embedded Charts: {list(charts.keys())}")
         print(f"      Local Qwen2.5-7B    : {llm_stats['ollama_calls']} live LLM sections | {llm_stats['fallbacks']} fallbacks | {llm_stats['dropped_claims']} unbound claims stripped")
 
     ev_hash = append_audit(
         conn, deal_id, version, actor_id, "BUILD_IC_NOTE", docx_path.name,
-        f"OCR={len(ocr_items)}, LLM={llm_stats['ollama_calls']}",
-        "Generated 10-section IC Note & OCR verification crops",
+        f"OCR={len(ocr_items)}, Charts={len(charts)}, PDF={'OK' if pdf_path else 'NONE'}, LLM={llm_stats['ollama_calls']}",
+        "Generated dynamic 10-section Word & PDF IC Note with embedded charts",
     )
     chain = verify_audit_chain(conn)
     if verbose:
@@ -503,6 +747,8 @@ def run_phase3(
         "ocr_count": len(ocr_items),
         "narrative_stats": nar_stats,
         "docx_path": str(docx_path),
+        "pdf_path": str(pdf_path) if pdf_path else None,
+        "charts": charts,
         "llm_stats": llm_stats,
         "audit_chain": chain,
         "audit_hash": ev_hash,
@@ -510,7 +756,7 @@ def run_phase3(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="AU Nirnay Phase 3 OCR & IC Note")
+    parser = argparse.ArgumentParser(description="AU Nirnay Phase 3 OCR & Dynamic Word/PDF IC Note")
     parser.add_argument("--deal-id", default="TONBO-2026")
     parser.add_argument("--version", default="v1.0")
     parser.add_argument("--no-llm", action="store_true")

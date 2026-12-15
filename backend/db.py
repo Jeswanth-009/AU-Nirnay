@@ -267,6 +267,20 @@ def init_all_tables(conn: Optional[sqlite3.Connection] = None) -> sqlite3.Connec
             created_at TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS deal_versions (
+            version_pk TEXT PRIMARY KEY,
+            deal_id TEXT NOT NULL,
+            version TEXT NOT NULL,
+            parent_version TEXT,
+            created_by TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            parity_summary TEXT NOT NULL,
+            overall_policy TEXT NOT NULL,
+            diff_json TEXT NOT NULL DEFAULT '{}',
+            artifacts_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS audit_events (
             seq_no INTEGER PRIMARY KEY AUTOINCREMENT,
             event_id TEXT UNIQUE NOT NULL,
@@ -390,3 +404,53 @@ def verify_audit_chain(conn: sqlite3.Connection) -> Dict[str, Any]:
             return {"intact": False, "total": len(rows), "broken_at": idx, "head_hash": None}
         expected_prev = r["event_hash"]
     return {"intact": True, "total": len(rows), "broken_at": None, "head_hash": expected_prev if rows else None}
+
+
+def version_tuple(ver: str) -> tuple[int, int]:
+    """Converts 'v1.10' -> (1, 10) for reliable additive version comparisons."""
+    try:
+        parts = ver.strip().lstrip("vV").split(".")
+        return int(parts[0]), int(parts[1]) if len(parts) > 1 else 0
+    except Exception:
+        return (1, 0)
+
+
+def next_minor_version(ver: str) -> str:
+    major, minor = version_tuple(ver)
+    return f"v{major}.{minor + 1}"
+
+
+def record_version_snapshot(
+    conn: sqlite3.Connection,
+    deal_id: str,
+    version: str,
+    parent_version: Optional[str],
+    created_by: str,
+    reason: str,
+    parity_summary: str,
+    overall_policy: str,
+    diff_obj: Optional[Dict[str, Any]] = None,
+    artifacts_obj: Optional[Dict[str, str]] = None,
+) -> None:
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO deal_versions
+            (version_pk, deal_id, version, parent_version, created_by, reason,
+             parity_summary, overall_policy, diff_json, artifacts_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            f"{deal_id}@{version}",
+            deal_id,
+            version,
+            parent_version,
+            created_by,
+            reason,
+            parity_summary,
+            overall_policy,
+            json.dumps(diff_obj or {}),
+            json.dumps(artifacts_obj or {}),
+            utc_now_iso(),
+        ),
+    )
+    conn.commit()

@@ -47,6 +47,18 @@ def _get_live_dec(live: Dict[Tuple[str, str], Dict[str, Any]], key: str, period:
         return None
 
 
+def load_profile_config(config_dir: Path, profile_name: str) -> Dict[str, Any]:
+    prof_path = config_dir / "profiles.yaml"
+    key = (profile_name or "MAINBOARD").upper()
+    if not prof_path.exists():
+        return {"profile": key, "label": key, "market_maker_required": key == "SME", "min_market_maker_pct": 5.0 if key == "SME" else 0.0, "min_lot_application_inr": 200000 if key == "SME" else 15000, "ic_note_disclosures": []}
+    data = yaml.safe_load(prof_path.read_text(encoding="utf-8")) or {}
+    profs = data.get("profiles", {})
+    chosen = dict(profs.get(key, profs.get("MAINBOARD", {})))
+    chosen["profile"] = key
+    return chosen
+
+
 def evaluate_policy_rules(
     conn: sqlite3.Connection,
     deal_id: str,
@@ -67,6 +79,11 @@ def evaluate_policy_rules(
     meta = cfg.get("policy_metadata", {})
     thr = dict(cfg.get("thresholds", {}))
     clauses = cfg.get("clauses", {})
+
+    profile_cfg = load_profile_config(policy_yaml_path.parent, str(deal_state.get("profile") or "MAINBOARD"))
+    is_sme = profile_cfg["profile"] == "SME"
+    if is_sme and "min_post_issue_mcap_cr" in profile_cfg:
+        thr["min_post_issue_mcap_cr"] = float(profile_cfg["min_post_issue_mcap_cr"])
 
     # 1. Check Screen 3 OCR policy verifications (automatically unlocks policy_verified & applies edited thresholds)
     ocr_pol_rows = [
@@ -262,6 +279,45 @@ def evaluate_policy_rules(
         p11_note = "SEBI 30d (50%) / 90d (50%) lock-in blocks stop-loss"
     rows.append(("POL-11", f"{sl_pct:.0f}% Stop-Loss Covenant", cl("POL-11"), sl_thr_txt, p11_act, "N/A", p11_st, p11_note))
 
+    # P-16: SME-Specific Regulatory & Liquidity Rules (SEBI ICDR Chapter IX / Reg 261)
+    if is_sme:
+        min_mm_pct = Decimal(str(profile_cfg.get("min_market_maker_pct", 5.0)))
+        mm_sh = _get_live_dec(live_fields, "MARKET_MAKER_SHARES", "AS_OF_OFFER")
+        offer_sh = metrics_ctx.get("offer_total_shares")
+        if mm_sh is not None and isinstance(offer_sh, Decimal) and offer_sh > 0:
+            mm_pct = (mm_sh / offer_sh) * Decimal("100")
+            mm_head = mm_pct - min_mm_pct
+            rows.append((
+                "POL-SME-01", "SME Market Maker Reservation", "SEBI ICDR Reg 261",
+                f">= {min_mm_pct:.2f}% of Issue", f"{mm_pct:.2f}% ({int(mm_sh):,} sh)",
+                f"{mm_head:+.2f}%", pass_tag if mm_pct >= min_mm_pct else "FAIL",
+                "Mandatory 3-yr Market Maker inventory check",
+            ))
+        else:
+            req_sh = f"{int(offer_sh * min_mm_pct / Decimal('100')):,} sh" if isinstance(offer_sh, Decimal) else "5% of Issue"
+            rows.append((
+                "POL-SME-01", "SME Market Maker Reservation", "SEBI ICDR Reg 261",
+                f">= {min_mm_pct:.2f}% ({req_sh})", "Pending SME Offer Breakdown",
+                "PENDING", "MANUAL REVIEW", "Verify Market Maker reservation in SME RHP",
+            ))
+
+        min_lot_inr = Decimal(str(profile_cfg.get("min_lot_application_inr", 200000)))
+        lot_sz = _get_live_dec(live_fields, "BID_LOT_SIZE", "AS_OF_OFFER")
+        if lot_sz is not None and cap_price is not None:
+            two_lot_val = lot_sz * Decimal("2") * cap_price
+            rows.append((
+                "POL-SME-02", "SME 2-Lot Minimum Ticket & Liquidity", "SEBI SME Norms (2025)",
+                f">= INR {min_lot_inr:,.0f} (2 lots)", f"INR {two_lot_val:,.0f} ({int(lot_sz * 2)} sh @ {cap_price:.0f})",
+                f"{two_lot_val - min_lot_inr:+,.0f} INR", "CONDITIONAL" if two_lot_val >= min_lot_inr else "FAIL",
+                "Elevated post-listing SME illiquidity & stop-loss gap risk",
+            ))
+        else:
+            rows.append((
+                "POL-SME-02", "SME 2-Lot Minimum Ticket & Liquidity", "SEBI SME Norms (2025)",
+                f">= INR {min_lot_inr:,.0f} (2 lots)", "Pending Bid Lot Size",
+                "PENDING", "MANUAL REVIEW", "Confirm 2-lot ticket & SME exit liquidity plan",
+            ))
+
     # 4. Overall Fail-Closed Verdict
     statuses = [r[6] for r in rows]
     if critical_missing or not policy_verified or not cme_loaded:
@@ -283,4 +339,5 @@ def evaluate_policy_rules(
         "bid_route": bid_route,
         "stop_loss_waiver": sl_waiver,
         "tier1_cr": str(tier1_cr) if tier1_cr else None,
+        "profile": profile_cfg["profile"],
     }

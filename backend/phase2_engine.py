@@ -25,8 +25,11 @@ from backend.db import (
     append_audit,
     ensure_deal,
     init_all_tables,
+    record_version_snapshot,
     utc_now_iso,
+    version_tuple,
 )
+from backend.exception_report import build_exception_report
 from backend.policy_engine import evaluate_policy_rules
 
 POLICY_YAML = CONFIG_DIR / "policy_rules.yaml"
@@ -69,11 +72,14 @@ def load_live_fields(conn: sqlite3.Connection, deal_id: str, version: str) -> Di
         if key not in selected:
             selected[key] = dict(r)
 
+    target_vt = version_tuple(version)
     ov_rows = conn.execute(
         "SELECT * FROM field_overrides WHERE deal_id=? ORDER BY created_at ASC",
         (deal_id,),
     ).fetchall()
     for ov in ov_rows:
+        if version_tuple(ov["version"]) > target_vt:
+            continue
         key = (ov["field_name"], ov["period"])
         base = dict(selected.get(key, {}))
         base.update(
@@ -265,6 +271,20 @@ def load_peers_rows(conn: sqlite3.Connection, deal_id: str, version: str) -> Lis
             (deal_id, version),
         ).fetchall()
     ]
+    if not rows:
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT lp.*, d.detected_type
+                FROM listed_peers lp
+                JOIN documents d ON lp.source_doc_id = d.doc_id
+                WHERE lp.deal_id=?
+                ORDER BY CASE d.detected_type WHEN 'RHP' THEN 1 ELSE 2 END, lp.company_name
+                """,
+                (deal_id,),
+            ).fetchall()
+        ]
     rhp_only = [r for r in rows if r["detected_type"] == "RHP"]
     pool = rhp_only if rhp_only else rows
     dedup: Dict[str, Dict[str, Any]] = {}
@@ -503,6 +523,7 @@ def run_phase2(
             "cap_price": cap_price,
             "mcap_cr": mcap_cr,
             "ex_anchor_ff": ex_anchor_ff,
+            "offer_total_shares": offer_total_shares,
             "pat_24": pat_24,
             "pat_25": pat_25,
             "pat_26": pat_26,
@@ -784,12 +805,29 @@ def run_phase2(
     conn.commit()
 
     ev_hash = append_audit(conn, deal_id, version, actor_id, "COMPILE_EXCEL", xlsx_out.name, f"{passed}/{total} PARITY", f"Compiled 8-tab workbook; Missing={len(missing_log)}; Policy={overall_policy}")
+    exc_report = build_exception_report(conn, deal_id, version, actor_id=actor_id, verbose=verbose)
+    record_version_snapshot(
+        conn,
+        deal_id=deal_id,
+        version=version,
+        parent_version=None if version == "v1.0" else "v1.0",
+        created_by=actor_id,
+        reason=f"Phase 2 compile ({version})",
+        parity_summary=f"{passed}/{total}",
+        overall_policy=overall_policy,
+        artifacts_obj={
+            "excel": xlsx_out.name,
+            "exception_xlsx": Path(exc_report["xlsx_path"]).name,
+            "exception_csv": Path(exc_report["csv_path"]).name,
+        },
+    )
     conn.close()
 
     return {
         "deal_id": deal_id,
         "version": version,
         "xlsx_path": str(xlsx_out),
+        "exception_report": exc_report,
         "parity_passed": passed,
         "parity_total": total,
         "overall_policy": overall_policy,

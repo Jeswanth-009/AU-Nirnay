@@ -168,6 +168,9 @@ export default function App() {
                     <span className="px-2 py-1 rounded bg-slate-800 border border-slate-700 text-xs font-mono text-amber-300">
                         {data.deal.current_version}
                     </span>
+                    <span className="px-2 py-0.5 rounded bg-indigo-950/70 border border-indigo-500/40 text-indigo-300 text-[11px] font-mono">
+                        {(data.deal as any).profile || "MAINBOARD"}
+                    </span>
                     <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-xs font-mono">
                         <CheckCircle2 className="w-3.5 h-3.5" />
                         {data.parity_summary.passed}/{data.parity_summary.total} PARITY OK
@@ -207,6 +210,18 @@ export default function App() {
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 text-xs"
                     >
                         <Download className="w-3.5 h-3.5" /> IC Note (.docx)
+                    </a>
+                    <a
+                        href={`${API_BASE}/api/v1/deals/TONBO-2026/download/ic_note_pdf`}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-sky-300 text-xs"
+                    >
+                        <Download className="w-3.5 h-3.5" /> IC Note (.pdf)
+                    </a>
+                    <a
+                        href={`${API_BASE}/api/v1/deals/TONBO-2026/download/exceptions`}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 text-xs"
+                    >
+                        <Download className="w-3.5 h-3.5" /> Exceptions (.xlsx)
                     </a>
                 </div>
             </header>
