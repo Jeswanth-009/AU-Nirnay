@@ -24,3 +24,7 @@ artifacts/
 *.log
 .DS_Store
 Thumbs.db
+
+# Generated Judge Pack & Sandbox Demo
+submission_pack/
+data/sandbox_demo/

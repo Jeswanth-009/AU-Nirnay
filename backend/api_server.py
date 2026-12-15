@@ -37,6 +37,7 @@ from backend.db import (
     verify_audit_chain,
     version_tuple,
 )
+from backend.bootstrap_sandbox import bootstrap_if_empty
 from backend.exception_report import build_exception_report
 from backend.phase1_run import ingest_single_document
 from backend.phase2_engine import run_phase2
@@ -82,10 +83,16 @@ def _is_restricted_doc(doc: Dict[str, Any]) -> bool:
 @app.on_event("startup")
 def on_startup() -> None:
     conn = init_all_tables()
-    ensure_deal(conn, "TONBO-2026", "Tonbo Imaging India Ltd.", "2026-10-15")
-    items = run_scanned_policy_ocr(conn, "TONBO-2026", "v1.0", skip_if_exists=True)
+    doc_cnt = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+    if doc_cnt == 0:
+        conn.close()
+        boot = bootstrap_if_empty(APP_MODE)
+        print(f"[AU Nirnay API] Bootstrapped fresh {APP_MODE} container: {boot}")
+        return
+    if conn.execute("SELECT 1 FROM deal_state WHERE deal_id='TONBO-2026'").fetchone():
+        run_scanned_policy_ocr(conn, "TONBO-2026", "v1.0", skip_if_exists=True)
     conn.close()
-    print(f"[AU Nirnay API] Ready in {APP_MODE} mode | OCR Review Queue items: {len(items)}")
+    print(f"[AU Nirnay API] Ready in {APP_MODE} mode | Existing documents: {doc_cnt}")
 
 
 METRIC_LINEAGE_MAP: Dict[str, List[tuple]] = {
@@ -476,10 +483,10 @@ def stream_document(
     conn.close()
     if not row:
         raise HTTPException(status_code=404, detail="Document not found")
-    if role in READONLY_ROLES and _is_restricted_doc(dict(row)):
+    if (role in READONLY_ROLES or APP_MODE == "SANDBOX") and _is_restricted_doc(dict(row)):
         raise HTTPException(
             status_code=403,
-            detail="Confidentiality Guard: RESTRICTED document stream is blocked for AUDITOR_READONLY role.",
+            detail="Confidentiality Guard: RESTRICTED document stream is blocked for AUDITOR_READONLY or Public SANDBOX mode.",
         )
     path = Path(row["storage_uri"])
     if not path.exists():

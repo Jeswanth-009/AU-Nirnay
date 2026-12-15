@@ -133,7 +133,20 @@ export default function App() {
     else if (role === "CHECKER") setActorId("checker_dcm_02");
     else setActorId("auditor_ro_01");
     setOverrideTarget(null);
-    void reload(dealId, role);
+    (async () => {
+      try {
+        const list = await fetchDeals();
+        setDeals(list);
+        const target = list.some((d) => d.deal_id === dealId) ? dealId : (list[0]?.deal_id || dealId);
+        if (target !== dealId) {
+          setDealId(target);
+          return;
+        }
+        await reload(target, role);
+      } catch (e: any) {
+        showToast("err", e.message || "Failed to connect to FastAPI backend");
+      }
+    })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dealId, role]);
 
@@ -247,6 +260,11 @@ export default function App() {
           <span className="px-2 py-0.5 rounded bg-emerald-950/60 border border-emerald-500/30 text-emerald-300 text-[11px] font-mono">
             PARITY: {summary.parity_summary.passed}/{summary.parity_summary.total}
           </span>
+          {summary.app_mode === "SANDBOX" && (
+            <span className="px-2 py-0.5 rounded bg-amber-950/80 border border-amber-500/60 text-amber-300 text-[10px] font-mono font-bold">
+              PUBLIC SANDBOX (NO RESTRICTED DATA)
+            </span>
+          )}
           {Boolean(summary.deal.stale_watermark) && (
             <span className="px-2 py-0.5 rounded bg-rose-950 border border-rose-500 text-rose-200 text-[10px] font-mono font-bold">
               STALE WATERMARK
@@ -415,7 +433,9 @@ export default function App() {
                   >
                     <option value="PUBLIC">PUBLIC</option>
                     <option value="INTERNAL">INTERNAL</option>
-                    <option value="RESTRICTED">RESTRICTED</option>
+                    <option value="RESTRICTED" disabled={summary.app_mode === "SANDBOX"}>
+                      {summary.app_mode === "SANDBOX" ? "RESTRICTED (Blocked in Sandbox)" : "RESTRICTED"}
+                    </option>
                   </select>
                 </div>
               </div>
