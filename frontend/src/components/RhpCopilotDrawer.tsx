@@ -20,6 +20,7 @@ interface RhpCopilotDrawerProps {
   dealId: string;
   issuerName: string;
   actorRole: ActorRole;
+  appMode: string;
   isDark: boolean;
   onClose: () => void;
   onJumpToCitation: (cit: CopilotCitation) => void;
@@ -37,12 +38,17 @@ export const RhpCopilotDrawer: React.FC<RhpCopilotDrawerProps> = ({
   dealId,
   issuerName,
   actorRole,
+  appMode,
   isDark,
   onClose,
   onJumpToCitation,
 }) => {
+  const isSandbox = appMode === "SANDBOX";
   const [question, setQuestion] = useState("");
-  const [useLlm, setUseLlm] = useState(true);
+  const [useLlm, setUseLlm] = useState(!isSandbox);
+  React.useEffect(() => {
+    setUseLlm(appMode !== "SANDBOX");
+  }, [appMode]);
   const [loading, setLoading] = useState(false);
   const [history, setHistory] = useState<CopilotResponse[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -107,10 +113,11 @@ export const RhpCopilotDrawer: React.FC<RhpCopilotDrawerProps> = ({
             <label className={`flex items-center gap-1.5 text-[11px] font-mono ${muted}`}>
               <input
                 type="checkbox"
+                disabled={isSandbox}
                 checked={useLlm}
                 onChange={(e) => setUseLlm(e.target.checked)}
               />
-              Local Qwen2.5-7B
+              {isSandbox ? "Extractive Mode (Cloud Sandbox)" : "Local Qwen2.5-7B"}
             </label>
           </div>
           <div className="flex flex-wrap gap-1.5">

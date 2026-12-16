@@ -18,16 +18,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY backend/ ./backend/
 COPY config/ ./config/
-COPY eval/run_unseen_ipo_and_benchmark.py ./eval/run_unseen_ipo_and_benchmark.py
-RUN touch ./eval/__init__.py && \
-    mkdir -p data/tonbo data/substitutes data/uploads data/sandbox_demo artifacts/crops artifacts/charts && \
-    chmod -R 777 /app/data /app/artifacts /app
+RUN mkdir -p data/tonbo data/substitutes data/uploads data/sandbox_demo artifacts/crops artifacts/charts
 
-# Hugging Face Spaces listens on port 7860 by default
+# Pre-bake the 3-document Sandbox deal (APEX-AERO-2026) at build time so Render 512MB runtime
+# boots in ~4 seconds with zero OOM risk and all 3 charts + LibreOffice parity ready on disk
+RUN APP_MODE=SANDBOX python -c "from backend.bootstrap_sandbox import bootstrap_if_empty; print(bootstrap_if_empty('SANDBOX'))" \
+    && chmod -R 777 /app/data /app/artifacts /app
+
 EXPOSE 7860
+
 CMD ["sh", "-c", "uvicorn backend.api_server:app --host 0.0.0.0 --port ${PORT:-7860}"]

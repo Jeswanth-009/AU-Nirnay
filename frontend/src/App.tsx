@@ -1678,6 +1678,7 @@ export default function App() {
         dealId={dealId}
         issuerName={summary.deal.issuer_name}
         actorRole={role}
+        appMode={summary.app_mode}
         isDark={isDark}
         onClose={() => setCopilotOpen(false)}
         onJumpToCitation={(cit: CopilotCitation) => {
