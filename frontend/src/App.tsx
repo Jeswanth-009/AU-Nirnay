@@ -71,6 +71,10 @@ export default function App() {
   const [exportOpen, setExportOpen] = useState<boolean>(false);
   const [copilotOpen, setCopilotOpen] = useState<boolean>(false);
   const [showTour, setShowTour] = useState<boolean>(false);
+  const [backendReady, setBackendReady] = useState<boolean>(false);
+  const [wakeElapsedSec, setWakeElapsedSec] = useState<number>(0);
+  const [wakeTimedOut, setWakeTimedOut] = useState<boolean>(false);
+  const [wakeAttempt, setWakeAttempt] = useState<number>(0);
 
   const [role, setRole] = useState<ActorRole>("MAKER");
   const [actorId, setActorId] = useState("maker_dcm_01");
@@ -160,11 +164,61 @@ export default function App() {
   };
 
   useEffect(() => {
+    let cancelled = false;
+    setBackendReady(false);
+    setWakeTimedOut(false);
+    setWakeElapsedSec(0);
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      if (!cancelled) {
+        const sec = Math.floor((Date.now() - startedAt) / 1000);
+        setWakeElapsedSec(sec);
+        if (sec >= 75) {
+          setWakeTimedOut(true);
+        }
+      }
+    }, 1000);
+
+    const pollHealth = async () => {
+      while (!cancelled) {
+        const elapsed = (Date.now() - startedAt) / 1000;
+        if (elapsed >= 75) {
+          if (!cancelled) setWakeTimedOut(true);
+          break;
+        }
+        try {
+          const ctrl = new AbortController();
+          const abortId = window.setTimeout(() => ctrl.abort(), 5000);
+          const res = await fetch(`${API_BASE}/api/v1/health`, { signal: ctrl.signal });
+          window.clearTimeout(abortId);
+          if (res.ok) {
+            if (!cancelled) {
+              setBackendReady(true);
+              setWakeTimedOut(false);
+            }
+            break;
+          }
+        } catch {
+          // Backend still waking up on cold start — retry shortly
+        }
+        await new Promise((r) => window.setTimeout(r, 2500));
+      }
+    };
+
+    void pollHealth();
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [wakeAttempt]);
+
+  useEffect(() => {
     if (role === "MAKER") setActorId("maker_dcm_01");
     else if (role === "CHECKER") setActorId("checker_dcm_02");
     else setActorId("auditor_ro_01");
     setOverrideTarget(null);
 
+    if (!backendReady) return;
     (async () => {
       try {
         const list = await fetchDeals();
@@ -180,7 +234,7 @@ export default function App() {
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dealId, role]);
+  }, [dealId, role, backendReady]);
 
   useEffect(() => {
     if (screen !== 1 || !summary || summary.metrics.length === 0) return;
@@ -236,9 +290,79 @@ export default function App() {
   const muted = isDark ? "text-slate-400" : "text-slate-500";
 
   if (!summary) {
+    const step2Done = backendReady;
     return (
-      <div className={`min-h-screen flex items-center justify-center font-mono text-sm ${shellBg}`}>
-        Loading AU Nirnay Workbench ({dealId}) from {API_BASE}...
+      <div className={`min-h-screen flex items-center justify-center p-6 ${shellBg}`}>
+        <div className={`w-full max-w-md rounded-2xl border p-6 space-y-5 ${cardBg}`}>
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-[#6B1D57] flex items-center justify-center text-white font-bold text-sm tracking-wider shadow-sm">
+              AU
+            </div>
+            <div>
+              <div className="text-base font-bold tracking-tight">AU NIRNAY</div>
+              <div className={`text-xs ${muted}`}>Institutional IPO Appraisal &amp; Governance Workbench</div>
+            </div>
+          </div>
+
+          <div className={`p-3.5 rounded-xl border space-y-2.5 text-xs ${subBg}`}>
+            <div className="flex items-center justify-between font-mono">
+              <span className="font-semibold text-[#6B1D57] dark:text-amber-300">
+                {wakeTimedOut
+                  ? "Backend Response Delayed"
+                  : backendReady
+                    ? "Connection Established"
+                    : "Waking Cloud Appraisal Engine..."}
+              </span>
+              <span className={muted}>{wakeElapsedSec}s</span>
+            </div>
+
+            {!wakeTimedOut && (
+              <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full bg-[#6B1D57] transition-all duration-700"
+                  style={{ width: `${backendReady ? 100 : Math.min(92, Math.max(18, wakeElapsedSec * 1.6))}%` }}
+                />
+              </div>
+            )}
+
+            <div className="space-y-1.5 pt-1 font-mono text-[11px]">
+              <div className="flex items-center gap-2 text-emerald-600 dark:text-emerald-400">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                <span>1. Workbench shell initialized</span>
+              </div>
+              <div className={`flex items-center gap-2 ${step2Done ? "text-emerald-600 dark:text-emerald-400" : ""}`}>
+                <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${step2Done ? "" : "animate-spin text-[#D97706]"}`} />
+                <span>
+                  {step2Done
+                    ? "2. Appraisal API & LibreOffice parity service online"
+                    : "2. Establishing connection to backend container (cold start ~30–50s)..."}
+                </span>
+              </div>
+              <div className={`flex items-center gap-2 ${muted}`}>
+                <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                <span>3. Verifying SHA-256 audit chain &amp; loading deal state</span>
+              </div>
+            </div>
+          </div>
+
+          {wakeTimedOut ? (
+            <div className="space-y-2.5 text-xs">
+              <p className={muted}>
+                The cloud sandbox took longer than 75 seconds to respond. Click below to retry the handshake.
+              </p>
+              <button
+                onClick={() => setWakeAttempt((n) => n + 1)}
+                className="w-full py-2 rounded-lg bg-[#6B1D57] hover:bg-[#581647] text-white font-semibold"
+              >
+                Retry Backend Connection
+              </button>
+            </div>
+          ) : (
+            <p className={`text-[11px] leading-relaxed ${muted}`}>
+              Free cloud containers automatically pause after 15 minutes of inactivity and wake on your visit. No action needed—your workspace will open automatically.
+            </p>
+          )}
+        </div>
       </div>
     );
   }
