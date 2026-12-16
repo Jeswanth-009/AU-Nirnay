@@ -2,9 +2,24 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  color-scheme: dark;
+  --bg-canvas: #09090d;
+  --bg-surface-1: #111117;
+  --bg-surface-2: #181822;
+  --bg-surface-3: #222230;
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --au-purple: #42265e;
+  --au-purple-accent: #7c4dff;
+  --au-orange: #ec691f;
+  --au-orange-bright: #f97b35;
+}
+
 body {
-  margin: 0;
-  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background-color: var(--bg-canvas);
+  color: #f4f4f7;
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -12,4 +27,114 @@ body {
 .tabular-nums {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-variant-numeric: tabular-nums;
+}
+
+/* Neutral obsidian backdrop with subtle top-edge AU ambient glow */
+.au-ambient-bg {
+  background-color: #09090d;
+  background-image:
+    radial-gradient(ellipse 60% 35% at 12% -8%, rgba(66, 38, 94, 0.34), transparent 65%),
+    radial-gradient(ellipse 40% 28% at 88% -6%, rgba(236, 105, 31, 0.11), transparent 60%);
+}
+
+/* Neutral obsidian L1 card with crisp hairline bevel */
+.au-card {
+  background: linear-gradient(180deg, #13131b 0%, #101016 100%);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 1px 0 0 rgba(255, 255, 255, 0.04) inset, 0 14px 34px -14px rgba(0, 0, 0, 0.7);
+}
+
+.au-card-interactive {
+  background: linear-gradient(180deg, #13131b 0%, #101016 100%);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 1px 0 0 rgba(255, 255, 255, 0.04) inset, 0 10px 28px -14px rgba(0, 0, 0, 0.65);
+  transition: border-color 150ms ease, transform 150ms ease, background 150ms ease, box-shadow 150ms ease;
+}
+
+.au-card-interactive:hover {
+  border-color: rgba(236, 105, 31, 0.55);
+  background: linear-gradient(180deg, #171722 0%, #12121a 100%);
+  box-shadow: 0 1px 0 0 rgba(236, 105, 31, 0.14) inset, 0 14px 36px -12px rgba(236, 105, 31, 0.18);
+  transform: translateY(-1px);
+}
+
+/* High-contrast checkerboard backdrop for scanned OCR crops */
+.au-ocr-grid {
+  background-color: #0d0d12;
+  background-image:
+    linear-gradient(45deg, rgba(255, 255, 255, 0.03) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(255, 255, 255, 0.03) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(255, 255, 255, 0.03) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(255, 255, 255, 0.03) 75%);
+  background-size: 20px 20px;
+  background-position: 0 0, 0 10px, 10px -10px, -10px 0;
+}
+
+/* Custom AU Rising-Sun Orange Range Slider */
+input[type="range"].au-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 6px;
+  border-radius: 9999px;
+  background: linear-gradient(90deg, #42265e 0%, #ec691f 100%);
+  outline: none;
+}
+
+input[type="range"].au-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 9999px;
+  background: #ec691f;
+  border: 3px solid #ffffff;
+  box-shadow: 0 0 0 4px rgba(236, 105, 31, 0.28), 0 4px 12px rgba(0, 0, 0, 0.7);
+  cursor: pointer;
+  transition: transform 140ms ease, box-shadow 140ms ease;
+}
+
+input[type="range"].au-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.12);
+  box-shadow: 0 0 0 6px rgba(236, 105, 31, 0.36), 0 6px 16px rgba(0, 0, 0, 0.8);
+}
+
+input[type="range"].au-slider::-moz-range-thumb {
+  width: 20px;
+  height: 20px;
+  border-radius: 9999px;
+  background: #ec691f;
+  border: 3px solid #ffffff;
+  box-shadow: 0 0 0 4px rgba(236, 105, 31, 0.28);
+  cursor: pointer;
+}
+
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: #09090d;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #272734;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #3d3d52;
+}
+
+@keyframes au-orbit {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.au-spin-slow {
+  animation: au-orbit 9s linear infinite;
 }

@@ -4,7 +4,6 @@ import { Compass, FileSearch, ShieldCheck, Sparkles, X } from "lucide-react";
 interface JudgeTourBarProps {
   visible: boolean;
   appMode: string;
-  isDark: boolean;
   onDismiss: () => void;
   onStepPdfLineage: () => void;
   onStepCopilot: () => void;
@@ -14,7 +13,6 @@ interface JudgeTourBarProps {
 export const JudgeTourBar: React.FC<JudgeTourBarProps> = ({
   visible,
   appMode,
-  isDark,
   onDismiss,
   onStepPdfLineage,
   onStepCopilot,
@@ -23,45 +21,35 @@ export const JudgeTourBar: React.FC<JudgeTourBarProps> = ({
   if (!visible) return null;
 
   return (
-    <div
-      className={`px-4 py-2 border-b flex flex-wrap items-center justify-between gap-2 text-xs ${
-        isDark
-          ? "bg-amber-950/35 border-amber-500/30 text-amber-100"
-          : "bg-amber-50 border-amber-200 text-slate-800"
-      }`}
-    >
+    <div className="px-4 py-2 border-b border-[#EC691F]/25 bg-gradient-to-r from-[#241436] via-[#1B122C] to-[#261614] flex flex-wrap items-center justify-between gap-2 text-xs">
       <div className="flex flex-wrap items-center gap-2">
-        <span className="inline-flex items-center gap-1.5 font-bold text-[#6B1D57] dark:text-amber-300">
-          <Compass className="w-3.5 h-3.5" />
-          90-Second Guided Judge Tour{appMode === "SANDBOX" ? " (Public Sandbox)" : ""}:
+        <span className="inline-flex items-center gap-1.5 font-bold text-[#FDBA8C]">
+          <Compass className="w-3.5 h-3.5 text-[#EC691F]" />
+          90s Guided Judge Tour{appMode === "SANDBOX" ? " · Public Sandbox" : ""}:
         </span>
         <button
           onClick={onStepPdfLineage}
-          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#6B1D57] hover:bg-[#581647] text-white font-semibold transition-colors"
+          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#EC691F] hover:bg-[#F97B35] text-white font-semibold transition-colors shadow-sm"
         >
-          <FileSearch className="w-3 h-3" /> 1. Verify Cash Flow &amp; PDF BBox
+          <FileSearch className="w-3 h-3" /> 1. Cash Divergence &amp; PDF BBox
         </button>
         <button
           onClick={onStepCopilot}
-          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#D97706] hover:bg-amber-600 text-white font-semibold transition-colors"
+          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#42265E] hover:bg-[#57327A] border border-purple-400/30 text-white font-semibold transition-colors"
         >
-          <Sparkles className="w-3 h-3" /> 2. Ask RHP (Zero Auto-Decisions)
+          <Sparkles className="w-3 h-3 text-[#FDBA8C]" /> 2. Ask RHP (Zero Auto-Decisions)
         </button>
         <button
           onClick={onStepGovernance}
-          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border font-semibold transition-colors ${
-            isDark
-              ? "bg-slate-900 border-slate-700 hover:bg-slate-800 text-slate-100"
-              : "bg-white border-slate-300 hover:bg-slate-100 text-slate-800"
-          }`}
+          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#161126] hover:bg-[#231B3B] border border-purple-400/25 text-[#E8E2FA] font-semibold transition-colors"
         >
-          <ShieldCheck className="w-3 h-3 text-emerald-500" /> 3. Test RBI 2025 CME &amp; 4-Eyes Lock
+          <ShieldCheck className="w-3 h-3 text-emerald-400" /> 3. RBI 2025 CME &amp; 4-Eyes Lock
         </button>
       </div>
       <button
         onClick={onDismiss}
-        title="Dismiss guided tour bar"
-        className="p-1 rounded hover:bg-black/10 opacity-70 hover:opacity-100"
+        title="Dismiss tour bar"
+        className="p-1 rounded-lg hover:bg-white/10 text-[#9D94B8] hover:text-white"
       >
         <X className="w-3.5 h-3.5" />
       </button>
