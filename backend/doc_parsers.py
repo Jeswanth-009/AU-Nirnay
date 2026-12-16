@@ -293,7 +293,8 @@ def parse_rating_rationale(
                 norm,
             )
             if m:
-                rating_str = f"{m.group(1)} {re.sub(r'\s*/\s*', '/', m.group(2))}"
+                rating_part = re.sub(r"\s*/\s*", "/", m.group(2))
+                rating_str = f"{m.group(1)} {rating_part}"
                 fields.append(
                     {
                         "field_name": "CREDIT_RATING",
