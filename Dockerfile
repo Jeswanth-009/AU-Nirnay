@@ -25,6 +25,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY backend/ ./backend/
 COPY config/ ./config/
 RUN mkdir -p data/tonbo data/substitutes data/uploads data/sandbox_demo artifacts/crops artifacts/charts
+COPY data/tonbo/ ./data/tonbo/
 
 # Pre-bake the 3-document Sandbox deal (APEX-AERO-2026) at build time so Render 512MB runtime
 # boots in ~4 seconds with zero OOM risk and all 3 charts + LibreOffice parity ready on disk

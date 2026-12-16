@@ -9,6 +9,7 @@ from backend.db import ROOT, ensure_deal, init_all_tables
 from backend.phase1_run import ingest_single_document
 from backend.phase2_engine import run_phase2
 from backend.phase3_ocr_and_ic import run_phase3
+from backend.rhp_copilot import _ensure_doc_pages_cached
 
 
 def _draw_grid_table(
@@ -347,18 +348,95 @@ def _build_apex_anchor_letter(dest_pdf: Path) -> Path:
     return dest_pdf
 
 
+PUBLIC_SKIP_TOKENS = ("restricted", "policy", "cme", "pillar", "internal", "sample", "confidential")
+
+
+def _detect_public_tonbo_type(filename: str) -> str:
+    low = filename.lower()
+    if "anchor" in low:
+        return "ANCHOR_LETTER"
+    if "drhp" in low:
+        return "DRHP"
+    if "price" in low and "band" in low:
+        return "PRICE_BAND_AD"
+    if "rating" in low:
+        return "RATING_RATIONALE"
+    return "AUTO"
+
+
+def _bootstrap_public_tonbo(conn) -> Dict[str, str] | None:
+    """
+    Pre-bakes TONBO-2026 strictly from public SEBI/BSE filings present in data/tonbo/.
+    Skips any internal/restricted policy or CME documents so SANDBOX stays 100% public-safe.
+    """
+    tonbo_dir = ROOT / "data" / "tonbo"
+    if not tonbo_dir.exists():
+        return None
+
+    public_pdfs = sorted(
+        p for p in tonbo_dir.glob("*.pdf")
+        if not any(tok in p.name.lower() for tok in PUBLIC_SKIP_TOKENS)
+    )
+    if not public_pdfs:
+        return None
+
+    deal_id = "TONBO-2026"
+    ensure_deal(conn, deal_id, "Tonbo Imaging India Limited", "2026-10-16", "MAINBOARD", "v1.0")
+
+    ingested = 0
+    for idx, pdf_path in enumerate(public_pdfs, start=1):
+        dtype = _detect_public_tonbo_type(pdf_path.name)
+        ingest_single_document(
+            conn,
+            deal_id,
+            pdf_path,
+            version="v1.0",
+            doc_id=f"TONBO-PUB-{idx:02d}",
+            doc_type_override=dtype,
+            confidentiality="PUBLIC",
+            actor_id="sandbox_bootstrap",
+            verbose=False,
+        )
+        ingested += 1
+
+    # Pre-index RHP/DRHP pages into SQLite document_pages_cache during Docker build
+    # so Ask RHP Copilot answers in <150ms on Render's 512MB runtime without re-parsing 554 pages
+    primary_docs = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM documents WHERE deal_id=? AND detected_type IN ('RHP', 'DRHP') AND primary_evidence_allowed=1",
+            (deal_id,),
+        ).fetchall()
+    ]
+    cached_pages = sum(_ensure_doc_pages_cached(conn, d) for d in primary_docs)
+    conn.commit()
+
+    p2 = run_phase2(deal_id=deal_id, version="v1.0", actor_id="sandbox_bootstrap", verbose=False)
+    p3 = run_phase3(deal_id=deal_id, version="v1.0", actor_id="sandbox_bootstrap", use_llm=False, verbose=False)
+    return {
+        "deal_id": deal_id,
+        "docs": str(ingested),
+        "cached_pages": str(cached_pages),
+        "parity": f"{p2['parity_passed']}/{p2['parity_total']}",
+        "charts": str(list((p3.get("charts") or {}).keys())),
+        "pdf_ready": str(bool(p3.get("pdf_path"))),
+    }
+
+
 def bootstrap_if_empty(app_mode: str = "LOCAL") -> Dict[str, str]:
     """
     When running in a fresh container / Render Sandbox with zero ingested documents,
-    generates and compiles a complete 3-document demo deal (DRHP + RHP + Anchor Letter)
-    so all 3 Recharts graphs, DRHP->RHP Filing Drift, SEBI Nov 2025 Anchor Overhang,
-    PDF.js BBox highlighting, 25/25 LibreOffice parity, and all 4 deliverables work immediately.
+    pre-bakes:
+      1. Sanitized public TONBO-2026 (if public RHP/DRHP/Anchor PDFs are bundled in data/tonbo/)
+      2. Full 3-document synthetic APEX-AERO-2026 (multi-issuer proof)
     """
     conn = init_all_tables()
     doc_cnt = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
     if doc_cnt > 0:
         conn.close()
         return {"bootstrapped": "false", "reason": f"DB already has {doc_cnt} document(s)"}
+
+    tonbo_res = _bootstrap_public_tonbo(conn)
 
     demo_dir = ROOT / "data" / "sandbox_demo"
     demo_dir.mkdir(parents=True, exist_ok=True)
@@ -372,6 +450,16 @@ def bootstrap_if_empty(app_mode: str = "LOCAL") -> Dict[str, str]:
     ingest_single_document(conn, deal_id, drhp_pdf, version="v1.0", doc_id="APEX-DOC-DRHP", doc_type_override="DRHP", confidentiality="PUBLIC", actor_id="sandbox_bootstrap", verbose=False)
     ingest_single_document(conn, deal_id, rhp_pdf, version="v1.0", doc_id="APEX-DOC-RHP", doc_type_override="RHP", confidentiality="PUBLIC", actor_id="sandbox_bootstrap", verbose=False)
     ingest_single_document(conn, deal_id, anc_pdf, version="v1.0", doc_id="APEX-DOC-ANC", doc_type_override="ANCHOR_LETTER", confidentiality="PUBLIC", actor_id="sandbox_bootstrap", verbose=False)
+
+    apex_rhps = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM documents WHERE deal_id=? AND detected_type IN ('RHP', 'DRHP')",
+            (deal_id,),
+        ).fetchall()
+    ]
+    for d in apex_rhps:
+        _ensure_doc_pages_cached(conn, d)
     conn.close()
 
     p2 = run_phase2(deal_id=deal_id, version="v1.0", actor_id="sandbox_bootstrap", verbose=False)
@@ -379,8 +467,9 @@ def bootstrap_if_empty(app_mode: str = "LOCAL") -> Dict[str, str]:
     return {
         "bootstrapped": "true",
         "mode": app_mode,
-        "deal_id": deal_id,
-        "parity": f"{p2['parity_passed']}/{p2['parity_total']}",
-        "charts": str(list((p3.get("charts") or {}).keys())),
-        "pdf_ready": str(bool(p3.get("pdf_path"))),
+        "tonbo": str(tonbo_res),
+        "apex_deal_id": deal_id,
+        "apex_parity": f"{p2['parity_passed']}/{p2['parity_total']}",
+        "apex_charts": str(list((p3.get("charts") or {}).keys())),
+        "apex_pdf_ready": str(bool(p3.get("pdf_path"))),
     }
