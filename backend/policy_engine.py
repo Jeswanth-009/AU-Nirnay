@@ -82,6 +82,11 @@ def evaluate_policy_rules(
 
     profile_cfg = load_profile_config(policy_yaml_path.parent, str(deal_state.get("profile") or "MAINBOARD"))
     is_sme = profile_cfg["profile"] == "SME"
+    bank_mode = str(deal_state.get("bank_mode") or "AU_SFB").upper()
+    if bank_mode not in ("AU_SFB", "AU_UNIVERSAL_TRANSITION"):
+        bank_mode = "AU_SFB"
+    is_universal = bank_mode == "AU_UNIVERSAL_TRANSITION"
+    bank_label = "Universal Bank Transition" if is_universal else "SFB"
     if is_sme and "min_post_issue_mcap_cr" in profile_cfg:
         thr["min_post_issue_mcap_cr"] = float(profile_cfg["min_post_issue_mcap_cr"])
 
@@ -155,6 +160,16 @@ def evaluate_policy_rules(
 
     pass_tag = "PASS" if policy_verified else "PASS (Provisional)"
     cl = lambda rid: str(clauses.get(rid, "AU Policy Cl. [TBD]"))
+    cme_clause_09 = (
+        "RBI CME Directions 2025 (Universal Bank Schedule — 40% Tier 1)"
+        if is_universal
+        else cl("POL-09")
+    )
+    cme_clause_10 = (
+        "RBI CME Directions 2025 (Universal Bank Schedule — 20% Direct)"
+        if is_universal
+        else cl("POL-10")
+    )
 
     mcap_cr = metrics_ctx.get("mcap_cr")
     ex_anchor_ff = metrics_ctx.get("ex_anchor_ff")
@@ -240,27 +255,47 @@ def evaluate_policy_rules(
     else:
         rows.append(("POL-08", "Annual IPO Allotment Cap", cl("POL-08"), f"<= INR {max_annual_ipo:.2f} Cr", "Pending CME", "PENDING", "MANUAL REVIEW", "CapFY27 - (YTD + Bid)"))
 
-    # POL-09: RBI SFB Aggregate CME (<= 40% Tier 1)
+    # POL-09: RBI 2025 CME Directions (eff. Apr 1, 2026) — Aggregate CME <= 40% Tier 1
     if cme_loaded and tier1_cr is not None:
         max_agg = tier1_cr * (rbi_agg_pct / Decimal("100"))
         post_agg = agg_cme_cr + bid_cr
         agg_util_pct = (post_agg / tier1_cr) * Decimal("100")
         h09 = max_agg - post_agg
         st09 = pass_tag if post_agg <= max_agg else "FAIL"
-        rows.append(("POL-09", "SFB Aggregate CME", cl("POL-09"), f"<= {rbi_agg_pct:.0f}% Tier 1 (INR {max_agg:,.2f} Cr)", f"INR {post_agg:,.2f} Cr ({agg_util_pct:.2f}% of T1 {tier1_cr:,.2f})", f"{h09:+,.2f} Cr", st09, "RBI SFB Aggregate CME headroom"))
+        rows.append((
+            "POL-09", f"{bank_label} Aggregate CME", cme_clause_09,
+            f"<= {rbi_agg_pct:.0f}% Tier 1 (INR {max_agg:,.2f} Cr)",
+            f"INR {post_agg:,.2f} Cr ({agg_util_pct:.2f}% of T1 {tier1_cr:,.2f})",
+            f"{h09:+,.2f} Cr", st09,
+            "Excl. statutory financial infra/subsidiaries; no lending against locked-in shares",
+        ))
     else:
-        rows.append(("POL-09", "SFB Aggregate CME", cl("POL-09"), f"<= {rbi_agg_pct:.0f}% Tier 1", "Pending CME / Pillar 3", "PENDING", "MANUAL REVIEW", "0.40*T1 - (AggCME + Bid)"))
+        rows.append((
+            "POL-09", f"{bank_label} Aggregate CME", cme_clause_09,
+            f"<= {rbi_agg_pct:.0f}% Tier 1", "Pending CME / Pillar 3", "PENDING", "MANUAL REVIEW",
+            "0.40*T1 - (AggCME + Bid); verify RBI 2025 statutory exclusions",
+        ))
 
-    # POL-10: RBI SFB Direct Exposure (<= 20% Tier 1)
+    # POL-10: RBI 2025 CME Directions (eff. Apr 1, 2026) — Direct Exposure <= 20% Tier 1
     if cme_loaded and tier1_cr is not None:
         max_dir = tier1_cr * (rbi_dir_pct / Decimal("100"))
         post_dir = dir_cme_cr + bid_cr
         dir_util_pct = (post_dir / tier1_cr) * Decimal("100")
         h10 = max_dir - post_dir
         st10 = pass_tag if post_dir <= max_dir else "FAIL"
-        rows.append(("POL-10", "SFB Direct Exposure", cl("POL-10"), f"<= {rbi_dir_pct:.0f}% Tier 1 (INR {max_dir:,.2f} Cr)", f"INR {post_dir:,.2f} Cr ({dir_util_pct:.2f}% of T1 {tier1_cr:,.2f})", f"{h10:+,.2f} Cr", st10, "RBI SFB Direct Equity CME headroom"))
+        rows.append((
+            "POL-10", f"{bank_label} Direct Equity CME", cme_clause_10,
+            f"<= {rbi_dir_pct:.0f}% Tier 1 (INR {max_dir:,.2f} Cr)",
+            f"INR {post_dir:,.2f} Cr ({dir_util_pct:.2f}% of T1 {tier1_cr:,.2f})",
+            f"{h10:+,.2f} Cr", st10,
+            "Direct equity ceiling under RBI CME Directions 2025",
+        ))
     else:
-        rows.append(("POL-10", "SFB Direct Exposure", cl("POL-10"), f"<= {rbi_dir_pct:.0f}% Tier 1", "Pending CME / Pillar 3", "PENDING", "MANUAL REVIEW", "0.20*T1 - (DirectCME + Bid)"))
+        rows.append((
+            "POL-10", f"{bank_label} Direct Equity CME", cme_clause_10,
+            f"<= {rbi_dir_pct:.0f}% Tier 1", "Pending CME / Pillar 3", "PENDING", "MANUAL REVIEW",
+            "0.20*T1 - (DirectCME + Bid)",
+        ))
 
     # POL-11: Stop-Loss Covenant vs SEBI Anchor Lock-In
     sl_trigger = (bid_price * (Decimal("1") - sl_pct / Decimal("100"))) if bid_price else None
@@ -318,6 +353,19 @@ def evaluate_policy_rules(
                 "PENDING", "MANUAL REVIEW", "Confirm 2-lot ticket & SME exit liquidity plan",
             ))
 
+    # U-10: AU Universal Bank Transition Governance Check
+    if is_universal:
+        rows.append((
+            "POL-UB-01",
+            "Universal Bank Transition Board Limit Alignment",
+            "RBI In-Principle Approval / Board Policy",
+            "Board-realigned Universal Bank CME Sub-Limits",
+            "Transition Monitoring Active",
+            "N/A",
+            "CONDITIONAL",
+            "Confirm Treasury sub-limits align with post-transition Universal Bank Board ICAAP & RBI Apr 2026 CME Directions",
+        ))
+
     # 4. Overall Fail-Closed Verdict
     statuses = [r[6] for r in rows]
     if critical_missing or not policy_verified or not cme_loaded:
@@ -340,4 +388,5 @@ def evaluate_policy_rules(
         "stop_loss_waiver": sl_waiver,
         "tier1_cr": str(tier1_cr) if tier1_cr else None,
         "profile": profile_cfg["profile"],
+        "bank_mode": bank_mode,
     }

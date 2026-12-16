@@ -1,0 +1,21 @@
+name: Keep Hugging Face Judge Sandbox Awake
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping AU Nirnay API Health Endpoint
+        env:
+          HF_HEALTH_URL: ${{ vars.HF_HEALTH_URL }}
+        run: |
+          if [ -z "$HF_HEALTH_URL" ]; then
+            echo "Set GitHub repo variable HF_HEALTH_URL (e.g. https://<user>-au-nirnay-api.hf.space/api/v1/health) to enable automated pings."
+            exit 0
+          fi
+          curl -fsSL --retry 3 --max-time 30 "$HF_HEALTH_URL"
+          echo ""

@@ -1,0 +1,403 @@
+from __future__ import annotations
+
+import json
+import math
+import re
+import sqlite3
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+import pymupdf
+
+from backend.forensics import compute_filing_deltas
+from backend.narrative_extractor import (
+    OLLAMA_MODEL,
+    OLLAMA_URL,
+    _clean_page_text,
+    _extract_nums,
+    _is_boilerplate,
+)
+
+STOPWORDS: Set[str] = {
+    "what", "why", "how", "when", "where", "which", "who", "whose", "whom",
+    "this", "that", "these", "those", "with", "from", "into", "about", "there",
+    "their", "have", "been", "were", "will", "would", "could", "should", "does",
+    "company", "issuer", "tonbo", "explain", "summarize", "tell", "give", "show",
+    "please", "between", "under", "over", "than", "then", "also", "more", "most",
+    "some", "such", "only", "very", "just", "much", "many", "each", "both", "they",
+}
+
+RECOMMENDATION_PATTERNS: List[str] = [
+    r"\bshould\s+(?:we|au|au\s+bank|the\s+bank|i|one)\s+(?:bid|invest|subscribe|apply|buy|avoid|skip|pass)\b",
+    r"\b(?:buy|subscribe|avoid|bid)\s+or\s+(?:not|avoid|skip|pass|sell)\b",
+    r"\b(?:give|provide|what\s+is\s+your)\s+(?:a\s+)?(?:recommendation|verdict|call|rating)\b",
+    r"\bis\s+(?:this|it)\s+(?:a\s+)?(?:good|bad|worth|attractive|safe)\s+(?:ipo|investment|buy|bid)\b",
+    r"\brecommend\s+(?:bidding|investing|subscribing|buying)\b",
+]
+
+DOMAIN_SYNONYMS: Dict[str, List[str]] = {
+    "cash": ["operating", "ocf", "working", "capital", "inventories", "receivables", "cashflow"],
+    "ocf": ["operating", "cash", "working", "capital", "inventories", "receivables"],
+    "working": ["inventories", "receivables", "payables", "cycle", "days", "cash"],
+    "litigation": ["proceedings", "tax", "criminal", "civil", "disputes", "pending", "claims"],
+    "risk": ["concentration", "customers", "defence", "tender", "import", "delay", "margin"],
+    "anchor": ["mutual", "insurer", "fpi", "lock", "allotment", "shares"],
+    "peer": ["valuation", "multiple", "paras", "patterns", "astra", "zen", "bharat"],
+    "order": ["backlog", "book", "contracts", "defence", "pipeline"],
+    "drhp": ["revision", "reduced", "ofs", "shares", "order", "changed"],
+}
+
+
+def _is_recommendation_query(question: str) -> bool:
+    low = question.strip().lower()
+    return any(re.search(pat, low) for pat in RECOMMENDATION_PATTERNS)
+
+
+def _tokenize(text: str) -> List[str]:
+    return [t for t in re.findall(r"[a-z0-9]{2,}", text.lower()) if t not in STOPWORDS]
+
+
+def _ensure_doc_pages_cached(conn: sqlite3.Connection, doc_row: Dict[str, Any]) -> int:
+    doc_id = doc_row["doc_id"]
+    cnt = conn.execute("SELECT COUNT(*) FROM document_pages_cache WHERE doc_id=?", (doc_id,)).fetchone()[0]
+    if cnt > 0:
+        return int(cnt)
+
+    pdf_path = Path(doc_row["storage_uri"])
+    if not pdf_path.exists() or pdf_path.suffix.lower() != ".pdf":
+        return 0
+
+    pdf = pymupdf.open(pdf_path)
+    batch: List[Tuple[str, int, Optional[str], str]] = []
+    for idx in range(len(pdf)):
+        raw = pdf[idx].get_text("text") or ""
+        # Detect printed page number near top/bottom line
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        printed: Optional[str] = None
+        for probe in (lines[:2] + lines[-2:]):
+            if re.fullmatch(r"\d{1,4}", probe):
+                printed = probe
+                break
+        cleaned = _clean_page_text(raw)
+        if len(cleaned) >= 40:
+            batch.append((doc_id, idx + 1, printed or str(idx + 1), cleaned[:6000]))
+    pdf.close()
+
+    if batch:
+        conn.executemany(
+            "INSERT OR REPLACE INTO document_pages_cache (doc_id, pdf_page, printed_page, page_text) VALUES (?, ?, ?, ?)",
+            batch,
+        )
+        conn.commit()
+    return len(batch)
+
+
+def _find_snippet_bbox(pdf_path: Path, pdf_page: int, snippet: str) -> Optional[Dict[str, float]]:
+    """Finds a clean PyMuPDF highlight rectangle on the cited page for the best phrase in snippet."""
+    if not pdf_path.exists() or not snippet:
+        return None
+    try:
+        doc = pymupdf.open(pdf_path)
+        if pdf_page < 1 or pdf_page > len(doc):
+            doc.close()
+            return None
+        page = doc[pdf_page - 1]
+        words = [w for w in re.findall(r"[A-Za-z0-9₹.,%/-]+", snippet) if len(w) >= 2]
+        # Try 5-word, then 4-word, then 3-word windows to anchor a reliable line bbox
+        for win in (5, 4, 3):
+            for start in range(0, min(len(words) - win + 1, 14), 2):
+                phrase = " ".join(words[start : start + win])
+                hits = page.search_for(phrase)
+                if hits:
+                    r = hits[0]
+                    bbox = {
+                        "x0": round(max(0.0, r.x0 - 4), 2),
+                        "y0": round(max(0.0, r.y0 - 3), 2),
+                        "x1": round(min(page.rect.width, r.x1 + 4), 2),
+                        "y1": round(min(page.rect.height, r.y1 + 3), 2),
+                        "pageWidth": round(page.rect.width, 2),
+                        "pageHeight": round(page.rect.height, 2),
+                    }
+                    doc.close()
+                    return bbox
+        doc.close()
+    except Exception:
+        return None
+    return None
+
+
+def _verify_answer_claims(answer: str, allowed_blobs: List[str]) -> Tuple[str, List[str], bool]:
+    allowed_nums: Set[str] = set()
+    for b in allowed_blobs:
+        allowed_nums.update(_extract_nums(b))
+
+    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", answer.strip()) if s.strip()]
+    kept: List[str] = []
+    stripped: List[str] = []
+    for s in sents:
+        unbound = _extract_nums(s) - allowed_nums
+        if unbound:
+            stripped.append(f"[UNBOUND {sorted(unbound)}] {s}")
+        else:
+            kept.append(s)
+    if not kept:
+        return (
+            "The cited RHP excerpts and verified financial metrics above provide the primary factual record; no additional numeric claims could be verified without ambiguity.",
+            stripped,
+            len(stripped) == 0,
+        )
+    return " ".join(kept), stripped, len(stripped) == 0
+
+
+def _call_ollama_copilot(question: str, evidence_block: str) -> Tuple[Optional[str], str]:
+    prompt = (
+        "You are AU Nirnay, an institutional IPO diligence copilot for AU Small Finance Bank.\n"
+        "STRICT RULES:\n"
+        "1. Answer the banker's question in 3 concise, factual sentences using ONLY the VERIFIED EVIDENCE below.\n"
+        "2. Cite printed page numbers inline like [RHP p.336] whenever referencing an excerpt.\n"
+        "3. Copy all numbers, percentages, and INR values verbatim — NEVER invent or extrapolate digits.\n"
+        "4. NEVER give a Bid / Do Not Bid / Invest / Avoid recommendation.\n\n"
+        f"VERIFIED EVIDENCE:\n{evidence_block[:5500]}\n\n"
+        f"BANKER QUESTION: {question}\n\n"
+        "FACTUAL ANSWER:"
+    )
+    body = json.dumps({
+        "model": OLLAMA_MODEL,
+        "prompt": prompt,
+        "stream": False,
+        "options": {"temperature": 0.0, "num_predict": 240},
+    }).encode("utf-8")
+
+    req = urllib.request.Request(OLLAMA_URL, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=35) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            txt = (data.get("response") or "").strip()
+            if txt:
+                return txt, "OLLAMA_QWEN2.5_7B"
+    except (urllib.error.URLError, TimeoutError, Exception):
+        return None, "VERIFIED_EXTRACTIVE_COPILOT"
+    return None, "VERIFIED_EXTRACTIVE_COPILOT"
+
+
+def answer_rhp_question(
+    conn: sqlite3.Connection,
+    deal_id: str,
+    question: str,
+    use_llm: bool = True,
+    exclude_restricted: bool = False,
+) -> Dict[str, Any]:
+    t0 = time.perf_counter()
+    q_clean = question.strip()
+    if len(q_clean) < 3:
+        raise ValueError("Question must be at least 3 characters.")
+
+    deal = dict(conn.execute("SELECT * FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone())
+    ver = deal["current_version"]
+
+    # Load verified SQLite metrics & filing deltas for grounded context
+    metrics_rows = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT metric_code, metric_name, display_value, exception_status FROM calculated_metrics WHERE deal_id=? AND version=?",
+            (deal_id, ver),
+        ).fetchall()
+    ]
+    m_map = {m["metric_code"]: m for m in metrics_rows}
+    open_ex = conn.execute(
+        "SELECT COUNT(*) FROM exceptions WHERE deal_id=? AND version=? AND adjudication_status='OPEN'",
+        (deal_id, ver),
+    ).fetchone()[0]
+
+    # 1. Zero Auto-Decisions Governance Guard
+    if _is_recommendation_query(q_clean):
+        pe_s = m_map.get("M-09", {}).get("display_value", "N/A")
+        ocf_s = m_map.get("M-21", {}).get("display_value", "N/A")
+        wc_s = m_map.get("M-19", {}).get("display_value", "N/A")
+        ans = (
+            f"GOVERNANCE GUARD (Zero Auto-Decisions): AU Nirnay is strictly prohibited from issuing Bid / Do Not Bid / Subscribe recommendations. "
+            f"For committee deliberation on {deal['issuer_name']}, key verified facts are: Policy Gate = {deal['overall_policy_status']} "
+            f"({open_ex} open exception(s)), Cap P/E = {pe_s}, Cash Conversion (OCF/PAT) = {ocf_s}, and Net Working Capital = {wc_s}. "
+            f"Final decision fields remain strictly blank in Section 10 of the IC Note for AU Bankers."
+        )
+        return {
+            "deal_id": deal_id,
+            "version": ver,
+            "question": q_clean,
+            "answer": ans,
+            "engine_used": "GOVERNANCE_GUARD",
+            "claim_verifier_passed": True,
+            "unbound_stripped": [],
+            "governance_blocked": True,
+            "citations": [],
+            "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+        }
+
+    # 2. Retrieve primary RHP / DRHP documents (respecting confidentiality & Sandbox guards)
+    docs = [
+        dict(r)
+        for r in conn.execute(
+            """
+            SELECT * FROM documents
+            WHERE deal_id = ? AND detected_type IN ('RHP', 'DRHP', 'ANCHOR_LETTER') AND primary_evidence_allowed = 1
+            ORDER BY CASE detected_type WHEN 'RHP' THEN 1 WHEN 'ANCHOR_LETTER' THEN 2 ELSE 3 END, doc_id
+            """,
+            (deal_id,),
+        ).fetchall()
+    ]
+    if exclude_restricted:
+        docs = [
+            d for d in docs
+            if str(d.get("confidentiality") or "").upper() != "RESTRICTED"
+            and "RESTRICTED" not in str(d.get("license_flag") or "").upper()
+        ]
+
+    # Focus page search on RHP (or DRHP if no RHP yet)
+    primary_docs = [d for d in docs if d["detected_type"] == "RHP"] or [d for d in docs if d["detected_type"] == "DRHP"] or docs[:1]
+    for drow in primary_docs:
+        _ensure_doc_pages_cached(conn, drow)
+
+    # 3. Expand query tokens with domain synonyms & score cached pages (lightweight BM25/TF-IDF)
+    q_tokens = _tokenize(q_clean)
+    expanded: Set[str] = set(q_tokens)
+    for tok in q_tokens:
+        if tok in DOMAIN_SYNONYMS:
+            expanded.update(DOMAIN_SYNONYMS[tok])
+
+    doc_ids = [d["doc_id"] for d in primary_docs]
+    doc_by_id = {d["doc_id"]: d for d in primary_docs}
+    scored_pages: List[Tuple[float, Dict[str, Any]]] = []
+
+    if doc_ids:
+        placeholders = ",".join("?" for _ in doc_ids)
+        all_pages = conn.execute(
+            f"SELECT doc_id, pdf_page, printed_page, page_text FROM document_pages_cache WHERE doc_id IN ({placeholders})",
+            doc_ids,
+        ).fetchall()
+
+        for pg in all_pages:
+            txt = pg["page_text"]
+            low = txt.lower()
+            # Penalize Table of Contents / cover pages
+            if "table of contents" in low[:250] or pg["pdf_page"] <= 5:
+                continue
+            score = 0.0
+            exact_hits = 0
+            for qt in q_tokens:
+                cnt = low.count(qt)
+                if cnt > 0:
+                    exact_hits += 1
+                    score += 3.0 * (1.0 + math.log(cnt))
+            for syn in (expanded - set(q_tokens)):
+                cnt = low.count(syn)
+                if cnt > 0:
+                    score += 1.0 * (1.0 + 0.5 * math.log(cnt))
+            if exact_hits >= 2:
+                score += 4.0 * exact_hits
+            if score > 0:
+                scored_pages.append((score, dict(pg)))
+
+    scored_pages.sort(key=lambda x: x[0], reverse=True)
+    top_pages = [p for _, p in scored_pages[:4]]
+
+    # 4. Extract best non-boilerplate snippet + real PyMuPDF bbox per cited page
+    citations: List[Dict[str, Any]] = []
+    evidence_blobs: List[str] = []
+
+    for pg in top_pages:
+        drow = doc_by_id[pg["doc_id"]]
+        sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", pg["page_text"]) if s.strip()]
+        best_sent = ""
+        best_sc = -1.0
+        for s in sents:
+            if _is_boilerplate(s):
+                continue
+            s_low = s.lower()
+            sc = sum(3.0 for qt in q_tokens if qt in s_low) + sum(1.0 for sy in expanded if sy in s_low)
+            if re.search(r"\d", s):
+                sc += 1.5
+            if sc > best_sc:
+                best_sc = sc
+                best_sent = s
+        if not best_sent and sents:
+            best_sent = sents[0][:240]
+
+        bbox = _find_snippet_bbox(Path(drow["storage_uri"]), int(pg["pdf_page"]), best_sent)
+        citations.append(
+            {
+                "doc_id": drow["doc_id"],
+                "file_name": drow["file_name"],
+                "detected_type": drow["detected_type"],
+                "printed_page": pg["printed_page"] or str(pg["pdf_page"]),
+                "pdf_page": int(pg["pdf_page"]),
+                "snippet": best_sent[:260],
+                "bbox": bbox,
+            }
+        )
+        evidence_blobs.append(f"[{drow['detected_type']} p.{pg['printed_page']}] {pg['page_text'][:1400]}")
+
+    # 5. Build Structured SQLite Context (Verified Metrics + DRHP->RHP Filing Drift)
+    structured_lines: List[str] = []
+    q_low = q_clean.lower()
+
+    if any(k in q_low for k in ("drhp", "change", "changed", "drift", "diff", "revision", "cut", "shrink")):
+        deltas = compute_filing_deltas(conn, deal_id)
+        for dl in deltas:
+            structured_lines.append(
+                f"Filing Drift ({dl['label']}): {dl['drhp_display']} ({dl['drhp_citation']}) -> {dl['rhp_display']} ({dl['rhp_citation']})"
+                + (f" ({dl['pct_change']:+.2f}%)." if dl.get("pct_change") is not None else ".")
+            )
+
+    relevant_metric_codes = []
+    if any(k in q_low for k in ("cash", "ocf", "working", "inventory", "receivable", "conversion")):
+        relevant_metric_codes += ["M-21", "M-19", "M-04", "M-06"]
+    if any(k in q_low for k in ("valuation", "p/e", "pe", "peer", "price", "mcap", "multiple", "ev")):
+        relevant_metric_codes += ["M-01", "M-09", "M-10", "M-12", "M-13"]
+    if any(k in q_low for k in ("margin", "revenue", "growth", "profit", "ebitda", "roce", "roe")):
+        relevant_metric_codes += ["M-03", "M-05", "M-06", "M-17", "M-18", "M-20"]
+    if any(k in q_low for k in ("anchor", "float", "ofs", "issue", "offer", "order")):
+        relevant_metric_codes += ["M-02", "M-14", "M-15", "M-16"]
+    if not relevant_metric_codes:
+        relevant_metric_codes = ["M-01", "M-02", "M-03", "M-09", "M-21"]
+
+    for code in dict.fromkeys(relevant_metric_codes):
+        if code in m_map:
+            m = m_map[code]
+            structured_lines.append(f"{m['metric_name']}: {m['display_value']} ({m['exception_status']}).")
+
+    if structured_lines:
+        evidence_blobs.insert(0, "VERIFIED SQLITE METRICS & DELTAS:\n" + "\n".join(structured_lines))
+
+    # 6. Synthesize via Ollama Qwen2.5-7B or Deterministic Verified Extractive Fallback
+    raw_ans: Optional[str] = None
+    engine_used = "VERIFIED_EXTRACTIVE_COPILOT"
+    if use_llm:
+        raw_ans, engine_used = _call_ollama_copilot(q_clean, "\n\n".join(evidence_blobs))
+
+    if not raw_ans:
+        engine_used = "VERIFIED_EXTRACTIVE_COPILOT"
+        parts: List[str] = []
+        if structured_lines:
+            parts.append("Verified Deal Figures: " + " ".join(structured_lines[:3]))
+        for cit in citations[:2]:
+            if cit["snippet"]:
+                parts.append(f"[{cit['detected_type']} p.{cit['printed_page']}] {cit['snippet']}")
+        raw_ans = " ".join(parts) if parts else "No matching passages found in the ingested filing for this query."
+
+    verified_ans, stripped, verifier_ok = _verify_answer_claims(raw_ans, evidence_blobs)
+
+    return {
+        "deal_id": deal_id,
+        "version": ver,
+        "question": q_clean,
+        "answer": verified_ans,
+        "engine_used": engine_used,
+        "claim_verifier_passed": verifier_ok,
+        "unbound_stripped": stripped,
+        "governance_blocked": False,
+        "citations": citations,
+        "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+    }

@@ -276,6 +276,36 @@ def call_local_ollama(section_name: str, verified_bullets: List[str]) -> Tuple[s
     return "Verified facts listed above; human IC assessment required.", "FALLBACK_EMPTY"
 
 
+def _deterministic_bound_synthesis(section_num: int, issuer_name: str, mv, policy_status: str, open_ex_count: int) -> str:
+    """
+    Produces crisp, 100% Claim-Verifier-safe institutional synthesis strictly from
+    already-verified SQLite metrics when local Ollama is disabled or running in CPU Sandbox.
+    """
+    if section_num == 1:
+        return (
+            f"{issuer_name} is valued at {mv('M-09')} FY26 Diluted EPS on a post-issue market cap of INR {mv('M-01')} Cr "
+            f"(issue size INR {mv('M-02')} Cr). The overall policy gate currently stands at {policy_status} with "
+            f"{open_ex_count} open exception(s) requiring committee resolution prior to any bid decision."
+        )
+    if section_num == 4:
+        return (
+            f"Operating profitability reflects a {mv('M-05')} FY26 EBITDA margin and {mv('M-20')} gross margin alongside "
+            f"{mv('M-04')} Debt/Equity and {mv('M-08')} interest coverage. Reviewers should weigh these margins against "
+            f"{mv('M-19')} net working capital days and {mv('M-21')} cash conversion (OCF/PAT)."
+        )
+    if section_num == 6:
+        return (
+            f"Primary diligence focus centers on working-capital intensity ({mv('M-19')}), cash conversion ({mv('M-21')}), "
+            f"and stub-period earnings visibility (Q1 FY27 P/E: {mv('M-11')}), alongside the cited RHP risk and litigation disclosures above."
+        )
+    if section_num == 9:
+        return (
+            f"Under fail-closed governance rules, the appraisal remains {policy_status} until all {open_ex_count} open exception(s) "
+            f"and pending CME / policy verifications are formally adjudicated by Maker and independent Checker sign-off."
+        )
+    return ""
+
+
 # ---------------------------------------------------------------------------
 # 3. Headless LibreOffice DOCX -> PDF Converter (P-15)
 # ---------------------------------------------------------------------------
@@ -376,6 +406,8 @@ def build_ic_note_docx(
             v = Decimal(rec["raw_value"])
             if rec["unit"] == "INR_Mn":
                 v = v / Decimal("10")
+            elif rec["unit"] == "INR_Lakh":
+                v = v / Decimal("100")
             return f"INR {v:,.2f} Cr"
         except InvalidOperation:
             return str(rec["raw_value"])
@@ -598,23 +630,30 @@ def build_ic_note_docx(
         ai_text = ""
         dropped: List[str] = []
         verifier_ok = True
-        if use_llm and sec_use_llm:
-            raw_ai, engine_used = call_local_ollama(name, bullets)
-            if engine_used == "OLLAMA_QWEN2.5_7B":
-                llm_stats["ollama_calls"] += 1
+        if sec_use_llm:
+            if use_llm:
+                raw_ai, engine_used = call_local_ollama(name, bullets)
+                if engine_used == "OLLAMA_QWEN2.5_7B":
+                    llm_stats["ollama_calls"] += 1
+                    ai_text, dropped, verifier_ok = verify_ai_claims(raw_ai, bullets)
+                    llm_stats["dropped_claims"] += len(dropped)
+                else:
+                    llm_stats["fallbacks"] += 1
+                    ai_text = _deterministic_bound_synthesis(num, deal["issuer_name"], mv, policy_status, len(open_ex))
+                    engine_used = "VERIFIED_DETERMINISTIC"
             else:
-                llm_stats["fallbacks"] += 1
-            ai_text, dropped, verifier_ok = verify_ai_claims(raw_ai, bullets)
-            llm_stats["dropped_claims"] += len(dropped)
+                ai_text = _deterministic_bound_synthesis(num, deal["issuer_name"], mv, policy_status, len(open_ex))
+                engine_used = "VERIFIED_DETERMINISTIC"
 
-            p_ai = doc_word.add_paragraph()
-            r_tag = p_ai.add_run(f"[AI-SYNTH | {engine_used} | ClaimVerifier={'PASS' if verifier_ok else 'FILTERED'}] ")
-            r_tag.bold = True
-            r_tag.font.size = Pt(8.8)
-            r_tag.font.color.rgb = RGBColor(0x1D, 0x4E, 0xD8)
-            r_body = p_ai.add_run(ai_text)
-            r_body.italic = True
-            r_body.font.size = Pt(9.2)
+            if ai_text:
+                p_ai = doc_word.add_paragraph()
+                r_tag = p_ai.add_run(f"[{'AI-SYNTH' if engine_used == 'OLLAMA_QWEN2.5_7B' else 'BOUND-SYNTH'} | {engine_used} | ClaimVerifier={'PASS' if verifier_ok else 'FILTERED'}] ")
+                r_tag.bold = True
+                r_tag.font.size = Pt(8.8)
+                r_tag.font.color.rgb = RGBColor(0x1D, 0x4E, 0xD8)
+                r_body = p_ai.add_run(ai_text)
+                r_body.italic = True
+                r_body.font.size = Pt(9.2)
 
         conn.execute(
             """

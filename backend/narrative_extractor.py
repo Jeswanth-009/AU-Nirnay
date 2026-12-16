@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-import sys
 import urllib.error
 import urllib.request
 import uuid
@@ -12,197 +11,196 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import pymupdf
 
-if str(Path(__file__).resolve().parent.parent) not in sys.path:
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
 from backend.db import append_audit, utc_now_iso
-from backend.phase1_run import find_toc_sections, locate_pdf_page_by_printed, read_printed_page_number
+from backend.phase1_run import find_toc_sections, locate_pdf_page_by_printed
 
 OLLAMA_URL = "http://127.0.0.1:11434/api/generate"
 OLLAMA_MODEL = "qwen2.5:7b"
 
-# Routed sections to extract from any Indian IPO RHP/DRHP
-SECTION_SPECS: List[Dict[str, Any]] = [
-    {
-        "section_key": "OUR_BUSINESS",
-        "toc_key": "OUR_BUSINESS",
-        "category": "BUSINESS_AND_STRENGTHS",
-        "span_pages": 5,
-        "goal": (
-            "Extract 3 concise, factual institutional bullet points covering: "
-            "(1) core products/services & operating model, (2) customer base/geography/industry positioning, "
-            "and (3) key competitive strengths or IP/manufacturing capabilities."
-        ),
-    },
-    {
-        "section_key": "OBJECTS_OF_OFFER",
-        "toc_key": "OBJECTS_OF_OFFER",
-        "category": "OBJECTS_AND_OFFER",
-        "span_pages": 3,
-        "goal": (
-            "Extract 2 concise factual points covering whether the IPO is 100% Offer for Sale or includes a Fresh Issue, "
-            "stating explicitly whether the company receives any proceeds and listing primary objects if Fresh Issue."
-        ),
-    },
-    {
-        "section_key": "RISK_FACTORS",
-        "toc_key": "RISK_FACTORS",
-        "category": "KEY_RISKS",
-        "span_pages": 5,
-        "goal": (
-            "Extract 3 high-priority material risk factors from the top risks (e.g. negative operating cash flows, "
-            "revenue/customer/geographic concentration, working capital, related-party transactions, or supply chain/export risks)."
-        ),
-    },
-    {
-        "section_key": "MDA",
-        "toc_key": "MDA",
-        "category": "FINANCIAL_DRIVERS",
-        "span_pages": 4,
-        "goal": (
-            "Extract 2 concise factual points summarizing key revenue drivers, margin movements, "
-            "or working-capital/cash-flow factors discussed by management."
-        ),
-    },
-    {
-        "section_key": "LITIGATION",
-        "toc_key": "LITIGATION",
-        "category": "LITIGATION_AND_GOVERNANCE",
-        "span_pages": 3,
-        "goal": (
-            "Extract 2 concise factual points summarizing material outstanding litigation counts/amounts "
-            "(company, promoters, directors, subsidiaries) or tax/regulatory proceedings disclosed in the summary table."
-        ),
-    },
+SECTION_TARGETS: List[Tuple[str, str, str, int]] = [
+    ("OUR_BUSINESS", "Business & Products", "business model, core products, manufacturing facilities, R&D capabilities, and customer segments", 4),
+    ("OBJECTS_OF_OFFER", "Offer Objects", "offer structure (OFS vs. Fresh Issue), selling shareholders, and exact use of issue proceeds", 3),
+    ("RISK_FACTORS", "Key Risks", "top concrete operational, customer concentration, working-capital, supply-chain, or regulatory risks", 4),
+    ("MDA", "Financial & MD&A Drivers", "key drivers of revenue, margins, working capital, inventory, and cash flow trends", 4),
+    ("LITIGATION", "Outstanding Litigation", "counts and aggregate financial amounts of material tax, civil, criminal, or regulatory proceedings", 4),
 ]
 
+# Statutory SEBI RHP preamble & disclaimer phrases to reject strictly
+BOILERPLATE_PATTERNS: List[str] = [
+    r"some\s+of\s+the\s+information\s+in\s+this\s+section",
+    r"investors\s+should\s+consult\s+their\s+own\s+advisors",
+    r"forward[- ]looking\s+statements",
+    r"unless\s+otherwise\s+stated\s+or\s+the\s+context\s+otherwise\s+requires",
+    r"in\s+this\s+section,?\s+any\s+reference\s+to",
+    r"industry\s+and\s+market\s+data\s+used\s+in\s+this\s+section",
+    r"not\s+been\s+independently\s+verified\s+by\s+us",
+    r"see\s+[\"“']?(?:risk\s+factors|definitions\s+and\s+abbreviations|certain\s+conventions)",
+    r"should\s+be\s+read\s+in\s+conjunction\s+with\s+the\s+section",
+    r"average\s+of\s+the\s+absolute\s+value\s+of\s+the\s+profit",
+    r"materiality\s+policy\s+adopted\s+by\s+our\s+board",
+    r"for\s+further\s+details,?\s+see\s+[\"“']",
+    r"the\s+following\s+information\s+is\s+qualified\s+in\s+its\s+entirety",
+    r"prospective\s+investors\s+are\s+advised\s+to\s+read",
+    r"except\s+as\s+disclosed\s+in\s+this\s+red\s+herring\s+prospectus",
+    r"we\s+have\s+included\s+various\s+operational\s+and\s+financial\s+performance\s+indicators",
+    r"certain\s+information\s+contained\s+herein\s+has\s+been\s+derived",
+    r"this\s+red\s+herring\s+prospectus\s+contains\s+certain",
+    r"where\s+the\s+decision\s+in\s+one\s+case\s+is\s+likely\s+to\s+affect",
+    r"in\s+accordance\s+with\s+the\s+sebi\s+icdr\s+regulations,?\s+our\s+board",
+    r"achieve\s+the\s+benefits\s+of\s+listing\s+the\s+equity\s+shares\s+on\s+the\s+stock\s+exchanges\s+and\s+carry\s+out",
+    r"authorise[ds]?\s+its\s+participation\s+in\s+the\s+offer\s+for\s+sale\s+to\s+the\s+extent",
+]
 
-def _extract_number_tokens(text: str) -> Set[str]:
-    raw = re.findall(r"\b\d[\d,]*(?:\.\d+)?\b", text)
-    ignore = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "2023", "2024", "2025", "2026", "2027"}
-    norm: Set[str] = set()
-    for t in raw:
-        clean = t.replace(",", "")
-        if clean in ignore:
+SECTION_SIGNAL_KEYWORDS: Dict[str, List[str]] = {
+    "OUR_BUSINESS": ["design", "manufactur", "optics", "thermal", "imaging", "defence", "defense", "aerospace", "facility", "r&d", "export", "countries", "customers", "order book", "products", "systems", "sensors", "platforms", "iso", "patents"],
+    "OBJECTS_OF_OFFER": ["offer for sale", "fresh issue", "proceeds", "company will not receive", "selling shareholder", "equity shares", "capital expenditure", "repayment", "working capital", "listing", "general corporate"],
+    "RISK_FACTORS": ["revenue", "customers", "top", "government", "defence", "working capital", "inventory", "cash flow", "negative", "import", "component", "delay", "tender", "concentration", "export", "margin"],
+    "MDA": ["revenue", "ebitda", "margin", "working capital", "cash flow", "inventory", "receivables", "export", "order", "growth", "fiscal", "expenses", "profit"],
+    "LITIGATION": ["proceedings", "tax", "criminal", "civil", "amount", "million", "crore", "pending", "statutory", "notices", "directors", "promoters", "claims", "dispute", "cases"],
+}
+
+
+def _extract_nums(text: str) -> Set[str]:
+    ignore = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "12", "15", "20", "24", "30", "31", "90", "2021", "2022", "2023", "2024", "2025", "2026", "2027"}
+    out: Set[str] = set()
+    for tok in re.findall(r"\b\d[\d,]*(?:\.\d+)?\b", text):
+        c = tok.replace(",", "")
+        if c in ignore:
             continue
-        norm.add(clean.rstrip("0").rstrip(".") if "." in clean else clean)
-    return norm
+        out.add(c.rstrip("0").rstrip(".") if "." in c else c)
+    return out
 
 
-def verify_fact_against_source(fact_text: str, source_blob: str) -> Tuple[bool, List[str]]:
-    """Checks that every non-trivial numeric token in the extracted fact exists verbatim in the routed RHP text."""
-    allowed = _extract_number_tokens(source_blob)
-    used = _extract_number_tokens(fact_text)
-    unbound = sorted(used - allowed)
+def verify_fact_against_source(fact: str, source_text: str) -> Tuple[bool, List[str]]:
+    src_nums = _extract_nums(source_text)
+    fact_nums = _extract_nums(fact)
+    unbound = sorted(fact_nums - src_nums)
     return len(unbound) == 0, unbound
 
 
-def _collect_section_pages(
-    doc: pymupdf.Document, toc: Dict[str, int], toc_key: str, span_pages: int, max_chars: int = 6200
-) -> Tuple[str, List[Dict[str, Any]]]:
-    printed_start = toc.get(toc_key)
-    if not printed_start:
-        return "", []
-
-    pdf_start = locate_pdf_page_by_printed(doc, printed_start) or (printed_start + 4)
-    pages_meta: List[Dict[str, Any]] = []
-    chunks: List[str] = []
-    total_len = 0
-
-    for pno in range(max(1, pdf_start), min(len(doc), pdf_start + span_pages - 1) + 1):
-        page = doc[pno - 1]
-        printed = read_printed_page_number(page)
-        raw_txt = re.sub(r"[ \t]+", " ", page.get_text("text")).strip()
-        if not raw_txt:
+def _clean_page_text(raw: str) -> str:
+    lines = []
+    for ln in raw.splitlines():
+        s = ln.strip()
+        if not s:
             continue
-        tag = f"[Printed p.{printed or 'N/A'} | PDF p.{pno}]"
-        piece = f"{tag}\n{raw_txt}\n"
-        if total_len + len(piece) > max_chars:
-            remaining = max(0, max_chars - total_len)
-            if remaining > 350:
-                chunks.append(piece[:remaining])
-                pages_meta.append({"pdf_page": pno, "printed_page": str(printed) if printed else None, "text": raw_txt})
+        if re.fullmatch(r"\d{1,4}", s):
+            continue
+        if len(s) < 60 and s.isupper() and not re.search(r"\d", s):
+            continue
+        lines.append(s)
+    text = re.sub(r"\s+", " ", " ".join(lines)).strip()
+    text = re.sub(r"^\d{1,4}\s+(?:[A-Z&,\-']+\s+){1,8}", "", text)
+    return text
+
+
+def _is_boilerplate(sent: str) -> bool:
+    low = sent.lower()
+    if len(sent) < 55 or len(sent) > 360:
+        return True
+    if sum(1 for ch in sent if ch.isalpha()) < 35:
+        return True
+    if "...." in sent or sent.count("|") >= 2:
+        return True
+    for pat in BOILERPLATE_PATTERNS:
+        if re.search(pat, low):
+            return True
+    return False
+
+
+def _score_sentence(sent: str, section_key: str) -> float:
+    low = sent.lower()
+    kws = SECTION_SIGNAL_KEYWORDS.get(section_key, [])
+    score = sum(2.0 for kw in kws if kw in low)
+    if re.search(r"(?:₹|rs\.?|inr)\s*\d|\d+(?:\.\d+)?%|\b\d+\s+(?:countries|customers|facilities|proceedings|cases|years)", low):
+        score += 3.5
+    if low.startswith(("however,", "further,", "additionally,", "moreover,", "note:", "source:")):
+        score -= 1.5
+    return score
+
+
+def _collect_section_pages(
+    doc: pymupdf.Document,
+    printed_start: int,
+    max_pages: int = 4,
+) -> List[Tuple[str, int, str]]:
+    """Returns list of (printed_page_str, pdf_page_1based, cleaned_text) for up to max_pages."""
+    pdf_start = locate_pdf_page_by_printed(doc, printed_start)
+    if not pdf_start:
+        return []
+    out: List[Tuple[str, int, str]] = []
+    for offset in range(max_pages):
+        pno = pdf_start + offset
+        if pno > len(doc):
             break
-        chunks.append(piece)
-        pages_meta.append({"pdf_page": pno, "printed_page": str(printed) if printed else None, "text": raw_txt})
-        total_len += len(piece)
+        raw = doc[pno - 1].get_text("text")
+        cleaned = _clean_page_text(raw)
+        if len(cleaned) >= 120:
+            out.append((str(printed_start + offset), pno, cleaned))
+    return out
 
-    return "\n".join(chunks), pages_meta
+
+def _extractive_fallback(
+    section_key: str,
+    pages: List[Tuple[str, int, str]],
+    max_facts: int = 2,
+) -> List[Tuple[str, str, int]]:
+    """Scores sentences across the section window and picks the highest-substance non-boilerplate facts."""
+    scored: List[Tuple[float, str, str, int]] = []
+    seen_prefix: Set[str] = set()
+
+    for pr_str, pdf_pno, text in pages:
+        sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
+        for s in sents:
+            s_clean = re.sub(r"^(?:\([a-z0-9]+\)|\d+\.)\s+", "", s).strip()
+            if _is_boilerplate(s_clean):
+                continue
+            pref = s_clean[:48].lower()
+            if pref in seen_prefix:
+                continue
+            seen_prefix.add(pref)
+            sc = _score_sentence(s_clean, section_key)
+            scored.append((sc, s_clean, pr_str, pdf_pno))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    chosen = scored[:max_facts]
+    return [(s, pr, pno) for _, s, pr, pno in chosen]
 
 
-def _call_ollama_json(section_key: str, goal: str, excerpt: str) -> Tuple[Optional[List[Dict[str, Any]]], str]:
+def _call_ollama_extract(section_label: str, focus: str, text_chunk: str) -> Tuple[List[str], str]:
     prompt = (
-        f"You are a factual financial document extractor reading an Indian IPO RHP section: {section_key}.\n"
-        f"TASK: {goal}\n"
+        f"You are an institutional Equity Capital Markets analyst extracting facts from an Indian IPO Red Herring Prospectus section: '{section_label}'.\n"
+        f"Focus strictly on: {focus}.\n"
         "STRICT RULES:\n"
-        "1. Use ONLY information explicitly written in the RHP EXCERPT below.\n"
-        "2. Copy all numbers, percentages, and amounts EXACTLY as printed; never invent or calculate new numbers.\n"
-        "3. Do NOT give any investment opinion or Bid/Do-Not-Bid recommendation.\n"
-        "4. Return ONLY a valid JSON array of objects with exact keys: "
-        '[{"fact": "1-2 concise factual sentences", "printed_page": "245", "pdf_page": 250}].\n\n'
-        f"RHP EXCERPT:\n{excerpt}\n\nJSON ARRAY:"
+        "1. Output exactly 2 concise, factual bullet points (one sentence each) grounded ONLY in the excerpt below.\n"
+        "2. IGNORE all statutory disclaimers, 'Investors should consult...', materiality definitions, and legal boilerplate.\n"
+        "3. Copy all numbers, percentages, and INR amounts verbatim — NEVER invent or recalculate numbers.\n"
+        "4. Do NOT output any investment recommendation.\n"
+        "5. Return ONLY a JSON array of 2 strings, e.g. [\"Fact 1.\", \"Fact 2.\"].\n\n"
+        f"RHP EXCERPT:\n{text_chunk[:4200]}\n\nJSON ARRAY:"
     )
-    body = json.dumps(
-        {
-            "model": OLLAMA_MODEL,
-            "prompt": prompt,
-            "stream": False,
-            "options": {"temperature": 0.0, "num_predict": 420},
-        }
-    ).encode("utf-8")
+    body = json.dumps({
+        "model": OLLAMA_MODEL,
+        "prompt": prompt,
+        "stream": False,
+        "options": {"temperature": 0.0, "num_predict": 240},
+    }).encode("utf-8")
 
     req = urllib.request.Request(OLLAMA_URL, data=body, headers={"Content-Type": "application/json"}, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=45) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             raw = (data.get("response") or "").strip()
-            # Extract JSON array even if wrapped in markdown fences
-            m = re.search(r"\[[\s\S]*\]", raw)
-            if not m:
-                return None, "OLLAMA_PARSE_FAIL"
-            parsed = json.loads(m.group(0))
-            if isinstance(parsed, list) and parsed:
-                return parsed, "OLLAMA_QWEN2.5_7B"
-            return None, "OLLAMA_EMPTY"
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, Exception) as exc:
-        return None, f"FALLBACK ({type(exc).__name__})"
-
-
-def _extractive_fallback(section_key: str, pages_meta: List[Dict[str, Any]], limit: int = 2) -> List[Dict[str, Any]]:
-    """Deterministic RHP-grounded fallback when --no-llm is used or Ollama is offline."""
-    results: List[Dict[str, Any]] = []
-    kw_map = {
-        "OUR_BUSINESS": r"we\s+(?:are|design|develop|manufacture|provide)|our\s+(?:company|products|systems|business)",
-        "OBJECTS_OF_OFFER": r"offer\s+for\s+sale|not\s+receive\s+any\s+proceeds|objects\s+of\s+the\s+offer|fresh\s+issue",
-        "RISK_FACTORS": r"^\d+\.\s+|negative\s+cash\s+flow|adversely\s+affect|depend\s+on|related\s+part",
-        "MDA": r"revenue\s+from\s+operations|factors\s+affecting|working\s+capital|margins|order\s+book",
-        "LITIGATION": r"criminal|tax|civil|material\s+litigation|proceedings|aggregate\s+amount",
-    }
-    pat = kw_map.get(section_key, r".+")
-
-    for pm in pages_meta:
-        if len(results) >= limit:
-            break
-        # Collapse line wraps within paragraphs and pick substantive sentences
-        clean_blob = re.sub(r"\s+", " ", pm["text"])
-        sentences = re.split(r"(?<=[.!?])\s+", clean_blob)
-        for sent in sentences:
-            s = sent.strip()
-            if not (65 <= len(s) <= 320):
-                continue
-            if re.search(pat, s, re.IGNORECASE):
-                if any(s[:40].lower() == r["fact"][:40].lower() for r in results):
-                    continue
-                results.append(
-                    {
-                        "fact": s,
-                        "printed_page": pm["printed_page"] or "N/A",
-                        "pdf_page": pm["pdf_page"],
-                    }
-                )
-                if len(results) >= limit:
-                    break
-    return results
+            m = re.search(r"\[.*\]", raw, re.DOTALL)
+            if m:
+                arr = json.loads(m.group(0))
+                if isinstance(arr, list):
+                    facts = [str(x).strip() for x in arr if str(x).strip() and not _is_boilerplate(str(x).strip())]
+                    if facts:
+                        return facts[:2], "OLLAMA_QWEN2.5_7B"
+            return [], "OLLAMA_PARSE_FALLBACK"
+    except (urllib.error.URLError, TimeoutError, Exception) as exc:
+        return [], f"FALLBACK ({type(exc).__name__})"
 
 
 def extract_rhp_narratives(
@@ -213,93 +211,80 @@ def extract_rhp_narratives(
     actor_id: str = "SYSTEM",
     verbose: bool = True,
 ) -> Dict[str, Any]:
-    """Routes the latest RHP (or DRHP) TOC sections, runs Qwen2.5-7B JSON extraction + Claim Verifier, saves to SQLite."""
     doc_row = conn.execute(
         """
         SELECT doc_id, file_name, storage_uri, detected_type
         FROM documents
-        WHERE deal_id=? AND detected_type IN ('RHP', 'DRHP')
+        WHERE deal_id = ? AND detected_type IN ('RHP', 'DRHP') AND primary_evidence_allowed = 1
         ORDER BY CASE detected_type WHEN 'RHP' THEN 1 ELSE 2 END, ingestion_ts DESC
         LIMIT 1
         """,
         (deal_id,),
     ).fetchone()
-
     if not doc_row:
-        return {"extracted": 0, "ollama_sections": 0, "fallback_sections": 0, "unverified_dropped": 0}
+        return {"extracted": 0, "ollama_sections": 0, "fallback_sections": 0, "dropped_claims": 0}
 
     pdf_path = Path(doc_row["storage_uri"])
     if not pdf_path.exists():
-        return {"extracted": 0, "ollama_sections": 0, "fallback_sections": 0, "unverified_dropped": 0}
+        return {"extracted": 0, "ollama_sections": 0, "fallback_sections": 0, "dropped_claims": 0}
 
     doc = pymupdf.open(pdf_path)
     toc = find_toc_sections(doc)
-    now_ts = utc_now_iso()
-
     conn.execute("DELETE FROM narrative_facts WHERE deal_id=? AND version=?", (deal_id, version))
 
-    stats = {
-        "source_doc_id": doc_row["doc_id"],
-        "source_file": doc_row["file_name"],
-        "extracted": 0,
-        "ollama_sections": 0,
-        "fallback_sections": 0,
-        "unverified_flagged": 0,
-    }
+    now_ts = utc_now_iso()
+    saved = 0
+    ollama_secs = 0
+    fallback_secs = 0
+    dropped_total = 0
 
-    for spec in SECTION_SPECS:
-        sec_key = spec["section_key"]
-        excerpt, pages_meta = _collect_section_pages(doc, toc, spec["toc_key"], spec["span_pages"])
-        if not pages_meta:
+    for sec_key, sec_label, focus, max_pgs in SECTION_TARGETS:
+        printed_start = toc.get(sec_key)
+        if not printed_start:
+            continue
+        pages = _collect_section_pages(doc, printed_start, max_pages=max_pgs)
+        if not pages:
             continue
 
-        raw_source_blob = "\n".join(pm["text"] for pm in pages_meta)
-        valid_pdf_pages = {pm["pdf_page"]: pm["printed_page"] for pm in pages_meta}
-        default_pdf_pg = pages_meta[0]["pdf_page"]
-        default_printed_pg = pages_meta[0]["printed_page"]
+        clean_chunks = []
+        for pr_str, pdf_pno, txt in pages:
+            good_sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", txt) if not _is_boilerplate(s.strip())]
+            if good_sents:
+                clean_chunks.append(f"[p.{pr_str}] " + " ".join(good_sents))
+        combined_text = "\n".join(clean_chunks) if clean_chunks else "\n".join(p[2] for p in pages)
+        default_pr, default_pdf = pages[0][0], pages[0][1]
 
-        items: Optional[List[Dict[str, Any]]] = None
-        engine_used = "EXTRACTIVE_FALLBACK"
+        facts_with_pages: List[Tuple[str, str, int]] = []
+        engine_used = "EXTRACTIVE_RANKED"
 
         if use_llm:
-            items, engine_used = _call_ollama_json(sec_key, spec["goal"], excerpt)
-            if items and engine_used == "OLLAMA_QWEN2.5_7B":
-                stats["ollama_sections"] += 1
+            llm_facts, llm_eng = _call_ollama_extract(sec_label, focus, combined_text)
+            if llm_eng == "OLLAMA_QWEN2.5_7B" and llm_facts:
+                ollama_secs += 1
+                engine_used = llm_eng
+                for lf in llm_facts:
+                    best_pr, best_pdf = default_pr, default_pdf
+                    lf_words = set(re.findall(r"[a-z]{5,}", lf.lower()))
+                    best_ov = -1
+                    for pr_s, p_no, p_txt in pages:
+                        ov = len(lf_words & set(re.findall(r"[a-z]{5,}", p_txt.lower())))
+                        if ov > best_ov:
+                            best_ov = ov
+                            best_pr, best_pdf = pr_s, p_no
+                    facts_with_pages.append((lf, best_pr, best_pdf))
             else:
-                items = _extractive_fallback(sec_key, pages_meta)
-                engine_used = f"EXTRACTIVE_FALLBACK ({engine_used})"
-                stats["fallback_sections"] += 1
+                fallback_secs += 1
+                engine_used = f"EXTRACTIVE_RANKED ({llm_eng})"
+                facts_with_pages = _extractive_fallback(sec_key, pages, max_facts=2)
         else:
-            items = _extractive_fallback(sec_key, pages_meta)
-            stats["fallback_sections"] += 1
+            fallback_secs += 1
+            facts_with_pages = _extractive_fallback(sec_key, pages, max_facts=2)
 
-        for it in items or []:
-            fact_txt = str(it.get("fact") or "").strip()
-            if len(fact_txt) < 25:
-                continue
-
-            # Anchor pdf_page strictly within the routed section's actual pages
-            try:
-                cand_pdf = int(it.get("pdf_page") or default_pdf_pg)
-            except (TypeError, ValueError):
-                cand_pdf = default_pdf_pg
-            if cand_pdf not in valid_pdf_pages:
-                cand_pdf = default_pdf_pg
-            printed_pg = valid_pdf_pages.get(cand_pdf) or str(it.get("printed_page") or default_printed_pg or "N/A")
-
-            ok, unbound = verify_fact_against_source(fact_txt, raw_source_blob)
+        for f_txt, pr_str, pdf_pno in facts_with_pages:
+            ok, unbound = verify_fact_against_source(f_txt, combined_text)
             if not ok:
-                stats["unverified_flagged"] += 1
-                # Strip sentences with unbound numbers so zero hallucinated digits reach the IC Note
-                kept_sents = [
-                    s.strip()
-                    for s in re.split(r"(?<=[.!?])\s+", fact_txt)
-                    if s.strip() and verify_fact_against_source(s, raw_source_blob)[0]
-                ]
-                if not kept_sents:
-                    continue
-                fact_txt = " ".join(kept_sents)
-
+                dropped_total += 1
+                continue
             conn.execute(
                 """
                 INSERT INTO narrative_facts
@@ -309,25 +294,37 @@ def extract_rhp_narratives(
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    f"NAR-{uuid.uuid4().hex[:8].upper()}", deal_id, version, doc_row["doc_id"],
-                    sec_key, spec["category"], fact_txt, str(printed_pg), cand_pdf,
-                    engine_used, 1 if ok else 0, json.dumps(unbound), now_ts,
+                    f"NAR-{uuid.uuid4().hex[:8].upper()}",
+                    deal_id,
+                    version,
+                    doc_row["doc_id"],
+                    sec_key,
+                    sec_label,
+                    f_txt,
+                    pr_str,
+                    pdf_pno,
+                    engine_used,
+                    1,
+                    json.dumps(unbound),
+                    now_ts,
                 ),
             )
-            stats["extracted"] += 1
+            saved += 1
 
     conn.commit()
     doc.close()
 
     append_audit(
-        conn, deal_id, version, actor_id, "EXTRACT_NARRATIVE", doc_row["doc_id"],
-        f"{stats['extracted']} facts (Ollama={stats['ollama_sections']}, Fallback={stats['fallback_sections']})",
-        f"Routed RHP narrative extraction across {len(SECTION_SPECS)} sections",
+        conn, deal_id, version, actor_id, "EXTRACT_NARRATIVES", doc_row["doc_id"],
+        f"{saved} verified facts (Ollama={ollama_secs}, RankedFallback={fallback_secs}, Dropped={dropped_total})",
+        "Extracted boilerplate-filtered RHP narratives with dual-page citations",
     )
-
     if verbose:
-        print(
-            f"[P-06] RHP Narrative Extract: {stats['extracted']} verified facts from {doc_row['file_name']} "
-            f"(Ollama={stats['ollama_sections']} | Fallback={stats['fallback_sections']} | UnboundFiltered={stats['unverified_flagged']})"
-        )
-    return stats
+        print(f"[U-02] RHP Narrative Extract: {saved} clean facts from {doc_row['file_name']} (Ollama={ollama_secs} | RankedFallback={fallback_secs} | UnboundFiltered={dropped_total})")
+
+    return {
+        "extracted": saved,
+        "ollama_sections": ollama_secs,
+        "fallback_sections": fallback_secs,
+        "dropped_claims": dropped_total,
+    }

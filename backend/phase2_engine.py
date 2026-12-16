@@ -115,8 +115,11 @@ def resolve_catalog_decimal(
     rec = live.get((fname, period))
     if rec:
         val = Decimal(rec["raw_value"])
-        if rec["unit"] == "INR_Mn" and spec.get("unit") == "INR_Cr":
-            val = val / Decimal("10")
+        if spec.get("unit") == "INR_Cr":
+            if rec["unit"] == "INR_Mn":
+                val = val / Decimal("10")
+            elif rec["unit"] == "INR_Lakh":
+                val = val / Decimal("100")
         cit = f"{rec['detected_type']} p.{rec['printed_page']} (PDF {rec['pdf_page']})"
         return val, rec["period_date"], rec["basis"], cit, True
 

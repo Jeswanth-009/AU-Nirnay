@@ -1,6 +1,6 @@
 # AU Nirnay — Tonbo Imaging India Ltd. — 57-Field Verified Gold Benchmark
 
-- **Evaluated At (UTC):** `2026-12-15T08:41:35.996262+00:00`
+- **Evaluated At (UTC):** `2026-12-15T15:09:54.254098+00:00`
 - **Deal ID:** `TONBO-2026`
 - **Total Gold Fields:** `57`
 - **Precision:** `98.25%` (56/57)

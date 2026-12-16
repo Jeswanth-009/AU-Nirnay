@@ -40,7 +40,7 @@ def _load_metric_cr(conn: sqlite3.Connection, deal_id: str, field_name: str, per
         if r["period"] not in by_per:
             v = _to_float(r["raw_value"])
             if v is not None:
-                by_per[r["period"]] = (v / 10.0) if r["unit"] == "INR_Mn" else v
+                by_per[r["period"]] = (v / 10.0) if r["unit"] == "INR_Mn" else ((v / 100.0) if r["unit"] == "INR_Lakh" else v)
     return [by_per.get(p) for p in periods]
 
 

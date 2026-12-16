@@ -272,6 +272,18 @@ def crop_uncertain_field(
     return crop_name
 
 
+def detect_statement_unit(page_text: str) -> Optional[str]:
+    """Detects financial statement reporting unit from page header (Lakhs / Millions / Crores)."""
+    head = (page_text or "")[:1600].lower()
+    if re.search(r"(?:₹|rs\.?|inr|rupees|amount)?\s*(?:in\s+)?lakhs?\b|\(\s*in\s+lakhs?\s*\)", head):
+        return "INR_Lakh"
+    if re.search(r"(?:₹|rs\.?|inr|rupees|amount)?\s*(?:in\s+)?crores?\b|\(\s*in\s+crores?\s*\)", head):
+        return "INR_Cr"
+    if re.search(r"(?:₹|rs\.?|inr|rupees|amount)?\s*(?:in\s+)?millions?\b|\(\s*in\s+millions?\s*\)", head):
+        return "INR_Mn"
+    return None
+
+
 def extract_financial_rows(
     pdf_path: Path,
     doc: pymupdf.Document,
@@ -315,6 +327,7 @@ def extract_financial_rows(
     extracted: List[Dict[str, Any]] = []
     seen: set = set()
     bs_subctx = "BS"
+    active_unit = "INR_Mn"
 
     doc_has_q1 = any(
         bool(re.search(r"june\s+30,?\s*2026|30\s+june,?\s*2026|30[-/\.]06[-/\.]2026", doc[p - 1].get_text("text").lower()))
@@ -326,6 +339,9 @@ def extract_financial_rows(
             f_page = doc[pdf_pno - 1]
             p_page = plumber_pdf.pages[pdf_pno - 1]
             page_txt = f_page.get_text("text")
+            detected_u = detect_statement_unit(page_txt)
+            if detected_u:
+                active_unit = detected_u
             lower_txt = page_txt.lower()
             printed = read_printed_page_number(f_page)
             offset = (pdf_pno - printed) if printed is not None else None
@@ -447,7 +463,7 @@ def extract_financial_rows(
                             {
                                 "field_name": matched_rule,
                                 "raw_value": str(val),
-                                "unit": "INR" if matched_rule == "DILUTED_EPS" else "INR_Mn",
+                                "unit": "INR" if matched_rule == "DILUTED_EPS" else active_unit,
                                 "period": per,
                                 "period_date": pdate,
                                 "basis": basis,
@@ -698,6 +714,80 @@ def extract_offer_and_kpi_fields(
     return list(found.values())
 
 
+def _backfill_peer_pe_from_pymupdf(
+    doc: pymupdf.Document,
+    peers: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    If pdfplumber table extraction leaves pe_ratio blank on any peer (due to wrapped
+    3-row headers, footnote superscripts, or spacer columns), locate the P/E column
+    x-band on the peer's PDF page via PyMuPDF word geometry and extract the aligned P/E.
+    """
+    missing = [p for p in peers if not str(p.get("pe_ratio") or "").strip()]
+    if not missing:
+        return peers
+
+    pages_needed = sorted({int(p["pdf_page"]) for p in missing if p.get("pdf_page")})
+    for pno in pages_needed:
+        if pno < 1 or pno > len(doc):
+            continue
+        page = doc[pno - 1]
+        words = page.get_text("words")
+        if not words:
+            continue
+
+        # 1. Find the x-center of the "P/E" or "P / E" or "Price/Earnings" header column
+        pe_x_center: Optional[float] = None
+        for idx, w in enumerate(words):
+            tok = re.sub(r"[^a-zA-Z/]", "", w[4]).upper()
+            if tok in ("P/E", "PE") or tok.startswith("P/E"):
+                pe_x_center = (w[0] + w[2]) / 2.0
+                break
+            if tok == "P" and idx + 2 < len(words):
+                nxt = re.sub(r"[^a-zA-Z/]", "", words[idx + 1][4]).upper()
+                nxt2 = re.sub(r"[^a-zA-Z/]", "", words[idx + 2][4]).upper()
+                if nxt == "/" and nxt2 == "E" and abs(words[idx + 2][1] - w[1]) < 8:
+                    pe_x_center = (w[0] + words[idx + 2][2]) / 2.0
+                    break
+        if pe_x_center is None:
+            continue
+
+        # 2. Group words into horizontal lines and match each peer's first 2 distinctive words
+        lines = group_words_into_lines(words)
+        for pr in missing:
+            if int(pr.get("pdf_page") or 0) != pno:
+                continue
+            key_tokens = [t.lower() for t in re.findall(r"[A-Za-z]{3,}", pr["company_name"]) if t.lower() not in ("and", "the", "for", "limited", "india", "technologies", "products")][:2]
+            if not key_tokens:
+                continue
+
+            for li, ln in enumerate(lines):
+                ln_txt = " ".join(w[4] for w in ln).lower()
+                next_txt = " ".join(w[4] for w in lines[li + 1]).lower() if li + 1 < len(lines) else ""
+                combined_txt = f"{ln_txt} {next_txt}".strip()
+                if key_tokens[0] not in ln_txt or not all(kt in combined_txt for kt in key_tokens):
+                    continue
+                candidate_words = list(ln)
+                if li + 1 < len(lines) and abs(lines[li + 1][0][1] - ln[0][1]) < 24:
+                    candidate_words.extend(lines[li + 1])
+
+                best_val: Optional[str] = None
+                best_dx = 999.0
+                for cw in candidate_words:
+                    cx = (cw[0] + cw[2]) / 2.0
+                    dx = abs(cx - pe_x_center)
+                    if dx > 42.0:
+                        continue
+                    dec = clean_decimal(cw[4])
+                    if dec is not None and Decimal("1") <= dec <= Decimal("1000") and dx < best_dx:
+                        best_dx = dx
+                        best_val = str(dec)
+                if best_val:
+                    pr["pe_ratio"] = best_val
+                    break
+    return peers
+
+
 def _parse_peers_from_pdfplumber_tables(
     tables: List[List[List[Optional[str]]]],
     in_crore: bool,
@@ -710,24 +800,24 @@ def _parse_peers_from_pdfplumber_tables(
         if not tbl or len(tbl) < 2:
             continue
 
-        # Build merged header (handles 1-row or 2-row split headers like EPS -> Basic / Diluted)
+        # Build merged header (handles 1-row, 2-row, or 3-row wrapped headers + footnote markers)
         hdr_idx = -1
         col_map: Dict[str, int] = {}
+        headers: List[str] = []
         for r_i in range(min(4, len(tbl))):
             row = tbl[r_i]
             joined = " ".join((c or "").lower() for c in row)
-            if ("name" in joined or "company" in joined) and ("p/e" in joined or "eps" in joined or "nav" in joined or "face value" in joined):
+            if ("name" in joined or "company" in joined) and ("p/e" in joined or "eps" in joined or "nav" in joined or "face value" in joined or "price" in joined):
                 hdr_idx = r_i
-                next_row = tbl[r_i + 1] if r_i + 1 < len(tbl) else []
-                next_joined = " ".join((c or "").lower() for c in next_row)
-                has_subhdr = ("basic" in next_joined or "diluted" in next_joined) and not any(
-                    "limited" in (c or "").lower() or "ltd" in (c or "").lower() for c in next_row
-                )
-                ncols = max(len(row), len(next_row) if has_subhdr else 0)
+                hdr_rows = [r for r in tbl[r_i : min(len(tbl), r_i + 3)] if r and not any("limited" in str(c or "").lower() for c in r[:2])]
+                ncols = max(len(r) for r in hdr_rows)
+                headers = []
                 for c_i in range(ncols):
-                    c0 = re.sub(r"\s+", " ", (row[c_i] if c_i < len(row) else "") or "").strip().lower()
-                    c1 = re.sub(r"\s+", " ", (next_row[c_i] if (has_subhdr and c_i < len(next_row)) else "") or "").strip().lower()
-                    cl = re.sub(r"\s*/\s*", "/", f"{c0} {c1}".strip())
+                    parts = [re.sub(r"\s+", " ", str(r[c_i] or "")).strip() for r in hdr_rows if c_i < len(r) and r[c_i]]
+                    cl = re.sub(r"\s+", " ", " ".join(parts)).lower()
+                    cl = re.sub(r"\s*/\s*", "/", cl)
+                    cl = re.sub(r"\(\d+\)|\*|#|†", "", cl).strip()
+                    headers.append(cl)
                     if "name" in cl or "company" in cl:
                         col_map.setdefault("name", c_i)
                     elif "standalone" in cl or "consolidated" in cl or "basis" in cl:
@@ -738,7 +828,7 @@ def _parse_peers_from_pdfplumber_tables(
                         col_map.setdefault("fv", c_i)
                     elif "closing" in cl:
                         col_map.setdefault("close", c_i)
-                    elif "p/e" in cl:
+                    elif any(re.search(pat, cl) for pat in (r"\bp/e\b", r"\bp\.e\b", r"price/earn", r"price\s+to\s+earn", r"\bpe\s*ratio\b")):
                         col_map.setdefault("pe", c_i)
                     elif "diluted" in cl:
                         col_map["eps_diluted"] = c_i
@@ -750,8 +840,7 @@ def _parse_peers_from_pdfplumber_tables(
                         col_map.setdefault("ronw", c_i)
                     elif "nav" in cl or "net asset" in cl:
                         col_map.setdefault("nav", c_i)
-                if has_subhdr:
-                    hdr_idx = r_i + 1
+                hdr_idx = r_i + len(hdr_rows) - 1
                 break
 
         if hdr_idx < 0 or "name" not in col_map:
@@ -779,7 +868,19 @@ def _parse_peers_from_pdfplumber_tables(
             def _cell(k: Optional[int]) -> str:
                 return cells[k] if (k is not None and k < len(cells)) else ""
 
-            pe_dec = clean_decimal(_cell(col_map.get("pe")))
+            def _cell_num_dec(k: Optional[int]) -> Optional[Decimal]:
+                if k is None:
+                    return None
+                for probe in (k, k + 1, k - 1):
+                    if 0 <= probe < len(cells):
+                        if probe != k and probe < len(headers) and headers[probe]:
+                            continue
+                        v = clean_decimal(cells[probe])
+                        if v is not None:
+                            return v
+                return None
+
+            pe_dec = _cell_num_dec(col_map.get("pe"))
             eps_dec = clean_decimal(_cell(eps_col))
             rev_dec = clean_decimal(_cell(col_map.get("rev")))
             nav_dec = clean_decimal(_cell(col_map.get("nav")))
@@ -972,6 +1073,7 @@ def extract_listed_peers(
         for p in peers:
             p["disclosure_date"] = disc_iso
 
+    peers = _backfill_peer_pe_from_pymupdf(doc, peers)
     return peers, disclosure_field
 
 

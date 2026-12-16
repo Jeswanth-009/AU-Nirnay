@@ -281,6 +281,14 @@ def init_all_tables(conn: Optional[sqlite3.Connection] = None) -> sqlite3.Connec
             created_at TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS document_pages_cache (
+            doc_id TEXT NOT NULL,
+            pdf_page INTEGER NOT NULL,
+            printed_page TEXT,
+            page_text TEXT NOT NULL,
+            PRIMARY KEY (doc_id, pdf_page)
+        );
+
         CREATE TABLE IF NOT EXISTS audit_events (
             seq_no INTEGER PRIMARY KEY AUTOINCREMENT,
             event_id TEXT UNIQUE NOT NULL,
@@ -305,6 +313,7 @@ def init_all_tables(conn: Optional[sqlite3.Connection] = None) -> sqlite3.Connec
     _ensure_column(conn, "deal_state", "bid_price", "TEXT")
     _ensure_column(conn, "deal_state", "bid_route", "TEXT NOT NULL DEFAULT 'QIB_NON_ANCHOR'")
     _ensure_column(conn, "deal_state", "stop_loss_waiver", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "deal_state", "bank_mode", "TEXT NOT NULL DEFAULT 'AU_SFB'")
     _ensure_column(conn, "documents", "retrieval_ts", "TEXT")
     _ensure_column(conn, "documents", "version_date", "TEXT")
     _ensure_column(conn, "documents", "source_owner", "TEXT DEFAULT 'FILING'")

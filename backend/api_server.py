@@ -39,6 +39,12 @@ from backend.db import (
 )
 from backend.bootstrap_sandbox import bootstrap_if_empty
 from backend.exception_report import build_exception_report
+from backend.forensics import (
+    compute_anchor_sebi_audit,
+    compute_filing_deltas,
+    compute_forensic_flags,
+)
+from backend.rhp_copilot import answer_rhp_question
 from backend.phase1_run import ingest_single_document
 from backend.phase2_engine import run_phase2
 from backend.phase3_ocr_and_ic import convert_docx_to_pdf, run_phase3, run_scanned_policy_ocr
@@ -137,6 +143,15 @@ class RunPipelineReq(BaseModel):
 
 class ProfileUpdateReq(BaseModel):
     profile: str
+
+
+class BankModeUpdateReq(BaseModel):
+    bank_mode: str  # AU_SFB or AU_UNIVERSAL_TRANSITION
+
+
+class CopilotAskReq(BaseModel):
+    question: str
+    use_llm: bool = True
 
 
 class SimulateBidReq(BaseModel):
@@ -258,6 +273,66 @@ def update_deal_profile(
     conn.close()
     res = run_phase2(deal_id=deal_id, version=st["current_version"], actor_id=x_actor_id, verbose=False)
     return {"deal_id": deal_id, "profile": prof, "overall_policy": res["overall_policy"], "parity": f"{res['parity_passed']}/{res['parity_total']}"}
+
+
+@app.post("/api/v1/deals/{deal_id}/bank-mode")
+def update_bank_mode(
+    deal_id: str,
+    req: BankModeUpdateReq,
+    x_actor_id: str = Header("maker_dcm_01"),
+    x_actor_role: str = Header("MAKER"),
+) -> Dict[str, Any]:
+    _require_writable(x_actor_role)
+    mode = req.bank_mode.strip().upper()
+    if mode not in ("AU_SFB", "AU_UNIVERSAL_TRANSITION"):
+        raise HTTPException(status_code=400, detail="bank_mode must be AU_SFB or AU_UNIVERSAL_TRANSITION")
+    conn = get_conn()
+    st = conn.execute("SELECT * FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
+    if not st:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Deal not found")
+    conn.execute("UPDATE deal_state SET bank_mode=?, updated_at=? WHERE deal_id=?", (mode, utc_now_iso(), deal_id))
+    conn.commit()
+    append_audit(
+        conn, deal_id, st["current_version"], x_actor_id, "SET_BANK_MODE", deal_id, mode,
+        f"Switched RBI CME governance mode to {mode}",
+    )
+    conn.close()
+    res = run_phase2(deal_id=deal_id, version=st["current_version"], actor_id=x_actor_id, verbose=False)
+    return {
+        "deal_id": deal_id,
+        "bank_mode": mode,
+        "overall_policy": res["overall_policy"],
+        "parity": f"{res['parity_passed']}/{res['parity_total']}",
+    }
+
+
+@app.post("/api/v1/deals/{deal_id}/ask")
+def ask_rhp_copilot(
+    deal_id: str,
+    req: CopilotAskReq,
+    x_actor_role: str = Header("MAKER"),
+) -> Dict[str, Any]:
+    role = _resolve_role(x_actor_role, "MAKER")
+    exclude_restricted = (role in READONLY_ROLES) or (APP_MODE == "SANDBOX")
+    conn = get_conn()
+    st = conn.execute("SELECT deal_id FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
+    if not st:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Deal not found")
+    try:
+        result = answer_rhp_question(
+            conn=conn,
+            deal_id=deal_id,
+            question=req.question,
+            use_llm=req.use_llm,
+            exclude_restricted=exclude_restricted,
+        )
+    except ValueError as exc:
+        conn.close()
+        raise HTTPException(status_code=400, detail=str(exc))
+    conn.close()
+    return result
 
 
 @app.post("/api/v1/deals/{deal_id}/run-pipeline")
@@ -442,6 +517,99 @@ def get_deal_summary(deal_id: str, x_actor_role: str = Header("MAKER")) -> Dict[
         vrow["artifacts"] = json.loads(vrow["artifacts_json"]) if vrow.get("artifacts_json") else {}
     overrides = [dict(r) for r in conn.execute("SELECT * FROM field_overrides WHERE deal_id=? ORDER BY created_at DESC", (deal_id,))]
 
+    cap_rec = field_lookup.get(("CAP_PRICE", "AS_OF_OFFER"))
+    cap_dec = None
+    if cap_rec and not str(cap_rec.get("raw_value", "")).startswith("[REDACTED"):
+        try:
+            from decimal import Decimal
+            cap_dec = Decimal(str(cap_rec["raw_value"]).replace(",", ""))
+        except Exception:
+            cap_dec = None
+
+    filing_deltas = compute_filing_deltas(conn, deal_id)
+    anchor_sebi_audit = compute_anchor_sebi_audit(conn, deal_id, ver, cap_dec)
+    forensic_radar = compute_forensic_flags(
+        conn=conn,
+        deal_id=deal_id,
+        version=ver,
+        metrics_list=metrics,
+        field_lookup=field_lookup,
+        anchor_audit=anchor_sebi_audit,
+        filing_deltas=filing_deltas,
+    )
+
+    rhp_peers = [
+        dict(r)
+        for r in conn.execute(
+            """
+            SELECT lp.* FROM listed_peers lp
+            JOIN documents d ON lp.source_doc_id = d.doc_id
+            WHERE lp.deal_id=? AND d.detected_type='RHP'
+            ORDER BY lp.company_name
+            """,
+            (deal_id,),
+        )
+    ]
+    if rhp_peers:
+        peers = rhp_peers
+
+    def _field_cr(fname: str, period: str) -> Optional[float]:
+        rec = field_lookup.get((fname, period))
+        if not rec or str(rec.get("raw_value", "")).startswith("[REDACTED"):
+            return None
+        try:
+            v = float(str(rec["raw_value"]).replace(",", ""))
+            if rec.get("unit") == "INR_Mn":
+                return round(v / 10.0, 2)
+            if rec.get("unit") == "INR_Lakh":
+                return round(v / 100.0, 2)
+            return round(v, 2)
+        except Exception:
+            return None
+
+    def _field_raw(fname: str, period: str) -> Optional[float]:
+        rec = field_lookup.get((fname, period))
+        if not rec or str(rec.get("raw_value", "")).startswith("[REDACTED"):
+            return None
+        try:
+            return float(str(rec["raw_value"]).replace(",", ""))
+        except Exception:
+            return None
+
+    financial_trajectory = [
+        {
+            "period": per,
+            "revenue_cr": _field_cr("REVENUE_FROM_OPS", per),
+            "pat_cr": _field_cr("RESTATED_PAT", per),
+            "ocf_cr": _field_cr("NET_OCF", per),
+        }
+        for per in ("FY24", "FY25", "FY26")
+    ]
+
+    pbt_26_f = _field_cr("RESTATED_PBT", "FY26")
+    oi_26_f = _field_cr("OTHER_INCOME", "FY26") or 0.0
+    fin_26_f = _field_cr("FINANCE_COSTS", "FY26") or 0.0
+    dep_26_f = _field_cr("DEPRECIATION", "FY26") or 0.0
+    ebitda_26_f = round((pbt_26_f - oi_26_f) + fin_26_f + dep_26_f, 2) if pbt_26_f is not None else None
+    post_sh_f = _field_raw("POST_ISSUE_SHARES", "AS_OF_OFFER")
+    eq_26_f = _field_cr("TOTAL_EQUITY", "FY26")
+    nav_26_f = round((eq_26_f * 1e7) / post_sh_f, 4) if (eq_26_f and post_sh_f) else None
+    debt_26_f = (_field_cr("SHORT_TERM_BORROWINGS", "FY26") or 0.0) + (_field_cr("LONG_TERM_BORROWINGS", "FY26") or 0.0)
+    cash_26_f = (_field_cr("CASH_AND_BANK", "FY26") or 0.0) + (_field_cr("OTHER_BANK_BALANCES", "FY26") or 0.0)
+    ofs_sh_f = (_field_raw("OFS_SHARES", "AS_OF_OFFER") or 0.0) + (_field_raw("FRESH_ISSUE_SHARES", "AS_OF_OFFER") or 0.0)
+
+    sensitivity_inputs = {
+        "post_shares": post_sh_f,
+        "offer_shares": ofs_sh_f,
+        "cap_price": _field_raw("CAP_PRICE", "AS_OF_OFFER"),
+        "floor_price": _field_raw("FLOOR_PRICE", "AS_OF_OFFER"),
+        "eps_fy26": _field_raw("DILUTED_EPS", "FY26"),
+        "nav_fy26": nav_26_f,
+        "debt_fy26_cr": round(debt_26_f, 2),
+        "cash_fy26_cr": round(cash_26_f, 2),
+        "ebitda_fy26_cr": ebitda_26_f,
+    }
+
     chain = verify_audit_chain(conn)
     conn.close()
 
@@ -465,6 +633,11 @@ def get_deal_summary(deal_id: str, x_actor_role: str = Header("MAKER")) -> Dict[
         "ic_sections": ic_sections,
         "versions": versions,
         "overrides": overrides,
+        "filing_deltas": filing_deltas,
+        "anchor_sebi_audit": anchor_sebi_audit,
+        "forensic_radar": forensic_radar,
+        "financial_trajectory": financial_trajectory,
+        "sensitivity_inputs": sensitivity_inputs,
     }
 
 

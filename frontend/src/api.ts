@@ -124,6 +124,115 @@ export interface VersionDiffResponse {
   overrides_applied: FieldOverrideItem[];
 }
 
+export interface FilingDeltaItem {
+  field_name: string;
+  label: string;
+  period: string;
+  drhp_value: string;
+  rhp_value: string;
+  drhp_display: string;
+  rhp_display: string;
+  pct_change: number | null;
+  direction: "UP" | "DOWN" | "CHANGED";
+  severity: "HIGH" | "MEDIUM" | "INFO";
+  drhp_citation: string;
+  rhp_citation: string;
+  rhp_doc_id: string;
+  rhp_pdf_page: number;
+  commentary: string;
+}
+
+export interface ForensicFlagItem {
+  flag_id: string;
+  title: string;
+  severity: "HIGH" | "MEDIUM" | "INFO";
+  category: string;
+  metric_code: string;
+  headline: string;
+  detail: string;
+  citation: string;
+}
+
+export interface ForensicRadar {
+  flags: ForensicFlagItem[];
+  high_count: number;
+  medium_count: number;
+  peer_benchmark: {
+    peer_count?: number;
+    issuer_pe?: number;
+    peer_median_pe?: number;
+    peer_min_pe?: number;
+    peer_max_pe?: number;
+    vs_median_pct?: number;
+    positioning?: "DISCOUNT" | "PREMIUM" | "IN_LINE";
+  };
+}
+
+export interface AnchorSebiAudit {
+  available: boolean;
+  total_shares: number;
+  total_amount_cr: number;
+  investor_rows: number;
+  mf_scheme_rows?: number;
+  insurer_scheme_rows?: number;
+  mix?: {
+    mf_shares: number;
+    mf_cr: number;
+    mf_pct: number;
+    insurer_shares: number;
+    insurer_cr: number;
+    insurer_pct: number;
+    domestic_inst_pct: number;
+    fpi_other_shares: number;
+    fpi_other_cr: number;
+    fpi_other_pct: number;
+    top5_pct: number;
+  };
+  sebi_nov2025_checks?: {
+    mf_floor_33_33: { actual_pct: number; threshold_pct: number; status: string };
+    insurer_pension_floor_6_67: { actual_pct: number; threshold_pct: number; status: string };
+    combined_domestic_40_00: { actual_pct: number; threshold_pct: number; status: string };
+    min_ticket_5cr_audit: {
+      threshold_cr: number;
+      rows_below_5cr: number;
+      total_rows: number;
+      note: string;
+    };
+    slab_investor_cap: {
+      book_size_cr: number;
+      slab_limit: number;
+      observed_rows: number;
+      note: string;
+    };
+  };
+  lockin_overhang?: {
+    day_30_tranche: { unlock_pct: number; shares: number; total_cr: number; fpi_cr: number; domestic_inst_cr: number };
+    day_90_tranche: { unlock_pct: number; shares: number; total_cr: number; fpi_cr: number; domestic_inst_cr: number };
+    fpi_exit_watch: boolean;
+    watch_note: string;
+  };
+  top5_investors?: Array<{ sno: number; investor_name: string; shares: number; amount_cr: number; pct_of_book: number }>;
+}
+
+export interface FinancialTrajectoryPoint {
+  period: string;
+  revenue_cr: number | null;
+  pat_cr: number | null;
+  ocf_cr: number | null;
+}
+
+export interface SensitivityInputs {
+  post_shares: number | null;
+  offer_shares: number | null;
+  cap_price: number | null;
+  floor_price: number | null;
+  eps_fy26: number | null;
+  nav_fy26: number | null;
+  debt_fy26_cr: number;
+  cash_fy26_cr: number;
+  ebitda_fy26_cr: number | null;
+}
+
 export interface DealSummary {
   deal: {
     deal_id: string;
@@ -141,6 +250,7 @@ export interface DealSummary {
     bid_price?: string | null;
     bid_route?: string;
     stop_loss_waiver?: number;
+    bank_mode?: "AU_SFB" | "AU_UNIVERSAL_TRANSITION";
   };
   app_mode: string;
   active_role?: ActorRole;
@@ -160,6 +270,11 @@ export interface DealSummary {
   ic_sections?: IcSectionItem[];
   versions?: any[];
   overrides?: FieldOverrideItem[];
+  filing_deltas?: FilingDeltaItem[];
+  anchor_sebi_audit?: AnchorSebiAudit;
+  forensic_radar?: ForensicRadar;
+  financial_trajectory?: FinancialTrajectoryPoint[];
+  sensitivity_inputs?: SensitivityInputs;
 }
 
 export async function fetchDeals(): Promise<DealListItem[]> {
@@ -232,6 +347,48 @@ export async function uploadDocument(
       "X-Actor-Role": actorRole,
     },
     body: fd,
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+  return data;
+}
+
+export interface CopilotCitation {
+  doc_id: string;
+  file_name: string;
+  detected_type: string;
+  printed_page: string;
+  pdf_page: number;
+  snippet: string;
+  bbox: PdfBBox | null;
+}
+
+export interface CopilotResponse {
+  deal_id: string;
+  version: string;
+  question: string;
+  answer: string;
+  engine_used: string;
+  claim_verifier_passed: boolean;
+  unbound_stripped: string[];
+  governance_blocked: boolean;
+  citations: CopilotCitation[];
+  latency_ms: number;
+}
+
+export async function askCopilot(
+  dealId: string,
+  question: string,
+  useLlm: boolean,
+  actorRole: ActorRole
+): Promise<CopilotResponse> {
+  const res = await fetch(`${API_BASE}/api/v1/deals/${dealId}/ask`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Actor-Role": actorRole,
+    },
+    body: JSON.stringify({ question, use_llm: useLlm }),
   });
   const data = await res.json();
   if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);

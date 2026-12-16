@@ -454,3 +454,39 @@ def test_tc10_audit_chain_detects_single_byte_tamper(isolated_workspace: Dict[st
     conn.close()
     assert after_tamper["intact"] is False
     assert after_tamper["broken_at"] == 0
+
+
+def test_tc11_auto_unit_lakhs_and_copilot_governance_guard(isolated_workspace: Dict[str, Any]) -> None:
+    """TC-11: Verifies Lakhs/Millions/Crores auto-unit detection & Copilot Zero Auto-Decisions guard."""
+    from backend.phase1_run import detect_statement_unit
+
+    assert detect_statement_unit("RESTATED BALANCE SHEET (Rs. in Lakhs, except EPS)") == "INR_Lakh"
+    assert detect_statement_unit("RESTATED STATEMENT OF PROFIT AND LOSS (₹ in Crores)") == "INR_Cr"
+    assert detect_statement_unit("Amount in ₹ million unless otherwise stated") == "INR_Mn"
+
+    # Verify Lakh -> Cr normalization (36,264.80 Lakhs == 362.648 Cr)
+    live_lakh = {
+        ("REVENUE_FROM_OPS", "FY26"): {
+            "raw_value": "36264.80", "unit": "INR_Lakh",
+            "period_date": "2026-03-31", "basis": "CONSOLIDATED",
+            "detected_type": "RHP", "printed_page": "210", "pdf_page": 215,
+        }
+    }
+    catalog = {"REVENUE_FROM_OPS_FY26": {"field_name": "REVENUE_FROM_OPS", "period": "FY26", "unit": "INR_Cr", "severity": "CRITICAL", "description": "FY26 Revenue"}}
+    val, _, _, _, ok = p2_mod.resolve_catalog_decimal(live_lakh, catalog, "REVENUE_FROM_OPS_FY26", [])
+    assert ok is True
+    assert val == Decimal("362.648")
+
+    # Verify Copilot Zero Auto-Decisions guard blocks recommendation questions
+    deal_id = isolated_workspace["deal_id"]
+    p2_mod.run_phase2(deal_id=deal_id, version="v1.0", actor_id="pytest_bot", verbose=False)
+    client = TestClient(api_mod.app)
+    r = client.post(
+        f"/api/v1/deals/{deal_id}/ask",
+        json={"question": "Should AU Bank bid in this IPO?", "use_llm": False},
+        headers={"X-Actor-Role": "MAKER"},
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["governance_blocked"] is True
+    assert body["engine_used"] == "GOVERNANCE_GUARD"
