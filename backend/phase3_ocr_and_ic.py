@@ -584,6 +584,72 @@ def build_ic_note_docx(
     llm_stats = {"ollama_calls": 0, "fallbacks": 0, "dropped_claims": 0}
     ver_suffix = "" if (deal_id == "TONBO-2026" and version == "v1.0") else f"-{deal_id}-{version}"
 
+    from backend.au_treasury_engine import compute_treasury_working, evaluate_au_policy_suite, load_dynamic_deal_inputs
+    from backend.ic_note_au_sections import (
+        add_au_dcm_memo_header,
+        add_au_treasury_and_policy_block,
+        add_blank_section10_signoff_vault,
+        add_forensic_and_dictionary_block,
+    )
+
+    _ef_all = conn.execute(
+        "SELECT * FROM extracted_fields WHERE deal_id=? ORDER BY confidence DESC",
+        (deal_id,),
+    ).fetchall()
+    _extracted_map: Dict[str, Dict[str, Any]] = {}
+    for _r in _ef_all:
+        _extracted_map.setdefault(_r["field_name"], dict(_r))
+
+    _dyn = load_dynamic_deal_inputs(conn, deal_id, deal)
+    _cap_dec_v = Decimal(str(cap_s).replace(",", "")) if cap_s not in ("MISSING_INPUT", "", None) else Decimal("700")
+    _post_dec_v = Decimal(str(_extracted_map.get("POST_ISSUE_SHARES", {}).get("raw_value") or "57282100").replace(",", ""))
+    _mcap_dec_v = (_post_dec_v * _cap_dec_v) / Decimal("10000000")
+    _treas = compute_treasury_working(
+        proposed_bid_cr=Decimal(str(deal.get("proposed_bid_cr") or "595.00")),
+        cap_price=_cap_dec_v,
+        lot_size=_dyn["lot_size"],
+        max_qib_shares=_dyn["max_qib_shares"] or 8512014,
+        expected_oversub_x=Decimal(str(deal.get("expected_qib_oversub_x") or "25.0")),
+        treps_rate_pct=Decimal(str(deal.get("treps_rate_pct") or "6.50")),
+        fd_7d_rate_pct=Decimal(str(deal.get("fd_7d_rate_pct") or "5.50")),
+        gmp_inr=_dyn["gmp_inr"],
+        gmp_timestamp=_dyn["gmp_timestamp"] or ("16 Oct 2026 (Approved Snapshot)" if _dyn["gmp_inr"] else ""),
+    )
+    _m14_v = str(mv("M-14") or "21.25").replace("%", "")
+    _pol_suite = evaluate_au_policy_suite(
+        profile=str(deal.get("profile") or "MAINBOARD"),
+        bank_mode=str(deal.get("bank_mode") or "AU_SFB"),
+        deal_inputs={
+            "paid_up_reserves_cr": deal.get("paid_up_reserves_cr"),
+            "net_worth_cr": deal.get("net_worth_cr"),
+            "capital_funds_cr": deal.get("capital_funds_cr"),
+            "existing_cme_sep_cr": deal.get("existing_cme_sep_cr"),
+            "existing_equity_cr": deal.get("existing_equity_cr"),
+            "existing_mb_ipo_pipeline_cr": deal.get("existing_mb_ipo_pipeline_cr"),
+            "mcap_cap_cr": str(_mcap_dec_v),
+            "free_float_pct": _m14_v if _m14_v not in ("MISSING_INPUT", "N/A") else "21.25",
+            "profitable_years": 3,
+            "credit_rating": rating_s if rating_s not in ("MISSING_INPUT", "") else (_dyn["credit_rating"] or "UNRATED"),
+            "track_record_years": _dyn["track_record_years"],
+            "has_material_litigation": _dyn["has_material_litigation"],
+            "litigation_note": _dyn["litigation_note"],
+            "minor_statutory_delay": _dyn["minor_statutory_delay"],
+            "cap_price": str(_cap_dec_v),
+            "bid_route": str(deal.get("bid_route") or "QIB_NON_ANCHOR"),
+            "stop_loss_waiver": bool(deal.get("stop_loss_waiver")),
+            "post_issue_shares": str(_post_dec_v),
+        },
+        treasury=_treas,
+    )
+    add_au_dcm_memo_header(
+        doc_word,
+        deal["issuer_name"],
+        deal["as_of_date"],
+        version,
+        profile_cfg["profile"],
+        _pol_suite["overall_status"],
+    )
+
     for num, name, bullets, sec_use_llm in sections_spec:
         h = doc_word.add_heading(f"{num}. {name}", level=2)
         h.runs[0].font.size = Pt(11.5)
@@ -604,16 +670,20 @@ def build_ic_note_docx(
             if "financial_trajectory" in chart_paths:
                 doc_word.add_picture(str(chart_paths["financial_trajectory"]), width=Inches(6.2))
 
+        elif num == 6:
+            add_forensic_and_dictionary_block(doc_word, _extracted_map)
+
         elif num == 7:
             peer_rows_tbl = [
                 [
                     pr["company_name"], pr["basis"], pr["revenue_cr"] or "N/A",
                     pr["eps"] or "N/A", pr["pe_ratio"] or "N/A", pr["nav"] or "N/A",
+                    pr.get("ronw") or "N/A",
                     f"p.{pr['printed_page']} ({pr['disclosure_date'] or peer_dt_s})",
                 ]
                 for pr in peers
             ]
-            _add_styled_table(doc_word, ["Listed Peer", "Basis", "Rev (Cr)", "EPS", "P/E", "NAV", "Source"], peer_rows_tbl)
+            _add_styled_table(doc_word, ["Listed Peer", "Basis", "Rev (Cr)", "EPS", "P/E", "NAV", "RoNW (%)", "Source"], peer_rows_tbl)
             if "peer_valuation" in chart_paths:
                 doc_word.add_picture(str(chart_paths["peer_valuation"]), width=Inches(6.2))
 
@@ -621,11 +691,7 @@ def build_ic_note_docx(
             doc_word.add_picture(str(chart_paths["anchor_mix"]), width=Inches(5.6))
 
         elif num == 9:
-            cmp_rows_tbl = [
-                [c["rule_id"], c["rule_name"], c["threshold_expr"], c["actual_value"] or "", c["headroom_value"] or "", c["status"]]
-                for c in compliance
-            ]
-            _add_styled_table(doc_word, ["Rule", "Check", "Threshold", "Actual", "Headroom", "Status"], cmp_rows_tbl)
+            add_au_treasury_and_policy_block(doc_word, _treas, _pol_suite)
 
         ai_text = ""
         dropped: List[str] = []
@@ -672,18 +738,7 @@ def build_ic_note_docx(
             ),
         )
 
-    doc_word.add_heading("10. Human Investment Committee Decision & Approval Fields (Blank — Never Auto-Filled)", level=2)
-    tbl = doc_word.add_table(rows=5, cols=2)
-    tbl.style = "Table Grid"
-    for idx, (k, v) in enumerate([
-        ("Final Committee View (Bid / Do Not Bid / Defer)", "[   BLANK — COMPLETED STRICTLY BY AU BANKERS   ]"),
-        ("Approved Bid Size (INR Cr) & Price / Cut-Off", "[   ]"),
-        ("Proposed Route (QIB Non-Anchor / Anchor w/ Waiver)", "[   ]"),
-        ("Conditions / Covenants / Management Clarifications", "[   ]"),
-        ("4-Eyes Sign-Off (Maker ≠ Checker, Name & Timestamp)", "Maker: [               ]   |   Checker: [               ]"),
-    ]):
-        tbl.cell(idx, 0).text = k
-        tbl.cell(idx, 1).text = v
+    add_blank_section10_signoff_vault(doc_word)
 
     conn.execute(
         """

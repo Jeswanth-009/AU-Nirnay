@@ -732,7 +732,7 @@ def run_phase2(
         compute_treasury_working,
         evaluate_au_policy_suite,
     )
-    from backend.au_working_sheet import append_au_treasury_working_tab
+    from backend.au_working_sheet import append_au_treasury_working_tab, polish_workbook_layout
 
     _net_offer = compute_net_offer_size(
         ofs_shares=int(ofs_shares or 0),
@@ -774,6 +774,7 @@ def run_phase2(
     )
     append_au_treasury_working_tab(wb, deal["issuer_name"], deal_id, _treas, _pol_suite, _net_offer)
 
+    polish_workbook_layout(wb)
     file_prefix = "Tonbo" if deal_id == "TONBO-2026" else deal_id
     xlsx_out = ARTIFACTS_DIR / f"{file_prefix}_IPO_Working_{version}.xlsx"
     wb.save(xlsx_out)

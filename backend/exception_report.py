@@ -221,6 +221,9 @@ def build_exception_report(
     for col_letter, width in zip("ABCDEFGH", [24, 10, 56, 12, 20, 36, 16, 26]):
         ws_ocr.column_dimensions[col_letter].width = width
 
+    from backend.au_working_sheet import polish_workbook_layout
+    polish_workbook_layout(wb)
+
     slug = deal_id.replace("-", "_")
     xlsx_path = ARTIFACTS_DIR / f"{slug}_Exception_Report_{version}.xlsx"
     csv_path = ARTIFACTS_DIR / f"{slug}_Exception_Report_{version}.csv"

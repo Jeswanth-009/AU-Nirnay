@@ -1548,13 +1548,16 @@ def ingest_single_document(
 
     for fname, meta in extra_fields.items():
         fid = f"EF-{doc_id}-{fname}"
+        pg_int = int(meta.get("page", 1))
         conn.execute(
             """
             INSERT OR REPLACE INTO extracted_fields (
                 field_id, deal_id, version, source_doc_id, field_name,
                 raw_value, unit, period, period_date, basis,
-                printed_page, pdf_page, confidence, validation_status, criticality
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'OFFER', '', 'CONSOLIDATED', ?, ?, 0.98, 'VERIFIED', ?)
+                printed_page, pdf_page, page_offset, section_ref,
+                bbox_json, s_parser_agree, confidence, validation_status,
+                created_at, criticality
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'AS_OF_OFFER', '', 'CONSOLIDATED', ?, ?, 0, ?, NULL, 1.0, 0.98, 'VERIFIED', ?, ?)
             """,
             (
                 fid,
@@ -1564,8 +1567,10 @@ def ingest_single_document(
                 fname,
                 str(meta["value"]),
                 str(meta.get("unit", "TEXT")),
-                str(meta.get("page", 1)),
-                int(meta.get("page", 1)),
+                str(pg_int),
+                pg_int,
+                dtype,
+                now_ts,
                 str(meta.get("criticality", "NON-CRITICAL")),
             ),
         )

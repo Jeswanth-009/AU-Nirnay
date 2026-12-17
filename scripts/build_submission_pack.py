@@ -41,10 +41,31 @@ def build_pack(deal_id: str = "TONBO-2026") -> Path:
     )
     audit_csv_path = PACK_DIR / "audit_trail" / f"AU_Nirnay_Audit_{deal_id}.csv"
     if events:
+        enriched = []
+        for r in events:
+            actor = str(r.get("actor_id") or "SYSTEM")
+            arole = "CHECKER" if "checker" in actor.lower() else ("AUDITOR_READONLY" if "auditor" in actor.lower() else ("MAKER" if "maker" in actor.lower() else "SYSTEM"))
+            tref = str(r.get("target_ref") or r.get("entity_id") or "")
+            src_file, pg_sec = (tref.split("@", 1) + [""])[:2] if "@" in tref else (tref, str(r.get("action") or ""))
+            enriched.append({
+                "seq_no": r.get("seq_no"),
+                "timestamp": r.get("timestamp") or r.get("created_at") or "",
+                "actor_id": actor,
+                "actor_role": arole,
+                "action": r.get("action") or "",
+                "source_file": src_file,
+                "page_or_section": pg_sec,
+                "original_value": r.get("original_value") or r.get("value_before") or "",
+                "revised_value": r.get("revised_value") or r.get("value_after") or "",
+                "rationale": r.get("rationale") or "",
+                "version": r.get("version") or "v1.0",
+                "prev_hash": r.get("prev_hash") or "",
+                "event_hash": r.get("event_hash") or "",
+            })
         with audit_csv_path.open("w", encoding="utf-8", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=list(events[0].keys()))
+            w = csv.DictWriter(f, fieldnames=list(enriched[0].keys()))
             w.writeheader()
-            w.writerows(events)
+            w.writerows(enriched)
 
     # 3. Copy all Stage 6 evaluation reports
     eval_dir = ROOT / "eval"

@@ -37,7 +37,7 @@ def append_au_treasury_working_tab(
     ws.merge_cells("A1:H1")
 
     # Block 1: Application, Lot Alignment & Net Issue Reconciliation
-    ws["A3"] = "1. BID APPLICATION & FUNDING SPREAD (ZERO #REF! FORMULA ENGINE)"
+    ws["A3"] = "1. BID APPLICATION & FUNDING SPREAD (FORMULA-VERIFIED ENGINE)"
     ws["A3"].font = WHITE_BOLD
     ws["A3"].fill = ACCENT_FILL
     ws.merge_cells("A3:D3")
@@ -124,3 +124,30 @@ def append_au_treasury_working_tab(
     widths = {1: 34, 2: 18, 3: 32, 4: 24, 5: 28, 6: 26, 7: 28, 8: 16}
     for ci, w in widths.items():
         ws.column_dimensions[openpyxl.utils.get_column_letter(ci)].width = w
+
+
+def polish_workbook_layout(wb: openpyxl.Workbook) -> None:
+    """Applies institutional print setup, frozen header panes, and auto-fitted widths across all tabs."""
+    for ws in wb.worksheets:
+        ws.views.sheetView[0].showGridLines = True
+        if ws.max_row >= 4:
+            ws.freeze_panes = "A4"
+        ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE
+        ws.page_setup.paperSize = ws.PAPERSIZE_A4
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+        ws.page_setup.fitToWidth = 1
+        ws.page_setup.fitToHeight = 0
+
+        for col in ws.columns:
+            col_idx = col[0].column
+            col_letter = openpyxl.utils.get_column_letter(col_idx)
+            max_len = 10
+            for cell in col:
+                if cell.value is None:
+                    continue
+                s = str(cell.value)
+                if s.startswith("="):
+                    continue
+                max_len = max(max_len, min(len(s), 44))
+            existing_w = ws.column_dimensions[col_letter].width or 0
+            ws.column_dimensions[col_letter].width = max(existing_w, max_len + 4)

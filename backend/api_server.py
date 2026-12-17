@@ -1335,9 +1335,30 @@ def download_artifact(deal_id: str, artifact: str, version: Optional[str] = None
     if artifact == "audit_csv":
         buf = io.StringIO()
         if rows:
-            writer = csv.DictWriter(buf, fieldnames=list(rows[0].keys()))
+            enriched = []
+            for r in rows:
+                actor = str(r.get("actor_id") or "SYSTEM")
+                arole = "CHECKER" if "checker" in actor.lower() else ("AUDITOR_READONLY" if "auditor" in actor.lower() else ("MAKER" if "maker" in actor.lower() else "SYSTEM"))
+                tref = str(r.get("target_ref") or r.get("entity_id") or "")
+                src_file, pg_sec = (tref.split("@", 1) + [""])[:2] if "@" in tref else (tref, str(r.get("action") or ""))
+                enriched.append({
+                    "seq_no": r.get("seq_no"),
+                    "timestamp": r.get("timestamp") or r.get("created_at") or "",
+                    "actor_id": actor,
+                    "actor_role": arole,
+                    "action": r.get("action") or "",
+                    "source_file": src_file,
+                    "page_or_section": pg_sec,
+                    "original_value": r.get("original_value") or r.get("value_before") or "",
+                    "revised_value": r.get("revised_value") or r.get("value_after") or "",
+                    "rationale": r.get("rationale") or "",
+                    "version": r.get("version") or ver,
+                    "prev_hash": r.get("prev_hash") or "",
+                    "event_hash": r.get("event_hash") or "",
+                })
+            writer = csv.DictWriter(buf, fieldnames=list(enriched[0].keys()))
             writer.writeheader()
-            writer.writerows(rows)
+            writer.writerows(enriched)
         return StreamingResponse(
             iter([buf.getvalue()]),
             media_type="text/csv",
