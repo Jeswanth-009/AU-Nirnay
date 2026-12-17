@@ -52,6 +52,8 @@ import {
 import { BootLoader } from "./components/BootLoader";
 import { CommandPalette } from "./components/CommandPalette";
 import { DealOverview } from "./components/DealOverview";
+import { AuTreasuryPanel } from "./components/AuTreasuryPanel";
+import { AuPolicyMatrixPanel } from "./components/AuPolicyMatrixPanel";
 import { JudgeTourBar } from "./components/JudgeTourBar";
 import { PdfSourceViewer } from "./components/PdfSourceViewer";
 import { RhpCopilotDrawer } from "./components/RhpCopilotDrawer";
@@ -1385,6 +1387,8 @@ export default function App() {
                 </div>
               </div>
 
+              <AuTreasuryPanel treasury={summary.au_treasury} />
+
               <div className="au-card rounded-2xl overflow-hidden">
                 <div className="px-5 py-3 border-b border-white/[0.08] flex items-center justify-between">
                   <div className="text-xs font-bold uppercase tracking-wider text-white">Ingested Source Register ({summary.documents.length} files)</div>
@@ -1546,7 +1550,8 @@ export default function App() {
               </div>
 
               {s4Tab === "POLICY" && (
-                <div className="au-card rounded-2xl overflow-hidden">
+                <>
+                  <div className="au-card rounded-2xl overflow-hidden">
                   <div className="px-5 py-3 border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs font-bold uppercase tracking-wider text-white flex items-center gap-2">
                       <ShieldCheck className="w-4 h-4 text-emerald-400" /> Policy-as-Code &amp; RBI 2025 CME Matrix ({dealProfile})
@@ -1614,7 +1619,9 @@ export default function App() {
                       ))}
                     </tbody>
                   </table>
-                </div>
+                  </div>
+                  <AuPolicyMatrixPanel suite={summary.au_policy_suite} />
+                </>
               )}
 
               {s4Tab === "CONFLICTS" && (

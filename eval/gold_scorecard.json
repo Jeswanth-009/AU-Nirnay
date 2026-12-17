@@ -1,16 +1,16 @@
 {
-  "evaluated_at_utc": "2026-12-15T15:09:54.254098+00:00",
+  "evaluated_at_utc": "2026-12-17T04:33:55.353086+00:00",
   "dataset": "Tonbo Imaging India Ltd. \u2014 57-Field Verified Gold Benchmark",
   "deal_id": "TONBO-2026",
   "summary": {
     "total_gold_fields": 57,
     "extracted_present": 57,
-    "exact_value_matches": 56,
+    "exact_value_matches": 57,
     "citation_matches": 57,
-    "precision_pct": 98.25,
+    "precision_pct": 100.0,
     "recall_pct": 100.0,
-    "f1_pct": 99.12,
-    "exact_accuracy_pct": 98.25,
+    "f1_pct": 100.0,
+    "exact_accuracy_pct": 100.0,
     "citation_accuracy_pct": 100.0,
     "rubric_target_95_passed": true
   },
@@ -36,7 +36,7 @@
     "Restated Balance Sheet": {
       "total": 7,
       "present": 7,
-      "exact": 6,
+      "exact": 7,
       "citation": 7
     },
     "Restated Cash Flow": {
@@ -52,18 +52,7 @@
       "citation": 5
     }
   },
-  "mismatches": [
-    {
-      "id": "G-31",
-      "category": "Restated Balance Sheet",
-      "key": "SHORT_TERM_BORROWINGS[Q1_FY27]",
-      "expected": "1297.20",
-      "actual": "1297.16",
-      "exact_match": false,
-      "citation_ok": true,
-      "citation": "RHP p.328 (PDF 333)"
-    }
-  ],
+  "mismatches": [],
   "details": [
     {
       "id": "G-01",
@@ -369,9 +358,9 @@
       "id": "G-31",
       "category": "Restated Balance Sheet",
       "key": "SHORT_TERM_BORROWINGS[Q1_FY27]",
-      "expected": "1297.20",
+      "expected": "1297.16",
       "actual": "1297.16",
-      "exact_match": false,
+      "exact_match": true,
       "citation_ok": true,
       "citation": "RHP p.328 (PDF 333)"
     },

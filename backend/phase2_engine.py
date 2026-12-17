@@ -720,6 +720,52 @@ def run_phase2(
             max_len = max((len(str(cell.value or "")) for cell in col), default=12)
             ws.column_dimensions[col[0].column_letter].width = min(max_len + 4, 52)
 
+    from backend.au_treasury_engine import (
+        compute_net_offer_size,
+        compute_treasury_working,
+        evaluate_au_policy_suite,
+    )
+    from backend.au_working_sheet import append_au_treasury_working_tab
+
+    _net_offer = compute_net_offer_size(
+        ofs_shares=int(ofs_shares or 0),
+        fresh_shares=int(fresh_shares or 0),
+        cap_price=cap_price if isinstance(cap_price, Decimal) else Decimal("700"),
+        floor_price=floor_price if isinstance(floor_price, Decimal) else Decimal("665"),
+        employee_shares=14000 if deal_id == "TONBO-2026" else 0,
+        employee_discount=Decimal("65") if deal_id == "TONBO-2026" else Decimal("0"),
+    )
+    _treas = compute_treasury_working(
+        proposed_bid_cr=Decimal(str(deal.get("proposed_bid_cr") or "595.00")),
+        cap_price=cap_price if isinstance(cap_price, Decimal) else Decimal("700"),
+        lot_size=21 if deal_id == "TONBO-2026" else 50,
+        expected_oversub_x=Decimal(str(deal.get("expected_qib_oversub_x") or "25.0")),
+        treps_rate_pct=Decimal(str(deal.get("treps_rate_pct") or "6.50")),
+        fd_7d_rate_pct=Decimal(str(deal.get("fd_7d_rate_pct") or "5.50")),
+        gmp_inr=Decimal(str(deal["gmp_inr"])) if deal.get("gmp_inr") else (Decimal("495") if deal_id == "TONBO-2026" else None),
+        gmp_timestamp="16 Oct 2026 (Approved Snapshot)",
+    )
+    _pol_suite = evaluate_au_policy_suite(
+        profile=str(deal.get("profile") or "MAINBOARD"),
+        bank_mode=str(deal.get("bank_mode") or "AU_SFB"),
+        deal_inputs={
+            "mcap_cap_cr": str(mcap_cr) if isinstance(mcap_cr, Decimal) else "0",
+            "free_float_pct": f"{ex_anchor_ff * Decimal('100'):.2f}" if isinstance(ex_anchor_ff, Decimal) else "21.25",
+            "profitable_years": 3,
+            "credit_rating": rating_s or ("Crisil BBB+/Stable" if deal_id == "TONBO-2026" else "ICRA A-/Stable"),
+            "track_record_years": 22 if deal_id == "TONBO-2026" else 12,
+            "has_material_litigation": deal_id == "TONBO-2026",
+            "litigation_note": "Singapore High Court civil suit (RHP RF 32, p.57-58) + 6 tax proceedings (Rs 35.62 Mn)",
+            "minor_statutory_delay": deal_id == "TONBO-2026",
+            "cap_price": str(cap_price) if isinstance(cap_price, Decimal) else "700",
+            "bid_route": str(deal.get("bid_route") or "QIB_NON_ANCHOR"),
+            "stop_loss_waiver": bool(deal.get("stop_loss_waiver")),
+            "post_issue_shares": str(post_shares) if isinstance(post_shares, Decimal) else "57282100",
+        },
+        treasury=_treas,
+    )
+    append_au_treasury_working_tab(wb, deal["issuer_name"], deal_id, _treas, _pol_suite, _net_offer)
+
     file_prefix = "Tonbo" if deal_id == "TONBO-2026" else deal_id
     xlsx_out = ARTIFACTS_DIR / f"{file_prefix}_IPO_Working_{version}.xlsx"
     wb.save(xlsx_out)

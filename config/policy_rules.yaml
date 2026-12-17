@@ -1,8 +1,12 @@
+policy_version: "AU_INVESTMENT_POLICY_2026_REV1"
+effective_date: "2026-09-30"
+
+# Backward-compatible keys read by backend/policy_engine.py (until Phase 2 upgrade)
 policy_metadata:
   policy_name: "AU Small Finance Bank — Equity / IPO Investment Policy & RBI SFB CME"
-  policy_version: "1.0-PROVISIONAL"
+  policy_version: "AU_INVESTMENT_POLICY_2026_REV1"
   policy_verified_by_human: false
-  cme_as_of_date: null
+  cme_as_of_date: "2026-09-30"
 
 thresholds:
   min_credit_rating: "BBB-"
@@ -18,14 +22,186 @@ thresholds:
   stop_loss_pct: 5.0
 
 clauses:
-  POL-01: "AU Policy Cl. 4.1(a)"
-  POL-02: "AU Policy Cl. 4.1(b)"
-  POL-03: "AU Policy Cl. 4.1(c)"
-  POL-04: "AU Policy Cl. 4.1(d)"
-  POL-05: "AU Policy Cl. 4.2(a)"
-  POL-06: "AU Policy Cl. 4.2(b)"
-  POL-07: "AU Policy Cl. 4.2(c)"
-  POL-08: "AU Policy Cl. 4.2(d)"
+  POL-01: "AU Policy Sec vi (p.40)"
+  POL-02: "AU Policy Sec vi (p.40)"
+  POL-03: "AU Policy Sec vi (p.40)"
+  POL-04: "AU Policy Sec vi (p.40)"
+  POL-05: "AU Policy Sec vi (p.40)"
+  POL-06: "AU Policy Sec vi (p.40)"
+  POL-07: "AU Policy Sec vi (p.40)"
+  POL-08: "AU Policy Sec vi (p.40)"
   POL-09: "RBI CME Directions 2025 (eff. Apr 2026) — Aggregate <=40% Tier 1"
   POL-10: "RBI CME Directions 2025 (eff. Apr 2026) — Direct <=20% Tier 1"
-  POL-11: "AU Policy Cl. 4.3(a)"
+  POL-11: "AU Policy Sec VI (p.46)"
+
+bank_capital_baseline:
+  paid_up_capital_and_reserves_cr: 19973.00   # Regulatory 40% / 20% CME & Sec 19(2) 30% base
+  net_worth_cr: 19626.95                      # Internal 15% MB / 10% Single / 1.5% SME base
+  capital_funds_tier1_tier2_cr: 21708.57      # Single (10%) & Group (15%) Borrower Exposure base
+  existing_cme_sep_2026_cr: 902.71            # 4.41% of Net Worth as on 30-Sep-2026
+  existing_equity_portfolio_cr: 16.82         # M Power (0.49) + NPCI (15.45) + IDPIC (0.88)
+  existing_mainboard_ipo_pipeline_cr: 2328.84 # Tentative active IPO pipeline (HD Fire, Bonfiglioli, SMT, Zetwerk)
+
+governance:
+  mainboard_committee:
+    - "Head of Treasury & Financial Markets"
+    - "Head of DCM"
+    - "Chief Dealer Fixed Income"
+    - "National Credit Manager - Emerging Enterprises & Financial Institution"
+  sme_committee:
+    - "Head of Treasury & Financial Markets"
+    - "Head of DCM"
+    - "Chief Dealer Fixed Income"
+    - "National Credit Manager - Emerging Enterprises & Financial Institution"
+  final_approving_authority: "CFO (in absence of CFO, any two IC Members)"
+  deviation_authority: "CFO on recommendation of IPO Committee"
+  post_investment_surveillance: "Audit Committee of the Board (ACB) at every meeting (Sec 8.6, p.25-26)"
+  mtm_valuation_policy: "Weekly MTM at lower close price across BSE/NSE (Sec 19, p.56-57)"
+  stop_loss_mat_pct: 80.0                     # 80% of Stop-Loss triggers IC Management Action Trigger (Sec VI, p.46)
+
+profiles:
+  MAINBOARD:
+    mandatory_checks:
+      - rule_id: "POL-01"
+        rule_name: "Minimum Long-Term Credit Rating"
+        clause: "Sec vi (p.40)"
+        threshold_expr: ">= BBB- with Stable outlook"
+        min_rating_rank: "BBB-"
+        required_outlook: "Stable"
+      - rule_id: "POL-02"
+        rule_name: "Minimum Post-Issue Market Capitalisation"
+        clause: "Sec vi (p.40)"
+        threshold_expr: ">= Rs 2,000.00 Cr"
+        min_mcap_cr: 2000.0
+      - rule_id: "POL-03"
+        rule_name: "Preceding 3-Year Profitability (Tech-Led: 2Y)"
+        clause: "Sec vi (p.40)"
+        threshold_expr: "Profitable for last 3 years (Tech-led >= 2 years)"
+        min_profitable_years: 3
+        tech_led_min_years: 2
+      - rule_id: "POL-04"
+        rule_name: "Minimum Post-Issue Public Free Float"
+        clause: "Sec vi (p.40)"
+        threshold_expr: ">= 10% post-IPO (excl. promoter & lock-in)"
+        min_free_float_pct: 10.0
+      - rule_id: "POL-05"
+        rule_name: "Maximum Bank Equity Holding Post-IPO"
+        clause: "Sec vi (p.40)"
+        threshold_expr: "< 1.00% of post-issue paid-up share capital"
+        max_bank_holding_pct: 1.0
+      - rule_id: "POL-06"
+        rule_name: "Industry / Group Allotment Concentration Cap"
+        clause: "Sec vi (p.40)"
+        threshold_expr: "<= Rs 50.00 Cr expected allotment"
+        max_allotment_cr: 50.0
+      - rule_id: "POL-07"
+        rule_name: "Equity IPO Stop-Loss & 80% MAT Governance"
+        clause: "Sec VI (p.46)"
+        threshold_expr: "5% Stop-Loss from acquisition price (MAT at 80%)"
+        stop_loss_pct: 5.0
+
+    qualitative_checks:
+      - rule_id: "POL-08"
+        rule_name: "Operating Track Record"
+        clause: "Sec vi Other Conditions (p.40)"
+        threshold_expr: ">= 5 years track record"
+        min_track_record_years: 5
+      - rule_id: "POL-09"
+        rule_name: "Material Legal Cases (Economic / Civil)"
+        clause: "Sec vi Other Conditions (p.40)"
+        threshold_expr: "No material economic or civil legal cases"
+      - rule_id: "POL-10"
+        rule_name: "5-Year Payment Default History"
+        clause: "Sec vi Other Conditions (p.40)"
+        threshold_expr: "No obligation default in last 5 years"
+      - rule_id: "POL-11"
+        rule_name: "Registered Indian Stock Exchange Listing"
+        clause: "Sec vi Other Conditions (p.40)"
+        threshold_expr: "Listed on BSE / NSE"
+      - rule_id: "POL-12"
+        rule_name: "Conflict of Interest & RBI Defaulter List"
+        clause: "Sec vi Other Conditions (p.40)"
+        threshold_expr: "Zero Bank conflict & not on RBI Defaulter List"
+
+    exposure_limits:
+      - rule_id: "LIM-01"
+        rule_name: "Sec 19(2) BR Act Statutory Shareholding Cap"
+        clause: "Sec 8.6 (p.25) & Sec vi (p.39)"
+        threshold_expr: "<= min(30% Investee Paid-up, 30% Bank Capital & Reserves)"
+        cap_pct: 30.0
+      - rule_id: "LIM-02"
+        rule_name: "Regulatory Aggregate Capital Market Exposure (CME)"
+        clause: "RBI CME Directions 2025 & Sec vi (p.39)"
+        threshold_expr: "<= 40% of Paid-up Capital & Reserves"
+        cap_pct: 40.0
+      - rule_id: "LIM-03"
+        rule_name: "Regulatory Direct Capital Market Exposure"
+        clause: "RBI CME Directions 2025 & Sec vi (p.39)"
+        threshold_expr: "<= 20% of Paid-up Capital & Reserves"
+        cap_pct: 20.0
+      - rule_id: "LIM-04"
+        rule_name: "Internal Total Mainboard Equity IPO Cap"
+        clause: "Sec vi Internal Limit (p.40) & Sec V (p.45)"
+        threshold_expr: "<= 15% of Bank Net Worth"
+        cap_pct: 15.0
+      - rule_id: "LIM-05"
+        rule_name: "Internal Single-IPO Subscription Cap"
+        clause: "Sec vi Internal Limit (p.40)"
+        threshold_expr: "<= 10% of Bank Net Worth"
+        cap_pct: 10.0
+      - rule_id: "LIM-06"
+        rule_name: "Single & Group Borrower Exposure Ceiling"
+        clause: "RBI Prudential Norms / AU Policy"
+        threshold_expr: "Single <= 10% / Group <= 15% of Tier I+II Capital Funds"
+        single_cap_pct: 10.0
+        group_cap_pct: 15.0
+      - rule_id: "LIM-07"
+        rule_name: "Cross-Holding Limit (Banks / Financial Institutions)"
+        clause: "RBI Master Directions (Non-FI Issuers: N.A.)"
+        threshold_expr: "5% Investee / 10% Reg / 7.5% Internal (N.A. for Non-FI)"
+
+  SME:
+    mandatory_checks:
+      - rule_id: "POL-SME-01"
+        rule_name: "Preceding 2-Year Profitability"
+        clause: "Sec vii (p.42)"
+        threshold_expr: "Profitable for last 2 years"
+        min_profitable_years: 2
+      - rule_id: "POL-SME-02"
+        rule_name: "Minimum Post-IPO Public Free Float (SME)"
+        clause: "Sec vii (p.42)"
+        threshold_expr: ">= 20% post-IPO free float"
+        min_free_float_pct: 20.0
+      - rule_id: "POL-SME-03"
+        rule_name: "Maximum Bank Equity Holding Post-IPO (SME)"
+        clause: "Sec vii (p.42)"
+        threshold_expr: "< 5.00% of post-issue paid-up share capital"
+        max_bank_holding_pct: 5.0
+      - rule_id: "POL-SME-04"
+        rule_name: "Internal Total & Single SME IPO Cap"
+        clause: "Sec vii (p.42)"
+        threshold_expr: "<= 1.5% of Bank Net Worth (Aggregate & Single SME)"
+        cap_pct: 1.5
+      - rule_id: "POL-SME-05"
+        rule_name: "SME Track Record & No-Default Window"
+        clause: "Sec vii (p.42)"
+        threshold_expr: ">= 2 years track record & zero defaults in last 2 years"
+        min_track_record_years: 2
+      - rule_id: "POL-SME-06"
+        rule_name: "SME Stop-Loss & 80% MAT Governance"
+        clause: "Sec VI (p.46)"
+        threshold_expr: "5% Stop-Loss from acquisition price (MAT at 80%)"
+        stop_loss_pct: 5.0
+
+bank_modes:
+  AU_SFB:
+    label: "AU Small Finance Bank (Current)"
+    aggregate_cme_cap_pct: 40.0
+    direct_cme_cap_pct: 20.0
+  AU_UNIVERSAL_TRANSITION:
+    label: "AU Universal Bank Transition (RBI 2025 CME)"
+    aggregate_cme_cap_pct: 40.0
+    direct_cme_cap_pct: 20.0
+    extra_rule_id: "POL-UB-01"
+    extra_rule_name: "Universal Bank Transition CRAR & CCB Buffer Check"
+    extra_clause: "RBI SFB-to-Universal Transition & Sec vi (p.39)"

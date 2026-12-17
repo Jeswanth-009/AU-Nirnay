@@ -490,3 +490,109 @@ def test_tc11_auto_unit_lakhs_and_copilot_governance_guard(isolated_workspace: D
     body = r.json()
     assert body["governance_blocked"] is True
     assert body["engine_used"] == "GOVERNANCE_GUARD"
+
+
+def test_tc12_au_treasury_lot_snap_and_funding_math():
+    """TC-12: Verifies lot-aligned bid snapping, TREPS/FD 3-day ASBA cost, and 25x-200x pro-rata matrix."""
+    from backend.au_treasury_engine import compute_treasury_working
+
+    t = compute_treasury_working(
+        proposed_bid_cr=Decimal("100.00"),
+        cap_price=Decimal("700"),
+        lot_size=21,
+        max_qib_shares=2921771,
+        expected_oversub_x=Decimal("25.0"),
+        treps_rate_pct=Decimal("6.50"),
+        fd_7d_rate_pct=Decimal("5.50"),
+        money_blocked_days=3,
+        gmp_inr=Decimal("120"),
+    )
+    assert t["snapped_shares"] % 21 == 0
+    assert Decimal(t["funding_spread_pct"]) == Decimal("1.00")
+    assert len(t["pro_rata_matrix"]) == 6
+    assert t["pro_rata_matrix"][0]["oversub_x"] == 25
+    assert t["pro_rata_matrix"][-1]["oversub_x"] == 200
+    assert t["gmp_caveat"] is not None
+
+
+def test_tc13_au_policy_suite_19_mainboard_and_6_sme_rules():
+    """TC-13: Verifies AU Policy-as-Code evaluates all 19 Mainboard rules and 6 SME rules."""
+    from backend.au_treasury_engine import compute_treasury_working, evaluate_au_policy_suite
+
+    t = compute_treasury_working(
+        proposed_bid_cr=Decimal("100.00"),
+        cap_price=Decimal("700"),
+        lot_size=21,
+        max_qib_shares=2921771,
+    )
+    deal_inputs = {
+        "capital_funds_cr": "21708.57",
+        "net_worth_cr": "19626.95",
+        "post_issue_shares": "57282100",
+        "face_value": "2",
+        "mcap_cap_cr": "4009.75",
+        "net_issue_cr": "852.09",
+        "pat_fy26_cr": "50.90",
+        "pe_cap": "78.83",
+        "free_float_pct": "21.25",
+        "credit_rating": "CRISIL BBB+/Stable",
+        "profit_years_count": 3,
+        "anchor_mf_pct": "57.72",
+        "anchor_insurer_pct": "7.83",
+    }
+    mb = evaluate_au_policy_suite(
+        profile="MAINBOARD",
+        bank_mode="AU_SFB",
+        deal_inputs=deal_inputs,
+        treasury=t,
+    )
+    assert len(mb["rules"]) >= 18
+    sme = evaluate_au_policy_suite(
+        profile="SME",
+        bank_mode="AU_SFB",
+        deal_inputs={**deal_inputs, "mcap_cap_cr": "120.00", "net_issue_cr": "35.00"},
+        treasury=t,
+    )
+    assert len(sme["rules"]) >= 6
+
+
+def test_tc14_au_working_sheet_added_and_ref_free(tmp_path: Path):
+    """TC-14: Verifies 09_AU_Treasury_Working adds cleanly to any workbook with zero #REF! errors."""
+    import openpyxl
+    from backend.au_treasury_engine import compute_net_offer_size, compute_treasury_working, evaluate_au_policy_suite
+    from backend.au_working_sheet import append_au_treasury_working_tab
+
+    wb = openpyxl.Workbook()
+    t = compute_treasury_working(proposed_bid_cr=Decimal("100.00"), cap_price=Decimal("700"), lot_size=21, max_qib_shares=2921771)
+    suite = evaluate_au_policy_suite(profile="MAINBOARD", bank_mode="AU_SFB", deal_inputs={}, treasury=t)
+    net_offer = compute_net_offer_size(12174046, 0, Decimal("700"), Decimal("665"))
+    append_au_treasury_working_tab(wb, "Tonbo Imaging India Ltd.", "TIIL", t, suite, net_offer)
+    assert "09_AU_Treasury_Working" in wb.sheetnames
+    ws = wb["09_AU_Treasury_Working"]
+    for row in ws.iter_rows(values_only=True):
+        for val in row:
+            sval = str(val or "")
+            assert sval != "#REF!" and "=#REF!" not in sval
+
+
+def test_tc15_organizer_parsers_and_conflict_engine():
+    """TC-15: Verifies strict domestic life insurer filtering (7.83% vs 9.40%) and RHP vs CRISIL conflict detection."""
+    from backend.organizer_parsers import compute_anchor_metrics_strict, detect_rhp_vs_crisil_conflicts
+
+    rows = [
+        {"name": "HDFC Mutual Fund", "shares": 2103940},
+        {"name": "HDFC Life Insurance Company Limited", "shares": 285810},
+        {"name": "Prudential Assurance Company Limited", "shares": 57180},
+        {"name": "Foreign Portfolio Investor", "shares": 1201087},
+    ]
+    anchor = compute_anchor_metrics_strict(rows, mf_section_shares=2103940)
+    assert anchor["available"] is True
+    assert anchor["domestic_insurer_pct"] == 7.83
+
+    conflicts = detect_rhp_vs_crisil_conflicts(
+        rhp_rev_fy26_cr=Decimal("469.29"),
+        rhp_pat_fy26_cr=Decimal("50.90"),
+        crisil_parsed={"fields": {"CRISIL_REV_FY26_CR": {"value": "474.30"}}},
+    )
+    assert len(conflicts) == 1
+    assert conflicts[0]["category"] == "SOURCE_CONFLICT"

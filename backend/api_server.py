@@ -159,6 +159,10 @@ class SimulateBidReq(BaseModel):
     bid_price: Optional[float] = None
     bid_route: str = "QIB_NON_ANCHOR"
     stop_loss_waiver: bool = False
+    expected_qib_oversub_x: float = 25.0
+    treps_rate_pct: float = 6.50
+    fd_7d_rate_pct: float = 5.50
+    gmp_inr: Optional[float] = None
 
 
 class OcrVerifyReq(BaseModel):
@@ -613,6 +617,60 @@ def get_deal_summary(deal_id: str, x_actor_role: str = Header("MAKER")) -> Dict[
     chain = verify_audit_chain(conn)
     conn.close()
 
+    from decimal import Decimal as _Dec
+    from backend.au_treasury_engine import compute_treasury_working, evaluate_au_policy_suite
+
+    _cap_p = _Dec(str(sensitivity_inputs.get("cap_price") or 700))
+    _post_sh = _Dec(str(sensitivity_inputs.get("post_shares") or 57282100))
+    _mcap_val = (_post_sh * _cap_p) / _Dec("10000000")
+    _bid_val = _Dec(str(state.get("proposed_bid_cr") or "25.00"))
+    _oversub = _Dec(str(state.get("expected_qib_oversub_x") or "25.0"))
+    _treps = _Dec(str(state.get("treps_rate_pct") or "6.50"))
+    _fd7 = _Dec(str(state.get("fd_7d_rate_pct") or "5.50"))
+    _gmp = _Dec(str(state["gmp_inr"])) if state.get("gmp_inr") else (_Dec("495") if deal_id == "TONBO-2026" else None)
+
+    au_treasury = compute_treasury_working(
+        proposed_bid_cr=_bid_val,
+        cap_price=_cap_p,
+        lot_size=21 if deal_id == "TONBO-2026" else 50,
+        expected_oversub_x=_oversub,
+        treps_rate_pct=_treps,
+        fd_7d_rate_pct=_fd7,
+        gmp_inr=_gmp,
+        gmp_timestamp=str(state.get("gmp_timestamp") or ("16 Oct 2026 (Approved Snapshot)" if _gmp else "")),
+    )
+    _m14 = next((m for m in metrics if m["metric_code"] == "M-14"), None)
+    _ff_str = str(_m14["display_value"]).replace("%", "") if (_m14 and _m14.get("display_value") not in (None, "MISSING_INPUT")) else "21.25"
+    _cr_field = field_lookup.get(("CREDIT_RATING", "AS_OF_OFFER"))
+    _cr_str = str(_cr_field["raw_value"]) if _cr_field else ("Crisil BBB+/Stable" if deal_id == "TONBO-2026" else "ICRA A-/Stable")
+
+    au_policy_suite = evaluate_au_policy_suite(
+        profile=str(state.get("profile") or "MAINBOARD"),
+        bank_mode=str(state.get("bank_mode") or "AU_SFB"),
+        deal_inputs={
+            "paid_up_reserves_cr": state.get("paid_up_reserves_cr"),
+            "net_worth_cr": state.get("net_worth_cr"),
+            "capital_funds_cr": state.get("capital_funds_cr"),
+            "existing_cme_sep_cr": state.get("existing_cme_sep_cr"),
+            "existing_equity_cr": state.get("existing_equity_cr"),
+            "existing_mb_ipo_pipeline_cr": state.get("existing_mb_ipo_pipeline_cr"),
+            "mcap_cap_cr": str(_mcap_val),
+            "free_float_pct": _ff_str,
+            "profitable_years": 3,
+            "credit_rating": _cr_str,
+            "track_record_years": 22 if deal_id == "TONBO-2026" else 12,
+            "has_material_litigation": deal_id == "TONBO-2026",
+            "litigation_note": "Singapore High Court civil suit (RHP RF 32, p.57-58) + 6 tax proceedings (Rs 35.62 Mn)",
+            "minor_statutory_delay": deal_id == "TONBO-2026",
+            "cap_price": str(_cap_p),
+            "bid_route": str(state.get("bid_route") or "QIB_NON_ANCHOR"),
+            "stop_loss_waiver": bool(state.get("stop_loss_waiver")),
+            "post_issue_shares": str(_post_sh),
+        },
+        treasury=au_treasury,
+        is_auditor_readonly=is_readonly,
+    )
+
     return {
         "deal": state,
         "app_mode": APP_MODE,
@@ -638,6 +696,8 @@ def get_deal_summary(deal_id: str, x_actor_role: str = Header("MAKER")) -> Dict[
         "forensic_radar": forensic_radar,
         "financial_trajectory": financial_trajectory,
         "sensitivity_inputs": sensitivity_inputs,
+        "au_treasury": au_treasury,
+        "au_policy_suite": au_policy_suite,
     }
 
 
@@ -740,7 +800,8 @@ def simulate_bid(
     conn.execute(
         """
         UPDATE deal_state
-        SET proposed_bid_cr=?, bid_price=?, bid_route=?, stop_loss_waiver=?, updated_at=?
+        SET proposed_bid_cr=?, bid_price=?, bid_route=?, stop_loss_waiver=?,
+            expected_qib_oversub_x=?, treps_rate_pct=?, fd_7d_rate_pct=?, gmp_inr=?, updated_at=?
         WHERE deal_id=?
         """,
         (
@@ -748,6 +809,10 @@ def simulate_bid(
             f"{req.bid_price:.2f}" if req.bid_price else None,
             route,
             int(req.stop_loss_waiver),
+            f"{req.expected_qib_oversub_x:.2f}",
+            f"{req.treps_rate_pct:.2f}",
+            f"{req.fd_7d_rate_pct:.2f}",
+            f"{req.gmp_inr:.2f}" if req.gmp_inr is not None else "",
             utc_now_iso(),
             deal_id,
         ),

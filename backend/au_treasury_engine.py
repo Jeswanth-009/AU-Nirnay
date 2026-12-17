@@ -1,0 +1,388 @@
+from __future__ import annotations
+
+from decimal import Decimal, ROUND_HALF_UP
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+POLICY_YAML = ROOT / "config" / "policy_rules.yaml"
+
+RATING_ORDER = [
+    "D", "C", "CC", "CCC-", "CCC", "CCC+",
+    "B-", "B", "B+", "BB-", "BB", "BB+",
+    "BBB-", "BBB", "BBB+", "A-", "A", "A+",
+    "AA-", "AA", "AA+", "AAA",
+]
+
+
+def _d(val: Any, default: str = "0") -> Decimal:
+    try:
+        s = str(val if val is not None and str(val).strip() != "" else default).replace(",", "").strip()
+        return Decimal(s)
+    except Exception:
+        return Decimal(default)
+
+
+def _q2(val: Decimal) -> str:
+    return str(val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def _q4(val: Decimal) -> str:
+    return str(val.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
+
+
+def _rating_rank(rating_text: str) -> int:
+    up = str(rating_text or "").upper()
+    for grade in sorted(RATING_ORDER, key=len, reverse=True):
+        if grade in up:
+            return RATING_ORDER.index(grade)
+    return -1
+
+
+def load_policy_config() -> Dict[str, Any]:
+    return yaml.safe_load(POLICY_YAML.read_text(encoding="utf-8"))
+
+
+def compute_net_offer_size(
+    ofs_shares: int,
+    fresh_shares: int,
+    cap_price: Decimal,
+    floor_price: Decimal,
+    employee_shares: int = 0,
+    employee_discount: Decimal = Decimal("0"),
+) -> Dict[str, str]:
+    """Reconciles Gross OFS/Offer Size vs. Employee-Discount-Adjusted Net Issue Size (INR Cr)."""
+    tot_shares = Decimal(ofs_shares + fresh_shares)
+    emp_disc_cr = (Decimal(employee_shares) * employee_discount) / Decimal("1e7")
+    gross_cap_cr = (tot_shares * cap_price) / Decimal("1e7")
+    net_cap_cr = gross_cap_cr - emp_disc_cr
+    gross_floor_cr = (tot_shares * floor_price) / Decimal("1e7")
+    net_floor_cr = gross_floor_cr - emp_disc_cr
+    return {
+        "gross_cap_cr": _q2(gross_cap_cr),
+        "net_cap_cr": _q2(net_cap_cr),
+        "gross_floor_cr": _q2(gross_floor_cr),
+        "net_floor_cr": _q2(net_floor_cr),
+        "employee_discount_cr": _q4(emp_disc_cr),
+    }
+
+
+def compute_treasury_working(
+    proposed_bid_cr: Decimal,
+    cap_price: Decimal,
+    lot_size: int = 21,
+    max_qib_shares: int = 8512014,
+    expected_oversub_x: Decimal = Decimal("25"),
+    treps_rate_pct: Decimal = Decimal("6.50"),
+    fd_7d_rate_pct: Decimal = Decimal("5.50"),
+    fd_share_pct: Decimal = Decimal("90.0"),
+    money_blocked_days: int = 3,
+    ca_days: int = 2,
+    gmp_inr: Optional[Decimal] = None,
+    gmp_source: str = "InvestorGain / Market Desk (Unregulated Indicator — Non-Reliance Caveat)",
+    gmp_timestamp: str = "",
+) -> Dict[str, Any]:
+    """
+    Deterministic AU Treasury IPO Funding & Pro-Rata Return Engine.
+    Replaces broken #REF! and 90%/95% mismatch cells from manual Excel workings.
+    """
+    if cap_price <= 0:
+        cap_price = Decimal("1")
+    lot = max(1, int(lot_size or 1))
+    raw_shares = int((proposed_bid_cr * Decimal("1e7")) // cap_price)
+    capped_shares = min(raw_shares, max_qib_shares) if max_qib_shares > 0 else raw_shares
+    snapped_lots = capped_shares // lot
+    snapped_shares = snapped_lots * lot
+    exact_bid_cr = (Decimal(snapped_shares) * cap_price) / Decimal("1e7")
+
+    spread_dec = (treps_rate_pct - fd_7d_rate_pct) / Decimal("100")
+    treps_dec = treps_rate_pct / Decimal("100")
+    fd_frac = fd_share_pct / Decimal("100")
+    ca_frac = Decimal("1") - fd_frac
+
+    fd_amt_cr = exact_bid_cr * fd_frac
+    ca_amt_cr = exact_bid_cr * ca_frac
+    fd_cost_cr = fd_amt_cr * spread_dec * Decimal(money_blocked_days) / Decimal("365")
+    ca_cost_cr = ca_amt_cr * treps_dec * Decimal(ca_days) / Decimal("365")
+    total_cof_cr = fd_cost_cr + ca_cost_cr
+    total_outlay_cr = exact_bid_cr + total_cof_cr
+
+    exp_mult = expected_oversub_x if expected_oversub_x > 0 else Decimal("25")
+    exp_allot_shares = Decimal(snapped_shares) / exp_mult
+    exp_allot_cr = (exp_allot_shares * cap_price) / Decimal("1e7")
+    exp_allot_50x_cr = ((Decimal(snapped_shares) / Decimal("50")) * cap_price) / Decimal("1e7")
+
+    matrix: List[Dict[str, Any]] = []
+    for mult in (25, 50, 75, 100, 150, 200):
+        m_dec = Decimal(mult)
+        a_sh = Decimal(snapped_shares) / m_dec
+        a_cr = (a_sh * cap_price) / Decimal("1e7")
+        row: Dict[str, Any] = {
+            "oversub_x": mult,
+            "allot_shares": int(a_sh.quantize(Decimal("1"), rounding=ROUND_HALF_UP)),
+            "allot_cr": float(a_cr.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
+            "cost_of_funds_cr": float(total_cof_cr.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)),
+        }
+        if gmp_inr is not None and gmp_inr > 0:
+            gross_gain = (a_sh * gmp_inr) / Decimal("1e7")
+            net_gain = gross_gain - total_cof_cr
+            ann_ret = (
+                (net_gain / (total_outlay_cr * (Decimal(money_blocked_days) / Decimal("365")))) * Decimal("100")
+                if total_outlay_cr > 0
+                else Decimal("0")
+            )
+            row["gross_gain_cr"] = float(gross_gain.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+            row["net_gain_cr"] = float(net_gain.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+            row["annualized_return_pct"] = float(ann_ret.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
+        else:
+            row["gross_gain_cr"] = None
+            row["net_gain_cr"] = None
+            row["annualized_return_pct"] = None
+        matrix.append(row)
+
+    sl_per_share = cap_price * Decimal("0.05")
+    sl_trigger = cap_price - sl_per_share
+    mat_price = cap_price - (sl_per_share * Decimal("0.80"))
+
+    return {
+        "lot_size": lot,
+        "snapped_lots": snapped_lots,
+        "snapped_shares": snapped_shares,
+        "max_qib_shares": max_qib_shares,
+        "within_max_qib_cap": snapped_shares <= max_qib_shares if max_qib_shares > 0 else True,
+        "application_bid_cr": _q2(exact_bid_cr),
+        "application_bid_exact_cr": _q4(exact_bid_cr),
+        "money_blocked_days": money_blocked_days,
+        "treps_rate_pct": _q2(treps_rate_pct),
+        "fd_7d_rate_pct": _q2(fd_7d_rate_pct),
+        "funding_spread_pct": _q2(treps_rate_pct - fd_7d_rate_pct),
+        "fd_placement_cr": _q2(fd_amt_cr),
+        "current_account_cr": _q2(ca_amt_cr),
+        "cost_of_funds_cr": _q4(total_cof_cr),
+        "cost_of_funds_lakhs": _q2(total_cof_cr * Decimal("100")),
+        "total_outlay_cr": _q4(total_outlay_cr),
+        "expected_oversub_x": _q2(exp_mult),
+        "expected_allotment_shares": int(exp_allot_shares.quantize(Decimal("1"), rounding=ROUND_HALF_UP)),
+        "expected_allotment_cr": _q2(exp_allot_cr),
+        "expected_allotment_50x_cr": _q2(exp_allot_50x_cr),
+        "stop_loss_per_share": _q2(sl_per_share),
+        "stop_loss_trigger_price": _q2(sl_trigger),
+        "mat_80pct_trigger_price": _q2(mat_price),
+        "gmp_inr": _q2(gmp_inr) if gmp_inr is not None and gmp_inr > 0 else None,
+        "gmp_premium_pct": _q2((gmp_inr / cap_price) * Decimal("100")) if gmp_inr is not None and gmp_inr > 0 else None,
+        "gmp_source": gmp_source if gmp_inr is not None and gmp_inr > 0 else None,
+        "gmp_timestamp": gmp_timestamp or None,
+        "gmp_caveat": "UNREGULATED INDICATOR — NON-RELIANCE CAVEAT (Indicative only; excluded from policy pass/fail)"
+        if gmp_inr is not None and gmp_inr > 0
+        else None,
+        "pro_rata_matrix": matrix,
+    }
+
+
+def evaluate_au_policy_suite(
+    profile: str,
+    bank_mode: str,
+    deal_inputs: Dict[str, Any],
+    treasury: Dict[str, Any],
+    is_auditor_readonly: bool = False,
+) -> Dict[str, Any]:
+    """
+    Evaluates AU Bank's complete Policy-as-Code suite from config/policy_rules.yaml:
+      - MAINBOARD: 7 Mandatory + 5 Qualitative + 7 Exposure Limits (+ POL-UB-01 in Universal Bank mode)
+      - SME      : 6 Mandatory SME Rules + Exposure Limits
+    Separates Application Amount (subscription caps) from Expected Allotment (concentration & equity caps).
+    """
+    cfg = load_policy_config()
+    cap_base = cfg["bank_capital_baseline"]
+    prof_key = "SME" if str(profile).upper() == "SME" else "MAINBOARD"
+
+    paid_up_res = _d(deal_inputs.get("paid_up_reserves_cr"), str(cap_base["paid_up_capital_and_reserves_cr"]))
+    net_worth = _d(deal_inputs.get("net_worth_cr"), str(cap_base["net_worth_cr"]))
+    cap_funds = _d(deal_inputs.get("capital_funds_cr"), str(cap_base["capital_funds_tier1_tier2_cr"]))
+    cme_sep = _d(deal_inputs.get("existing_cme_sep_cr"), str(cap_base["existing_cme_sep_2026_cr"]))
+    exist_eq = _d(deal_inputs.get("existing_equity_cr"), str(cap_base["existing_equity_portfolio_cr"]))
+    exist_mb = _d(deal_inputs.get("existing_mb_ipo_pipeline_cr"), str(cap_base["existing_mainboard_ipo_pipeline_cr"]))
+    tot_tent = exist_eq + exist_mb
+
+    app_cr = _d(treasury["application_bid_cr"])
+    allot_cr = _d(treasury["expected_allotment_cr"])
+    allot_sh = Decimal(treasury["expected_allotment_shares"])
+
+    post_shares = _d(deal_inputs.get("post_issue_shares"), "57282100")
+    face_value = _d(deal_inputs.get("face_value"), "2")
+    mcap_cr = _d(deal_inputs.get("mcap_cap_cr"), "0")
+    free_float_pct = _d(deal_inputs.get("free_float_pct"), "0")
+    profitable_years = int(deal_inputs.get("profitable_years", 0))
+    rating_str = str(deal_inputs.get("credit_rating", "")).strip()
+    track_years = int(deal_inputs.get("track_record_years", 0))
+    has_material_litigation = bool(deal_inputs.get("has_material_litigation", False))
+    litigation_note = str(deal_inputs.get("litigation_note", ""))
+    minor_stat_delay = bool(deal_inputs.get("minor_statutory_delay", False))
+    bid_route = str(deal_inputs.get("bid_route", "QIB_NON_ANCHOR")).upper()
+    sl_waiver = bool(deal_inputs.get("stop_loss_waiver", False))
+    is_financial_inst = bool(deal_inputs.get("is_financial_institution", False))
+
+    bank_hold_pct = (allot_sh / post_shares * Decimal("100")) if post_shares > 0 else Decimal("0")
+    allot_fv_cr = (allot_sh * face_value) / Decimal("1e7")
+    investee_paidup_cr = (post_shares * face_value) / Decimal("1e7")
+
+    rules: List[Dict[str, Any]] = []
+
+    def add_rule(rid: str, group: str, name: str, clause: str, threshold: str, actual: str, headroom: str, status: str, note: str = ""):
+        rules.append({
+            "rule_id": rid,
+            "group": group,
+            "rule_name": name,
+            "policy_clause": clause,
+            "threshold_expr": threshold,
+            "actual_value": "[REDACTED]" if is_auditor_readonly and group == "EXPOSURE_LIMIT" else actual,
+            "headroom_value": "[REDACTED]" if is_auditor_readonly and group == "EXPOSURE_LIMIT" else headroom,
+            "status": status,
+            "note": note,
+        })
+
+    if prof_key == "MAINBOARD":
+        # 1-7 Mandatory AU Mainboard Checks
+        r_rank = _rating_rank(rating_str)
+        r_min = _rating_rank("BBB-")
+        r_stable = "STABLE" in rating_str.upper() or "POSITIVE" in rating_str.upper()
+        r_status = "MANUAL_REVIEW" if not rating_str else ("PASS" if (r_rank >= r_min and r_stable) else "FAIL")
+        add_rule("POL-01", "MANDATORY", "Minimum Long-Term Credit Rating", "Sec vi (p.40)", ">= BBB- Stable",
+                 rating_str or "NOT UPLOADED", f"+{r_rank - r_min} notches" if r_rank >= r_min else "Below floor", r_status)
+
+        m_status = "MANUAL_REVIEW" if mcap_cr <= 0 else ("PASS" if mcap_cr >= Decimal("2000") else "FAIL")
+        add_rule("POL-02", "MANDATORY", "Minimum Post-Issue Market Cap", "Sec vi (p.40)", ">= Rs 2,000.00 Cr",
+                 f"Rs {_q2(mcap_cr)} Cr", f"Rs {_q2(mcap_cr - Decimal('2000'))} Cr", m_status)
+
+        p_status = "PASS" if profitable_years >= 3 else "FAIL"
+        add_rule("POL-03", "MANDATORY", "Preceding 3-Year Profitability (Tech-Led: 2Y)", "Sec vi (p.40)", "3Y Profitable (Tech: 2Y)",
+                 f"{profitable_years}/3 FYs Profitable", "FY24-FY26 PAT > 0", p_status, "Q1 FY27 stub loss flagged separately")
+
+        ff_status = "PASS" if free_float_pct >= Decimal("10") else "FAIL"
+        add_rule("POL-04", "MANDATORY", "Minimum Post-Issue Public Free Float", "Sec vi (p.40)", ">= 10.00% post-IPO",
+                 f"{_q2(free_float_pct)}%", f"+{_q2(free_float_pct - Decimal('10'))}%", ff_status)
+
+        h_status = "PASS" if bank_hold_pct < Decimal("1.00") else "FAIL"
+        one_pct_cr = (post_shares * Decimal("0.01") * _d(deal_inputs.get("cap_price"), "700")) / Decimal("1e7")
+        add_rule("POL-05", "MANDATORY", "Maximum Bank Equity Holding Post-IPO", "Sec vi (p.40)", "< 1.00% post-issue",
+                 f"{_q2(bank_hold_pct)}% (FV Rs {_q4(allot_fv_cr)} Cr)", f"Cap Rs {_q2(one_pct_cr)} Cr", h_status)
+
+        c_status = "PASS" if allot_cr <= Decimal("50") else "FAIL"
+        add_rule("POL-06", "MANDATORY", "Industry / Group Allotment Concentration", "Sec vi (p.40)", "<= Rs 50.00 Cr allotment",
+                 f"Rs {_q2(allot_cr)} Cr (@{treasury['expected_oversub_x']}x)", f"Rs {_q2(Decimal('50') - allot_cr)} Cr", c_status)
+
+        if bid_route == "ANCHOR" and not sl_waiver:
+            sl_status = "CONDITIONAL"
+            sl_note = "Anchor 30d/90d lock-in blocks 5% stop-loss; IC waiver required"
+        else:
+            sl_status = "PASS"
+            sl_note = f"5% SL = Rs {treasury['stop_loss_per_share']}/sh (Trigger Rs {treasury['stop_loss_trigger_price']}; 80% MAT Rs {treasury['mat_80pct_trigger_price']})"
+        add_rule("POL-07", "MANDATORY", "Stop-Loss (5%) & 80% MAT Governance", "Sec VI (p.46)", "5% SL + 80% MAT",
+                 f"Rs {treasury['stop_loss_per_share']}/sh ({bid_route})", f"Trigger Rs {treasury['stop_loss_trigger_price']}", sl_status, sl_note)
+
+        # 8-12 Qualitative & Governance Conditions (Policy p.40)
+        add_rule("POL-08", "QUALITATIVE", "Operating Track Record (>= 5 Years)", "Sec vi Other (p.40)", ">= 5 years",
+                 f"{track_years} years" if track_years else "Verify RHP", f"+{max(0, track_years - 5)} yrs",
+                 "PASS" if track_years >= 5 else "MANUAL_REVIEW")
+
+        add_rule("POL-09", "QUALITATIVE", "No Material Legal Cases (Economic / Civil)", "Sec vi Other (p.40)", "Zero material cases",
+                 "Material Civil Suit Flagged" if has_material_litigation else "None Disclosed",
+                 "IC Deviation / Review" if has_material_litigation else "Clean",
+                 "MANUAL_REVIEW" if has_material_litigation else "PASS", litigation_note)
+
+        add_rule("POL-10", "QUALITATIVE", "Zero Obligation Defaults (Last 5 Years)", "Sec vi Other (p.40)", "Zero defaults (5Y)",
+                 "Zero Loan Defaults (Minor PF/TDS Delay)" if minor_stat_delay else "Zero Defaults",
+                 "Monitor Statutory Dues" if minor_stat_delay else "Clean",
+                 "PASS_WITH_NOTE" if minor_stat_delay else "PASS")
+
+        add_rule("POL-11", "QUALITATIVE", "Registered Indian Stock Exchange Listing", "Sec vi Other (p.40)", "BSE / NSE",
+                 "BSE & NSE Mainboard", "Eligible", "PASS")
+
+        add_rule("POL-12", "QUALITATIVE", "AU Bank Conflict of Interest & RBI Defaulter Check", "Sec vi Other (p.40)", "No Conflict / Not Defaulter",
+                 "Pending Internal Sign-Off", "Manual Compliance Attestation", "MANUAL_REVIEW")
+    else:
+        # SME IPO Rules (Policy Sec vii, p.42)
+        sme_cap = net_worth * Decimal("0.015")
+        add_rule("POL-SME-01", "MANDATORY", "Preceding 2-Year Profitability (SME)", "Sec vii (p.42)", ">= 2Y Profitable",
+                 f"{profitable_years} FYs", "SME Gate", "PASS" if profitable_years >= 2 else "FAIL")
+        add_rule("POL-SME-02", "MANDATORY", "Minimum Post-Issue Free Float (SME)", "Sec vii (p.42)", ">= 20.00%",
+                 f"{_q2(free_float_pct)}%", f"{_q2(free_float_pct - Decimal('20'))}%", "PASS" if free_float_pct >= Decimal("20") else "FAIL")
+        add_rule("POL-SME-03", "MANDATORY", "Max Bank Equity Holding (SME)", "Sec vii (p.42)", "< 5.00% post-issue",
+                 f"{_q2(bank_hold_pct)}%", f"{_q2(Decimal('5') - bank_hold_pct)}%", "PASS" if bank_hold_pct < Decimal("5") else "FAIL")
+        add_rule("POL-SME-04", "MANDATORY", "Internal SME IPO Limit (1.5% Net Worth)", "Sec vii (p.42)", f"<= Rs {_q2(sme_cap)} Cr",
+                 f"Rs {_q2(app_cr)} Cr", f"Rs {_q2(sme_cap - app_cr)} Cr", "PASS" if app_cr <= sme_cap else "FAIL")
+        add_rule("POL-SME-05", "QUALITATIVE", "SME 2Y Track Record & Zero Default", "Sec vii (p.42)", ">= 2Y / Zero Default",
+                 f"{track_years} yrs", "Verify RHP", "PASS" if track_years >= 2 else "MANUAL_REVIEW")
+        add_rule("POL-SME-06", "MANDATORY", "SME Stop-Loss (5%) & 80% MAT", "Sec VI (p.46)", "5% SL + 80% MAT",
+                 f"Rs {treasury['stop_loss_per_share']}/sh", f"Trigger Rs {treasury['stop_loss_trigger_price']}", "PASS")
+
+    # Regulatory & Internal Exposure Limits (Dual-Track: Application vs. Allotment)
+    sec19_cap_fv = min(investee_paidup_cr * Decimal("0.30"), paid_up_res * Decimal("0.30"))
+    add_rule("LIM-01", "EXPOSURE_LIMIT", "Sec 19(2) BR Act Statutory Shareholding Cap", "Sec 8.6 (p.25) / Sec vi (p.39)",
+             f"<= Rs {_q2(sec19_cap_fv)} Cr FV (30%)", f"Allot FV Rs {_q4(allot_fv_cr)} Cr",
+             f"Rs {_q2(sec19_cap_fv - allot_fv_cr)} Cr FV", "PASS" if allot_fv_cr <= sec19_cap_fv else "FAIL")
+
+    reg_agg_cap = paid_up_res * Decimal("0.40")
+    reg_agg_post = cme_sep + allot_cr
+    add_rule("LIM-02", "EXPOSURE_LIMIT", "Regulatory Aggregate CME (40% Cap & Reserves)", "RBI 2025 CME / Sec vi (p.39)",
+             f"<= Rs {_q2(reg_agg_cap)} Cr (40%)", f"Rs {_q2(reg_agg_post)} Cr (Sep {cme_sep} + Allot {allot_cr})",
+             f"Rs {_q2(reg_agg_cap - reg_agg_post)} Cr", "PASS" if reg_agg_post <= reg_agg_cap else "FAIL")
+
+    reg_dir_cap = paid_up_res * Decimal("0.20")
+    reg_dir_avail = reg_dir_cap - tot_tent
+    add_rule("LIM-03", "EXPOSURE_LIMIT", "Regulatory Direct CME (20% Cap & Reserves)", "RBI 2025 CME / Sec vi (p.39)",
+             f"<= Rs {_q2(reg_dir_cap)} Cr (20%)", f"App Rs {_q2(app_cr)} Cr (Pipeline Rs {_q2(tot_tent)} Cr)",
+             f"Rs {_q2(reg_dir_avail - app_cr)} Cr post-bid", "PASS" if app_cr <= reg_dir_avail else "FAIL")
+
+    int_mb_cap = net_worth * Decimal("0.15")
+    int_mb_avail = int_mb_cap - exist_mb
+    add_rule("LIM-04", "EXPOSURE_LIMIT", "Internal Total Mainboard IPO Cap (15% NW)", "Sec vi (p.40) & Sec V (p.45)",
+             f"<= Rs {_q2(int_mb_cap)} Cr (15% NW)", f"App Rs {_q2(app_cr)} Cr (MB Pipeline Rs {_q2(exist_mb)} Cr)",
+             f"Rs {_q2(int_mb_avail - app_cr)} Cr post-bid", "PASS" if app_cr <= int_mb_avail else "FAIL")
+
+    int_single_cap = net_worth * Decimal("0.10")
+    add_rule("LIM-05", "EXPOSURE_LIMIT", "Internal Single-IPO Cap (10% NW)", "Sec vi (p.40)",
+             f"<= Rs {_q2(int_single_cap)} Cr (10% NW)", f"App Rs {_q2(app_cr)} Cr",
+             f"Rs {_q2(int_single_cap - app_cr)} Cr", "PASS" if app_cr <= int_single_cap else "FAIL")
+
+    sb_cap = cap_funds * Decimal("0.10")
+    gb_cap = cap_funds * Decimal("0.15")
+    add_rule("LIM-06", "EXPOSURE_LIMIT", "Single (10%) / Group (15%) Borrower Exposure", "RBI Prudential Norms",
+             f"SB <= Rs {_q2(sb_cap)} / GB <= Rs {_q2(gb_cap)} Cr", f"App Rs {_q2(app_cr)} Cr",
+             f"SB Headroom Rs {_q2(sb_cap - app_cr)} Cr", "PASS" if app_cr <= sb_cap else "FAIL")
+
+    add_rule("LIM-07", "EXPOSURE_LIMIT", "Cross-Holding Limit (Banks / Financial Institutions)", "RBI Cross-Holding Norms",
+             "5% Investee / 10% Reg / 7.5% Internal", "Non-FI Issuer (Defence OEM)" if not is_financial_inst else "Financial Institution",
+             "N.A." if not is_financial_inst else "Review", "NOT_APPLICABLE" if not is_financial_inst else "MANUAL_REVIEW")
+
+    if str(bank_mode).upper() == "AU_UNIVERSAL_TRANSITION":
+        add_rule("POL-UB-01", "EXPOSURE_LIMIT", "Universal Bank Transition CRAR & CCB Buffer", "RBI SFB-to-Universal & Sec vi (p.39)",
+                 "CRAR >= Min + CCB & 2Y Net Profit", "Transition Stress Check Active",
+                 "Verify Post-Bid CRAR", "CONDITIONAL")
+
+    statuses = [r["status"] for r in rules]
+    overall = "FAIL" if "FAIL" in statuses else ("MANUAL_REVIEW" if ("MANUAL_REVIEW" in statuses or "CONDITIONAL" in statuses) else "PASS")
+
+    return {
+        "policy_version": cfg["policy_version"],
+        "profile": prof_key,
+        "bank_mode": bank_mode,
+        "overall_status": overall,
+        "governance": cfg["governance"],
+        "capital_gauges": {
+            "mb_15pct_cap_cr": float(int_mb_cap.quantize(Decimal("0.01"))),
+            "mb_15pct_used_cr": float((exist_mb + app_cr).quantize(Decimal("0.01"))),
+            "mb_15pct_headroom_cr": float((int_mb_avail - app_cr).quantize(Decimal("0.01"))),
+            "mb_15pct_util_pct": float((((exist_mb + app_cr) / int_mb_cap) * Decimal("100")).quantize(Decimal("0.1"))),
+            "dir_20pct_cap_cr": float(reg_dir_cap.quantize(Decimal("0.01"))),
+            "dir_20pct_used_cr": float((tot_tent + app_cr).quantize(Decimal("0.01"))),
+            "dir_20pct_headroom_cr": float((reg_dir_avail - app_cr).quantize(Decimal("0.01"))),
+            "dir_20pct_util_pct": float((((tot_tent + app_cr) / reg_dir_cap) * Decimal("100")).quantize(Decimal("0.1"))),
+            "allot_50cr_used_cr": float(allot_cr.quantize(Decimal("0.01"))),
+            "allot_50cr_util_pct": float(((allot_cr / Decimal("50")) * Decimal("100")).quantize(Decimal("0.1"))),
+            "bank_1pct_used_pct": float(bank_hold_pct.quantize(Decimal("0.01"))),
+        },
+        "rules": rules,
+    }

@@ -322,6 +322,8 @@ def init_all_tables(conn: Optional[sqlite3.Connection] = None) -> sqlite3.Connec
     _ensure_column(conn, "extracted_fields", "s_parser_agree", "REAL NOT NULL DEFAULT 1.0")
 
     conn.commit()
+    from backend.uc2_schema import ensure_uc2_schema_extensions
+    ensure_uc2_schema_extensions(conn)
     return conn
 
 

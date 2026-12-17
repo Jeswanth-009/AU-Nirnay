@@ -413,6 +413,31 @@ def _bootstrap_public_tonbo(conn) -> Dict[str, str] | None:
 
     p2 = run_phase2(deal_id=deal_id, version="v1.0", actor_id="sandbox_bootstrap", verbose=False)
     p3 = run_phase3(deal_id=deal_id, version="v1.0", actor_id="sandbox_bootstrap", use_llm=False, verbose=False)
+
+    # Seed public scanned Price Band Ad OCR crop if bundled in data/tonbo/
+    pb_pdf = tonbo_dir / "TIIL_Price Band Ad_FE_12.10.2026.pdf"
+    if pb_pdf.exists():
+        from backend.db import CROPS_DIR
+        from backend.organizer_parsers import parse_price_band_ad
+
+        pb = parse_price_band_ad(pb_pdf, crops_dir=CROPS_DIR)
+        if pb.get("crop_png"):
+            conn2 = init_all_tables()
+            conn2.execute(
+                """
+                INSERT OR IGNORE INTO ocr_review_items
+                    (item_id, deal_id, version, source_file, pdf_page, clause_anchor,
+                     extracted_text, extracted_value, s_ocr, s_agree, s_tie_out,
+                     confidence, crop_png_path, validation_status)
+                VALUES (?, ?, 'v1.0', ?, 1, 'STATUTORY_PRICE_BAND_AD',
+                        'PRICE BAND: RS. 665 TO RS. 700 PER EQUITY SHARE | BID LOT: 21 SHARES',
+                        '665 - 700', 0.96, 1.0, 1.0, 0.84, ?, 'NEEDS_REVIEW')
+                """,
+                ("OCR-PB-TONBO-01", deal_id, pb_pdf.name, pb["crop_png"]),
+            )
+            conn2.commit()
+            conn2.close()
+
     return {
         "deal_id": deal_id,
         "docs": str(ingested),

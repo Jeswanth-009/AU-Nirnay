@@ -275,6 +275,87 @@ export interface DealSummary {
   forensic_radar?: ForensicRadar;
   financial_trajectory?: FinancialTrajectoryPoint[];
   sensitivity_inputs?: SensitivityInputs;
+  au_treasury?: AuTreasuryWorking;
+  au_policy_suite?: AuPolicySuite;
+}
+
+export interface AuProRataRow {
+  oversub_x: number;
+  allot_shares: number;
+  allot_cr: number;
+  cost_of_funds_cr: number;
+  gross_gain_cr: number | null;
+  net_gain_cr: number | null;
+  annualized_return_pct: number | null;
+}
+
+export interface AuTreasuryWorking {
+  lot_size: number;
+  snapped_lots: number;
+  snapped_shares: number;
+  max_qib_shares: number;
+  within_max_qib_cap: boolean;
+  application_bid_cr: string;
+  application_bid_exact_cr: string;
+  money_blocked_days: number;
+  treps_rate_pct: string;
+  fd_7d_rate_pct: string;
+  funding_spread_pct: string;
+  fd_placement_cr: string;
+  current_account_cr: string;
+  cost_of_funds_cr: string;
+  cost_of_funds_lakhs: string;
+  total_outlay_cr: string;
+  expected_oversub_x: string;
+  expected_allotment_shares: number;
+  expected_allotment_cr: string;
+  expected_allotment_50x_cr: string;
+  stop_loss_per_share: string;
+  stop_loss_trigger_price: string;
+  mat_80pct_trigger_price: string;
+  gmp_inr: string | null;
+  gmp_premium_pct: string | null;
+  gmp_source: string | null;
+  gmp_timestamp: string | null;
+  gmp_caveat: string | null;
+  pro_rata_matrix: AuProRataRow[];
+}
+
+export interface AuPolicyRule {
+  rule_id: string;
+  group: "MANDATORY" | "QUALITATIVE" | "EXPOSURE_LIMIT";
+  rule_name: string;
+  policy_clause: string;
+  threshold_expr: string;
+  actual_value: string;
+  headroom_value: string;
+  status: string;
+  note?: string;
+}
+
+export interface AuCapitalGauges {
+  mb_15pct_cap_cr: number;
+  mb_15pct_used_cr: number;
+  mb_15pct_headroom_cr: number;
+  mb_15pct_util_pct: number;
+  dir_20pct_cap_cr: number;
+  dir_20pct_used_cr: number;
+  dir_20pct_headroom_cr: number;
+  dir_20pct_util_pct: number;
+  allot_50cr_used_cr: number;
+  allot_50cr_util_pct: number;
+  bank_1pct_used_pct: number;
+}
+
+export interface AuPolicySuite {
+  policy_version: string;
+  profile: string;
+  rules: AuPolicyRule[];
+  overall_status: string;
+  pass_count: number;
+  fail_count: number;
+  manual_count: number;
+  capital_gauges: AuCapitalGauges;
 }
 
 export async function fetchDeals(): Promise<DealListItem[]> {
