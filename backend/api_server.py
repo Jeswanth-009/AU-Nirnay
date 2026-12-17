@@ -627,13 +627,12 @@ def get_deal_summary(deal_id: str, x_actor_role: str = Header("MAKER")) -> Dict[
         "ebitda_fy26_cr": ebitda_26_f,
     }
 
-    chain = verify_audit_chain(conn)
-    conn.close()
-
     from decimal import Decimal as _Dec
     from backend.au_treasury_engine import compute_treasury_working, evaluate_au_policy_suite, load_dynamic_deal_inputs
 
+    chain = verify_audit_chain(conn)
     dyn = load_dynamic_deal_inputs(conn, deal_id, state)
+    conn.close()
     _cap_p = _Dec(str(sensitivity_inputs.get("cap_price") or 700))
     _post_sh = _Dec(str(sensitivity_inputs.get("post_shares") or 57282100))
     _mcap_val = (_post_sh * _cap_p) / _Dec("10000000")
