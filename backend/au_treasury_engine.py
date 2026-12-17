@@ -386,3 +386,47 @@ def evaluate_au_policy_suite(
         },
         "rules": rules,
     }
+
+
+def load_dynamic_deal_inputs(conn: Any, deal_id: str, deal_row: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Loads lot size, employee discount, max QIB cap, credit rating, track record,
+    litigation flag, and GMP strictly from extracted_fields + deal_state (zero issuer hardcoding).
+    """
+    ef_rows = conn.execute(
+        "SELECT field_name, raw_value FROM extracted_fields WHERE deal_id=? ORDER BY confidence DESC",
+        (deal_id,),
+    ).fetchall()
+    ef: Dict[str, str] = {}
+    for r in ef_rows:
+        ef.setdefault(r["field_name"], str(r["raw_value"]))
+
+    def _int(key: str, default: int = 0) -> int:
+        try:
+            return int(Decimal(str(ef.get(key, default)).replace(",", "")))
+        except Exception:
+            return default
+
+    def _dec(key: str, default: str = "0") -> Decimal:
+        try:
+            return Decimal(str(ef.get(key, default)).replace(",", ""))
+        except Exception:
+            return Decimal(default)
+
+    gmp_raw = str(deal_row.get("gmp_inr") or ef.get("GMP_INR") or "").strip()
+    return {
+        "lot_size": _int("LOT_SIZE", 1),
+        "max_qib_shares": _int("MAX_QIB_BID_SHARES", 0),
+        "employee_shares": _int("EMPLOYEE_SHARES", 0),
+        "employee_discount": _dec("EMPLOYEE_DISCOUNT", "0"),
+        "credit_rating": ef.get("CREDIT_RATING_LT", "") or ef.get("CREDIT_RATING", ""),
+        "track_record_years": _int("TRACK_RECORD_YEARS", 0),
+        "has_material_litigation": bool(ef.get("MATERIAL_CIVIL_LITIGATION")),
+        "litigation_note": ef.get("MATERIAL_CIVIL_LITIGATION", ""),
+        "minor_statutory_delay": bool(ef.get("MINOR_STATUTORY_DUES_DELAY")),
+        "gmp_inr": Decimal(gmp_raw) if gmp_raw else None,
+        "gmp_source": str(deal_row.get("gmp_source") or "Approved Public Snapshot"),
+        "gmp_timestamp": str(deal_row.get("gmp_timestamp") or ""),
+        "contingent_liabilities_bg_mn": ef.get("CONTINGENT_LIABILITIES_BG_MN"),
+        "accounting_basis_note": ef.get("ACCOUNTING_BASIS_NOTE"),
+    }

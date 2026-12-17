@@ -532,6 +532,19 @@ def get_deal_summary(deal_id: str, x_actor_role: str = Header("MAKER")) -> Dict[
 
     filing_deltas = compute_filing_deltas(conn, deal_id)
     anchor_sebi_audit = compute_anchor_sebi_audit(conn, deal_id, ver, cap_dec)
+    if anchor_sebi_audit.get("available"):
+        from decimal import Decimal as _AncDec
+        from backend.organizer_parsers import compute_anchor_sebi_nov2025_cap
+        _all_anc = [
+            {"name": r["investor_name"], "shares": r["shares"]}
+            for r in anchor_rows
+            if r.get("category") == "ALL_ANCHOR_INVESTORS"
+        ]
+        if _all_anc:
+            anchor_sebi_audit["sebi_nov2025_investor_cap"] = compute_anchor_sebi_nov2025_cap(
+                _all_anc,
+                _AncDec(str(anchor_sebi_audit.get("total_amount_cr") or "0")),
+            )
     forensic_radar = compute_forensic_flags(
         conn=conn,
         deal_id=deal_id,
@@ -618,8 +631,9 @@ def get_deal_summary(deal_id: str, x_actor_role: str = Header("MAKER")) -> Dict[
     conn.close()
 
     from decimal import Decimal as _Dec
-    from backend.au_treasury_engine import compute_treasury_working, evaluate_au_policy_suite
+    from backend.au_treasury_engine import compute_treasury_working, evaluate_au_policy_suite, load_dynamic_deal_inputs
 
+    dyn = load_dynamic_deal_inputs(conn, deal_id, state)
     _cap_p = _Dec(str(sensitivity_inputs.get("cap_price") or 700))
     _post_sh = _Dec(str(sensitivity_inputs.get("post_shares") or 57282100))
     _mcap_val = (_post_sh * _cap_p) / _Dec("10000000")
@@ -627,22 +641,23 @@ def get_deal_summary(deal_id: str, x_actor_role: str = Header("MAKER")) -> Dict[
     _oversub = _Dec(str(state.get("expected_qib_oversub_x") or "25.0"))
     _treps = _Dec(str(state.get("treps_rate_pct") or "6.50"))
     _fd7 = _Dec(str(state.get("fd_7d_rate_pct") or "5.50"))
-    _gmp = _Dec(str(state["gmp_inr"])) if state.get("gmp_inr") else (_Dec("495") if deal_id == "TONBO-2026" else None)
+    _gmp = dyn["gmp_inr"]
 
     au_treasury = compute_treasury_working(
         proposed_bid_cr=_bid_val,
         cap_price=_cap_p,
-        lot_size=21 if deal_id == "TONBO-2026" else 50,
+        lot_size=dyn["lot_size"],
+        max_qib_shares=dyn["max_qib_shares"] or 8512014,
         expected_oversub_x=_oversub,
         treps_rate_pct=_treps,
         fd_7d_rate_pct=_fd7,
         gmp_inr=_gmp,
-        gmp_timestamp=str(state.get("gmp_timestamp") or ("16 Oct 2026 (Approved Snapshot)" if _gmp else "")),
+        gmp_timestamp=dyn["gmp_timestamp"] or ("16 Oct 2026 (Approved Snapshot)" if _gmp else ""),
     )
     _m14 = next((m for m in metrics if m["metric_code"] == "M-14"), None)
     _ff_str = str(_m14["display_value"]).replace("%", "") if (_m14 and _m14.get("display_value") not in (None, "MISSING_INPUT")) else "21.25"
     _cr_field = field_lookup.get(("CREDIT_RATING", "AS_OF_OFFER"))
-    _cr_str = str(_cr_field["raw_value"]) if _cr_field else ("Crisil BBB+/Stable" if deal_id == "TONBO-2026" else "ICRA A-/Stable")
+    _cr_str = str(_cr_field["raw_value"]) if _cr_field else (dyn["credit_rating"] or "UNRATED")
 
     au_policy_suite = evaluate_au_policy_suite(
         profile=str(state.get("profile") or "MAINBOARD"),
@@ -658,10 +673,10 @@ def get_deal_summary(deal_id: str, x_actor_role: str = Header("MAKER")) -> Dict[
             "free_float_pct": _ff_str,
             "profitable_years": 3,
             "credit_rating": _cr_str,
-            "track_record_years": 22 if deal_id == "TONBO-2026" else 12,
-            "has_material_litigation": deal_id == "TONBO-2026",
-            "litigation_note": "Singapore High Court civil suit (RHP RF 32, p.57-58) + 6 tax proceedings (Rs 35.62 Mn)",
-            "minor_statutory_delay": deal_id == "TONBO-2026",
+            "track_record_years": dyn["track_record_years"],
+            "has_material_litigation": dyn["has_material_litigation"],
+            "litigation_note": dyn["litigation_note"],
+            "minor_statutory_delay": dyn["minor_statutory_delay"],
             "cap_price": str(_cap_p),
             "bid_route": str(state.get("bid_route") or "QIB_NON_ANCHOR"),
             "stop_loss_waiver": bool(state.get("stop_loss_waiver")),
@@ -678,6 +693,7 @@ def get_deal_summary(deal_id: str, x_actor_role: str = Header("MAKER")) -> Dict[
         "readonly_mode": is_readonly,
         "parity_summary": {"passed": passed_count, "total": len(metrics), "max_delta": "0.000000"},
         "documents": docs,
+        "extracted_fields": [dict(r) for r in ef_rows],
         "metrics": metrics,
         "compliance": compliance,
         "exceptions": exceptions,

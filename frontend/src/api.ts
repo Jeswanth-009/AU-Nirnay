@@ -257,6 +257,7 @@ export interface DealSummary {
   readonly_mode?: boolean;
   parity_summary: { passed: number; total: number; max_delta: string };
   documents: any[];
+  extracted_fields?: any[];
   metrics: MetricItem[];
   compliance: any[];
   exceptions: any[];
@@ -423,12 +424,14 @@ export async function uploadDocument(
   confidentiality: string,
   retrievalTs: string,
   actorId: string,
-  actorRole: ActorRole = "MAKER"
+  actorRole: ActorRole = "MAKER",
+  sourceOwner = "Issuer / BRLM"
 ): Promise<any> {
   const fd = new FormData();
   fd.append("file", file);
   fd.append("doc_type", docType);
   fd.append("confidentiality", confidentiality);
+  fd.append("source_owner", sourceOwner);
   if (retrievalTs) fd.append("retrieval_ts", retrievalTs);
   const res = await fetch(`${API_BASE}/api/v1/deals/${dealId}/ingest`, {
     method: "POST",

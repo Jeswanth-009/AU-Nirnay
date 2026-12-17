@@ -1206,7 +1206,7 @@ export default function App() {
                     onClick={async () => {
                       if (!uploadFile) return;
                       try {
-                        const res = await uploadDocument(dealId, uploadFile, uploadType, uploadConf, uploadTs, actorId, role);
+                        const res = await uploadDocument(dealId, uploadFile, uploadType, uploadConf, uploadTs, actorId, role, uploadOwner);
                         showToast("ok", `Ingested ${res.file_name} (${uploadOwner}) as ${res.detected_type} (${res.extracted_count} fields).`);
                         setUploadFile(null);
                         await reload();
@@ -1325,9 +1325,10 @@ export default function App() {
                       <th className="text-left px-4 py-2.5">File Name</th>
                       <th className="text-left px-4 py-2.5">Type</th>
                       <th className="text-left px-4 py-2.5">Filing Date</th>
+                      <th className="text-left px-4 py-2.5">Source Owner</th>
                       <th className="text-left px-4 py-2.5">Primary</th>
                       <th className="text-left px-4 py-2.5">Confidentiality</th>
-                      <th className="text-left px-4 py-2.5">Freshness</th>
+                      <th className="text-left px-4 py-2.5">Retrieval UTC / Freshness</th>
                       <th className="text-left px-4 py-2.5">SHA-256</th>
                     </tr>
                   </thead>
@@ -1338,9 +1339,15 @@ export default function App() {
                         <td className={`px-4 py-2.5 font-sans ${d.redacted ? "text-rose-400 italic" : "text-white"}`}>{d.file_name}</td>
                         <td className="px-4 py-2.5"><span className="px-2 py-0.5 rounded-md bg-[#42265E] text-white">{d.detected_type}</span></td>
                         <td className="px-4 py-2.5 text-zinc-300">{d.filing_date}</td>
+                        <td className="px-4 py-2.5 text-zinc-300 font-sans">{d.source_owner || "Issuer / BRLM"}</td>
                         <td className="px-4 py-2.5">{d.primary_evidence_allowed ? <span className="text-emerald-400">YES</span> : <span className="text-rose-400">REF ONLY</span>}</td>
                         <td className="px-4 py-2.5 text-zinc-400">{d.confidentiality}</td>
-                        <td className="px-4 py-2.5">{d.stale_24h ? <span className="text-rose-400 font-bold">STALE</span> : <span className="text-emerald-400">FRESH</span>}</td>
+                        <td className="px-4 py-2.5">
+                          <div className="flex items-center gap-1.5">
+                            {d.stale_24h ? <span className="text-rose-400 font-bold">STALE</span> : <span className="text-emerald-400">FRESH</span>}
+                            <span className="text-[10px] text-zinc-500">{String(d.retrieval_ts || "").slice(0, 16)}</span>
+                          </div>
+                        </td>
                         <td className="px-4 py-2.5 text-zinc-500">{String(d.sha256_checksum || "").slice(0, 12)}…</td>
                       </tr>
                     ))}

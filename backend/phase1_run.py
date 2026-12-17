@@ -1434,6 +1434,144 @@ def ingest_single_document(
     if doc is not None:
         doc.close()
 
+    # Phase 2: Wire organizer_parsers & UC2 Data Dictionary / Forensic RHP extractors
+    from backend.organizer_parsers import (
+        detect_rhp_vs_crisil_conflicts,
+        extract_rhp_forensic_and_dictionary_fields,
+        parse_cme_pptx,
+        parse_nse_issue_info,
+        parse_postanchor_parameters,
+        parse_price_band_ad as org_parse_price_band_ad,
+        parse_public_portal_snapshot,
+        parse_rating_rationale as org_parse_rating_rationale,
+    )
+
+    conn.execute("UPDATE documents SET source_owner=? WHERE doc_id=?", (source_owner, doc_id))
+
+    extra_fields: Dict[str, Dict[str, Any]] = {}
+    low_name = pdf_path.name.lower()
+
+    if dtype == "RHP" and pdf_path.suffix.lower() == ".pdf" and primary_evidence_allowed:
+        extra_fields.update(extract_rhp_forensic_and_dictionary_fields(pdf_path))
+
+    elif dtype == "NSE_ISSUE_INFO" or "issue information" in low_name:
+        parsed = parse_nse_issue_info(pdf_path)
+        extra_fields.update(parsed["fields"])
+        if parsed.get("retrieval_timestamp"):
+            conn.execute("UPDATE documents SET retrieval_ts=? WHERE doc_id=?", (parsed["retrieval_timestamp"], doc_id))
+
+    elif dtype == "NSE_POSTANCHOR_PARAMS" or "postanchor" in low_name:
+        extra_fields.update(parse_postanchor_parameters(pdf_path)["fields"])
+
+    elif dtype == "PRICE_BAND_AD" or "price band" in low_name:
+        pb = org_parse_price_band_ad(pdf_path, crops_dir=CROPS_DIR)
+        extra_fields.update(pb["fields"])
+
+    elif dtype == "CME_SUMMARY" and pdf_path.suffix.lower() == ".pptx":
+        cme = parse_cme_pptx(pdf_path)
+        extra_fields.update(cme["fields"])
+        if "CME_EXISTING_EXPOSURE_CR" in cme["fields"]:
+            conn.execute(
+                "UPDATE deal_state SET existing_cme_sep_cr=? WHERE deal_id=?",
+                (cme["fields"]["CME_EXISTING_EXPOSURE_CR"]["value"], deal_id),
+            )
+
+    elif dtype == "RATING_RATIONALE" or "rating rationale" in low_name:
+        rr = org_parse_rating_rationale(pdf_path)
+        extra_fields.update(rr["fields"])
+        rev_row = conn.execute(
+            "SELECT raw_value, unit FROM extracted_fields WHERE deal_id=? AND field_name='REVENUE_FROM_OPS' AND period='FY26' ORDER BY confidence DESC LIMIT 1",
+            (deal_id,),
+        ).fetchone()
+        pat_row = conn.execute(
+            "SELECT raw_value, unit FROM extracted_fields WHERE deal_id=? AND field_name='RESTATED_PAT' AND period='FY26' ORDER BY confidence DESC LIMIT 1",
+            (deal_id,),
+        ).fetchone()
+        if rev_row and pat_row:
+            def _as_cr(val: Any, unit: str) -> Decimal:
+                d = Decimal(str(val).replace(",", ""))
+                u = str(unit).upper()
+                if "LAKH" in u:
+                    return d / Decimal("100")
+                if "MN" in u or "MILLION" in u:
+                    return d / Decimal("10")
+                return d
+            conflicts = detect_rhp_vs_crisil_conflicts(
+                _as_cr(rev_row["raw_value"], rev_row["unit"]),
+                _as_cr(pat_row["raw_value"], pat_row["unit"]),
+                rr,
+            )
+            for idx, cf in enumerate(conflicts, start=1):
+                ex_id = f"EX-CRISIL-{deal_id}-{cf['field_name']}-{idx}"
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO exceptions (
+                        exception_id, deal_id, version, category, severity,
+                        detected_condition, competing_values_json, adjudication_status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'OPEN')
+                    """,
+                    (
+                        ex_id,
+                        deal_id,
+                        version,
+                        cf["category"],
+                        cf["severity"],
+                        cf["detected_condition"],
+                        json.dumps(cf["competing_values"]),
+                    ),
+                )
+
+    elif dtype == "PUBLIC_SNAPSHOT":
+        snap = parse_public_portal_snapshot(pdf_path, retrieval_ts=retrieval_ts or "")
+        extra_fields.update(snap["fields"])
+        if snap.get("stale_24h"):
+            conn.execute("UPDATE documents SET stale_24h=1 WHERE doc_id=?", (doc_id,))
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO exceptions (
+                    exception_id, deal_id, version, category, severity,
+                    detected_condition, competing_values_json, adjudication_status
+                ) VALUES (?, ?, ?, 'STALE_MARKET_DATA', 'MEDIUM', ?, '[]', 'OPEN')
+                """,
+                (
+                    f"EX-STALE-{doc_id}",
+                    deal_id,
+                    version,
+                    f"Public snapshot {pdf_path.name} is stale (>24h) or missing retrieval timestamp ({snap['retrieval_timestamp']}).",
+                ),
+            )
+        if "GMP_INR" in snap["fields"]:
+            conn.execute(
+                "UPDATE deal_state SET gmp_inr=?, gmp_source=?, gmp_timestamp=? WHERE deal_id=?",
+                (snap["fields"]["GMP_INR"]["value"], snap["source_owner"], snap["retrieval_timestamp"], deal_id),
+            )
+
+    for fname, meta in extra_fields.items():
+        fid = f"EF-{doc_id}-{fname}"
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO extracted_fields (
+                field_id, deal_id, version, source_doc_id, field_name,
+                raw_value, unit, period, period_date, basis,
+                printed_page, pdf_page, confidence, validation_status, criticality
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'OFFER', '', 'CONSOLIDATED', ?, ?, 0.98, 'VERIFIED', ?)
+            """,
+            (
+                fid,
+                deal_id,
+                version,
+                doc_id,
+                fname,
+                str(meta["value"]),
+                str(meta.get("unit", "TEXT")),
+                str(meta.get("page", 1)),
+                int(meta.get("page", 1)),
+                str(meta.get("criticality", "NON-CRITICAL")),
+            ),
+        )
+        extracted_count += 1
+    conn.commit()
+
     return {
         "doc_id": doc_id,
         "file_name": pdf_path.name,
