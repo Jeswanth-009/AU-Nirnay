@@ -27,7 +27,6 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
-  Sliders,
   Sparkles,
   Upload,
   X,
@@ -122,11 +121,6 @@ export default function App() {
   const [newAsOf, setNewAsOf] = useState("2026-12-15");
   const [newProfile, setNewProfile] = useState<"MAINBOARD" | "SME">("MAINBOARD");
 
-  const [bidCr, setBidCr] = useState("25.00");
-  const [bidPrice, setBidPrice] = useState("");
-  const [bidRoute, setBidRoute] = useState<"QIB_NON_ANCHOR" | "ANCHOR">("QIB_NON_ANCHOR");
-  const [slWaiver, setSlWaiver] = useState(false);
-
   // Screen 3: OCR Zoom Studio state
   const [ocrZoom, setOcrZoom] = useState<number>(1);
   const [ocrValues, setOcrValues] = useState<Record<string, string>>({});
@@ -165,10 +159,6 @@ export default function App() {
       setSummary(data);
       if (data.app_mode === "SANDBOX") setShowTour(true);
       setDeals(list);
-      setBidCr(data.deal.proposed_bid_cr || "25.00");
-      setBidPrice(data.deal.bid_price || "");
-      setBidRoute(data.deal.bid_route === "ANCHOR" ? "ANCHOR" : "QIB_NON_ANCHOR");
-      setSlWaiver(Boolean(data.deal.stop_loss_waiver));
       setDiffToVer(data.deal.current_version);
       if (data.versions && data.versions.length >= 2) {
         setDiffFromVer(data.versions[data.versions.length - 1].version);
@@ -428,12 +418,9 @@ export default function App() {
   const approvedSections = icSections.filter((s) => s.reviewer_status === "APPROVED").length;
   const versionList = summary.versions || [];
 
-  // Live Bid Simulator capacity gauges
-  const simBidNum = Math.max(0, parseFloat(bidCr) || 0);
-  const mcapNum = parseFloat(String(summary.metrics.find((m) => m.metric_code === "M-01")?.display_value || "0").replace(/,/g, "")) || 0;
-  const cap1Pct = mcapNum > 0 ? mcapNum * 0.01 : 0;
-  const pct1Util = cap1Pct > 0 ? Math.min(100, (simBidNum / cap1Pct) * 100) : 0;
-  const pct50CrUtil = Math.min(100, (simBidNum / 50.0) * 100);
+  const effectivePolicyStatus =
+    summary.au_policy_suite?.overall_status || summary.deal.overall_policy_status;
+  const policyRuleCount = summary.au_policy_suite?.rules.length ?? summary.compliance.length;
 
   // 7-Stage UC2 MVP Journey status
   const mvpStages: Array<{ num: number; label: string; done: boolean; screen: ScreenId }> = [
@@ -627,7 +614,7 @@ export default function App() {
           ))}
         </div>
         <span className="hidden xl:inline text-zinc-500 shrink-0">
-          {summary.deal.overall_policy_status} · {summary.parity_summary.passed}/{summary.parity_summary.total} Parity
+          {effectivePolicyStatus} · {summary.parity_summary.passed}/{summary.parity_summary.total} Parity
         </span>
       </div>
 
@@ -1117,7 +1104,7 @@ export default function App() {
           {/* SCREEN 2: DRAG-AND-DROP DATA ROOM & LIVE BID SIMULATOR */}
           {screen === 2 && (
             <div className="p-6 max-w-7xl mx-auto w-full space-y-5">
-              <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
                 {/* Drag-and-Drop Ingestion Studio */}
                 <div className="au-card rounded-2xl p-5 space-y-3">
                   <div className="flex items-center gap-2 text-sm font-bold text-white">
@@ -1307,87 +1294,24 @@ export default function App() {
                     {pipelineRunning ? "Compiling..." : `Run Full Pipeline (${summary.deal.current_version})`}
                   </button>
                 </div>
-
-                {/* Live Bid & Headroom Gauge Simulator */}
-                <div className="au-card rounded-2xl p-5 flex flex-col justify-between space-y-3">
-                  <div className="space-y-3">
-                    <div className="flex items-center gap-2 text-sm font-bold text-white">
-                      <Sliders className="w-4 h-4 text-[#EC691F]" /> Live Bid &amp; Limit Headroom Simulator
-                    </div>
-                    <div className="grid grid-cols-2 gap-2 text-xs">
-                      <div>
-                        <label className="block text-[10px] mb-1 text-zinc-400">Proposed Bid (₹ Cr)</label>
-                        <input disabled={isReadOnly} type="number" step="0.5" value={bidCr} onChange={(e) => setBidCr(e.target.value)} className={`w-full px-2.5 py-1.5 rounded-lg font-mono ${inputDark}`} />
-                      </div>
-                      <div>
-                        <label className="block text-[10px] mb-1 text-zinc-400">Bid Price (blank=Cap)</label>
-                        <input disabled={isReadOnly} type="number" value={bidPrice} onChange={(e) => setBidPrice(e.target.value)} placeholder="Cap price" className={`w-full px-2.5 py-1.5 rounded-lg font-mono ${inputDark}`} />
-                      </div>
-                    </div>
-
-                    {/* Live Limit Utilization Bars */}
-                    <div className="p-2.5 rounded-xl bg-[#16161F] border border-white/[0.08] space-y-2 text-[10.5px] font-mono">
-                      <div>
-                        <div className="flex justify-between text-zinc-300 mb-0.5">
-                          <span>Bank &lt;1% Equity Cap</span>
-                          <span>₹{simBidNum.toFixed(1)} / ₹{cap1Pct.toFixed(2)} Cr</span>
-                        </div>
-                        <div className="w-full h-1.5 rounded-full bg-[#09090D] overflow-hidden">
-                          <div
-                            className={`h-full rounded-full transition-all ${pct1Util > 95 ? "bg-rose-500" : pct1Util > 75 ? "bg-amber-400" : "bg-emerald-400"}`}
-                            style={{ width: `${pct1Util}%` }}
-                          />
-                        </div>
-                      </div>
-                      <div>
-                        <div className="flex justify-between text-zinc-300 mb-0.5">
-                          <span>₹50 Cr Industry/Group Cap</span>
-                          <span>₹{simBidNum.toFixed(1)} / ₹50.00 Cr</span>
-                        </div>
-                        <div className="w-full h-1.5 rounded-full bg-[#09090D] overflow-hidden">
-                          <div
-                            className={`h-full rounded-full transition-all ${pct50CrUtil > 100 ? "bg-rose-500" : pct50CrUtil > 75 ? "bg-amber-400" : "bg-emerald-400"}`}
-                            style={{ width: `${pct50CrUtil}%` }}
-                          />
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="text-xs">
-                      <select disabled={isReadOnly} value={bidRoute} onChange={(e) => setBidRoute(e.target.value as "QIB_NON_ANCHOR" | "ANCHOR")} className={`w-full px-2.5 py-1.5 rounded-lg font-mono ${inputDark}`}>
-                        <option value="QIB_NON_ANCHOR" className="bg-[#111117]">QIB Non-Anchor (No Lock-In)</option>
-                        <option value="ANCHOR" className="bg-[#111117]">Anchor Investor (30d/90d Lock-In)</option>
-                      </select>
-                    </div>
-                    <label className="flex items-center gap-2 text-xs text-zinc-300">
-                      <input disabled={isReadOnly} type="checkbox" checked={slWaiver} onChange={(e) => setSlWaiver(e.target.checked)} />
-                      IC Stop-Loss Waiver logged (for Anchor route)
-                    </label>
-                  </div>
-                  <button
-                    disabled={isReadOnly}
-                    onClick={async () => {
-                      try {
-                        const res = await postJson(
-                          `/api/v1/deals/${dealId}/simulate-bid`,
-                          { proposed_bid_cr: parseFloat(bidCr) || 25, bid_price: bidPrice ? parseFloat(bidPrice) : null, bid_route: bidRoute, stop_loss_waiver: slWaiver },
-                          actorId,
-                          role
-                        );
-                        showToast("ok", `Simulated ₹${bidCr} Cr (${bidRoute}) → Policy: ${res.overall_policy}`);
-                        await reload();
-                      } catch (e: any) {
-                        showToast("err", e.message);
-                      }
-                    }}
-                    className="w-full py-2 rounded-xl bg-[#42265E] hover:bg-[#57327A] border border-white/15 disabled:opacity-40 text-white font-bold text-xs"
-                  >
-                    Simulate Bid &amp; Re-Evaluate Limits
-                  </button>
-                </div>
               </div>
 
-              <AuTreasuryPanel treasury={summary.au_treasury} />
+              <AuTreasuryPanel
+                dealId={dealId}
+                actorId={actorId}
+                role={role}
+                isReadOnly={isReadOnly}
+                initialBidRoute={summary.deal.bid_route}
+                initialStopLossWaiver={Boolean(summary.deal.stop_loss_waiver)}
+                capPrice={summary.sensitivity_inputs?.cap_price || 700}
+                treasury={summary.au_treasury}
+                policySuite={summary.au_policy_suite}
+                onSimulated={async (msg) => {
+                  showToast("ok", msg);
+                  await reload();
+                }}
+                onError={(msg) => showToast("err", msg)}
+              />
 
               <div className="au-card rounded-2xl overflow-hidden">
                 <div className="px-5 py-3 border-b border-white/[0.08] flex items-center justify-between">
@@ -1526,7 +1450,7 @@ export default function App() {
               <div className="flex flex-wrap items-center gap-2 border-b border-white/10 pb-3">
                 {(
                   [
-                    { id: "POLICY", label: "Policy & RBI 2025 CME Matrix", count: summary.compliance.length },
+                    { id: "POLICY", label: "Policy & RBI 2025 CME Matrix", count: policyRuleCount },
                     { id: "CONFLICTS", label: "Conflict Arbitrator", count: summary.exceptions.length },
                     { id: "FOUR_EYES", label: "4-Eyes Dual-Key Vault & Diff", count: versionList.length },
                     { id: "AUDIT", label: "SHA-256 Audit Ledger", count: summary.audit_chain.total },
@@ -1550,78 +1474,20 @@ export default function App() {
               </div>
 
               {s4Tab === "POLICY" && (
-                <>
-                  <div className="au-card rounded-2xl overflow-hidden">
-                  <div className="px-5 py-3 border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-bold uppercase tracking-wider text-white flex items-center gap-2">
-                      <ShieldCheck className="w-4 h-4 text-emerald-400" /> Policy-as-Code &amp; RBI 2025 CME Matrix ({dealProfile})
-                    </span>
-                    <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
-                      <span className="text-zinc-400">Bid ₹{summary.deal.proposed_bid_cr || "25.00"} Cr · {summary.deal.bid_route || "QIB_NON_ANCHOR"}</span>
-                      <div className="flex items-center gap-1 text-[10.5px]">
-                        {(
-                          [
-                            { id: "AU_SFB", label: "AU SFB" },
-                            { id: "AU_UNIVERSAL_TRANSITION", label: "Universal Bank Transition" },
-                          ] as const
-                        ).map((bm) => {
-                          const activeBm = (summary.deal.bank_mode || "AU_SFB") === bm.id;
-                          return (
-                            <button
-                              key={bm.id}
-                              disabled={isReadOnly}
-                              onClick={async () => {
-                                if (activeBm) return;
-                                try {
-                                  await postJson(`/api/v1/deals/${dealId}/bank-mode`, { bank_mode: bm.id }, actorId, role);
-                                  showToast("ok", `Switched RBI CME mode to ${bm.label}`);
-                                  await reload();
-                                } catch (e: any) {
-                                  showToast("err", e.message);
-                                }
-                              }}
-                              className={`px-2.5 py-1 rounded-lg border disabled:opacity-50 ${
-                                activeBm ? "bg-[#EC691F] border-[#EC691F] text-white font-bold" : `${subDark} text-zinc-300`
-                              }`}
-                            >
-                              {bm.label}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  </div>
-                  <table className="w-full text-xs">
-                    <thead className="font-mono text-[11px] bg-[#16161F] text-zinc-400">
-                      <tr>
-                        <th className="text-left px-4 py-2.5">Rule</th>
-                        <th className="text-left px-4 py-2.5">Clause</th>
-                        <th className="text-left px-4 py-2.5">Threshold</th>
-                        <th className="text-right px-4 py-2.5">Actual</th>
-                        <th className="text-right px-4 py-2.5">Headroom</th>
-                        <th className="text-right px-4 py-2.5">Status</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-white/[0.06] font-mono">
-                      {summary.compliance.map((c) => (
-                        <tr key={c.test_id} className="hover:bg-[#181822]/70">
-                          <td className="px-4 py-2.5 font-sans font-semibold text-white">{c.rule_name}</td>
-                          <td className="px-4 py-2.5 text-zinc-400">{c.policy_clause}</td>
-                          <td className="px-4 py-2.5 text-zinc-300">{c.threshold_expr}</td>
-                          <td className={`px-4 py-2.5 text-right ${String(c.actual_value).includes("REDACTED") ? "text-[#FDBA8C] italic" : "text-white"}`}>{c.actual_value}</td>
-                          <td className="px-4 py-2.5 text-right text-zinc-300">{c.headroom_value}</td>
-                          <td className="px-4 py-2.5 text-right">
-                            <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${String(c.status).startsWith("PASS") ? "bg-emerald-500/20 text-emerald-300" : c.status === "FAIL" || c.status === "BLOCKED" ? "bg-rose-500/20 text-rose-300" : "bg-amber-500/20 text-amber-300"}`}>
-                              {c.status}
-                            </span>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                  </div>
-                  <AuPolicyMatrixPanel suite={summary.au_policy_suite} />
-                </>
+                <AuPolicyMatrixPanel
+                  dealId={dealId}
+                  actorId={actorId}
+                  role={role}
+                  isReadOnly={isReadOnly}
+                  bidCr={summary.au_treasury?.application_bid_cr || summary.deal.proposed_bid_cr}
+                  bidRoute={summary.deal.bid_route}
+                  suite={summary.au_policy_suite}
+                  onBankModeChanged={async (label) => {
+                    showToast("ok", `Switched RBI CME mode to ${label}`);
+                    await reload();
+                  }}
+                  onError={(msg) => showToast("err", msg)}
+                />
               )}
 
               {s4Tab === "CONFLICTS" && (

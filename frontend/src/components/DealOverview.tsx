@@ -98,6 +98,8 @@ export const DealOverview: React.FC<DealOverviewProps> = ({
   );
 
   const peerBench = summary.forensic_radar?.peer_benchmark;
+  const effectivePolicyStatus =
+    summary.au_policy_suite?.overall_status || summary.deal.overall_policy_status;
 
   // Chart 2 data (P/E vs RoNW)
   const peerChartData = useMemo(() => {
@@ -379,17 +381,21 @@ export const DealOverview: React.FC<DealOverviewProps> = ({
             <ExternalLink className="w-3 h-3 opacity-50" />
           </div>
           <div className="flex items-center gap-2">
-            {summary.deal.overall_policy_status === "PASS" ? (
+            {effectivePolicyStatus === "PASS" ? (
               <ShieldCheck className="w-6 h-6 text-emerald-400" />
             ) : (
-              <ShieldAlert className="w-6 h-6 text-rose-400" />
+              <ShieldAlert className={`w-6 h-6 ${effectivePolicyStatus === "FAIL" ? "text-rose-400" : "text-amber-400"}`} />
             )}
             <span
               className={`text-xl font-extrabold font-mono ${
-                summary.deal.overall_policy_status === "PASS" ? "text-emerald-400" : "text-rose-400"
+                effectivePolicyStatus === "PASS"
+                  ? "text-emerald-400"
+                  : effectivePolicyStatus === "FAIL"
+                  ? "text-rose-400"
+                  : "text-amber-300"
               }`}
             >
-              {summary.deal.overall_policy_status}
+              {effectivePolicyStatus}
             </span>
           </div>
           <div className="text-[11px] text-zinc-400">

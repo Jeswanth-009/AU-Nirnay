@@ -350,12 +350,21 @@ export interface AuCapitalGauges {
 export interface AuPolicySuite {
   policy_version: string;
   profile: string;
+  bank_mode?: string;
   rules: AuPolicyRule[];
   overall_status: string;
   pass_count: number;
   fail_count: number;
   manual_count: number;
   capital_gauges: AuCapitalGauges;
+  governance: {
+    mainboard_committee: string[];
+    sme_committee: string[];
+    final_approving_authority: string;
+    deviation_authority: string;
+    post_investment_surveillance: string;
+    mtm_valuation_policy: string;
+  };
 }
 
 export async function fetchDeals(): Promise<DealListItem[]> {

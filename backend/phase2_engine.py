@@ -389,6 +389,12 @@ def run_phase2(
     cogs_26: Optional[Decimal] = (mat_26 or Decimal("0")) + (inv_chg_26 or Decimal("0"))
     nwc_26: Optional[Decimal] = (inv_26 or Decimal("0")) + (tr_26 or Decimal("0")) - (tp_26 or Decimal("0"))
 
+    emp_sh_rec = live.get(("EMPLOYEE_SHARES", "AS_OF_OFFER")) or live.get(("EMPLOYEE_SHARES", "STATIC"))
+    emp_disc_rec = live.get(("EMPLOYEE_DISCOUNT", "AS_OF_OFFER")) or live.get(("EMPLOYEE_DISCOUNT", "STATIC"))
+    emp_shares_val = int(Decimal(str(emp_sh_rec["raw_value"]).replace(",", ""))) if emp_sh_rec else (14000 if deal_id == "TONBO-2026" else 0)
+    emp_disc_val = Decimal(str(emp_disc_rec["raw_value"]).replace(",", "")) if emp_disc_rec else (Decimal("65") if deal_id == "TONBO-2026" else Decimal("0"))
+    emp_disc_cr = (Decimal(emp_shares_val) * emp_disc_val) / Decimal("10000000")
+
     crit_miss = [m[0] for m in missing_log if m[1] == "BLOCKER"]
     warn_miss = [m[0] for m in missing_log if m[1] != "BLOCKER"]
     if verbose:
@@ -402,6 +408,7 @@ def run_phase2(
         ("OFS_SHARES", "Total Offer Shares (OFS + Fresh)", offer_total_shares, "OFFER_BASIS", ofs_sh_dt, "SHARES", ofs_sh_cit),
         ("CAP_PRICE", "Upper Price Band / Anchor Price", cap_price, "OFFER_BASIS", cap_p_dt, "INR", cap_p_cit),
         ("FLOOR_PRICE", "Lower Price Band (Floor)", floor_price, "OFFER_BASIS", floor_p_dt, "INR", floor_p_cit),
+        ("EMP_DISC_CR", "Employee Discount Adj (Cr)", emp_disc_cr, "OFFER_BASIS", "2026-10-12", "INR_Cr", f"{emp_shares_val:,} sh @ Rs {emp_disc_val:.0f}"),
         ("REV_FY26", "Revenue from Operations (FY26)", rev_26, rev_26_b, rev_26_dt, "INR_Cr", rev_26_cit),
         ("REV_FY25", "Revenue from Operations (FY25)", rev_25, rev_25_b, rev_25_dt, "INR_Cr", rev_25_cit),
         ("REV_FY24", "Revenue from Operations (FY24)", rev_24, rev_24_b, rev_24_dt, "INR_Cr", rev_24_cit),
@@ -439,7 +446,7 @@ def run_phase2(
 
     # Python Decimal calculations (M-01..M-21)
     mcap_cr: Any = (post_shares * cap_price) / Decimal("10000000") if (post_shares and cap_price) else "MISSING_INPUT"
-    ofs_cr: Any = (offer_total_shares * cap_price) / Decimal("10000000") if (offer_total_shares and cap_price) else "MISSING_INPUT"
+    ofs_cr: Any = ((offer_total_shares * cap_price) / Decimal("10000000")) - emp_disc_cr if (offer_total_shares and cap_price) else "MISSING_INPUT"
     rev_yoy: Any = (rev_26 - rev_25) / rev_25 if (rev_26 is not None and rev_25) else "MISSING_INPUT"
     de_26: Any = debt_26 / eq_26 if (debt_26 is not None and eq_26) else "MISSING_INPUT"
     ebitda_m: Any = ebitda_26 / rev_26 if (ebitda_26 is not None and rev_26) else "MISSING_INPUT"
@@ -477,7 +484,7 @@ def run_phase2(
 
     clean_metrics = [
         ("M-01", f"Post-Issue Market Cap @ {cap_lbl} (Cr)", mcap_cr, safe_xl([c("POST_SHARES"), c("CAP_PRICE")], f"{c('POST_SHARES')}*{c('CAP_PRICE')}/10000000"), "#,##0.00", f"Unrounded ({post_sh_cit})", _st(mcap_cr)),
-        ("M-02", "Issue Size (Cr)", ofs_cr, safe_xl([c("OFS_SHARES"), c("CAP_PRICE")], f"{c('OFS_SHARES')}*{c('CAP_PRICE')}/10000000"), "#,##0.00", f"{offer_tag} ({ofs_sh_cit})", _st(ofs_cr)),
+        ("M-02", "Issue Size (Cr)", ofs_cr, safe_xl([c("OFS_SHARES"), c("CAP_PRICE")], f"{c('OFS_SHARES')}*{c('CAP_PRICE')}/10000000-{c('EMP_DISC_CR')}"), "#,##0.00", f"{offer_tag} ({ofs_sh_cit})", _st(ofs_cr)),
         ("M-03", "FY25-26 Consolidated Rev YoY", rev_yoy, safe_xl([c("REV_FY26"), c("REV_FY25")], f"({c('REV_FY26')}-{c('REV_FY25')})/{c('REV_FY25')}"), "0.00%", "Comparable Consolidated YoY", _st(rev_yoy)),
         ("M-04", "FY26 Debt/Equity (31-Mar, excl lease)", de_26, safe_xl([c("DEBT_FY26"), c("EQUITY_FY26")], f"{c('DEBT_FY26')}/{c('EQUITY_FY26')}"), "0.00\"x\"", f"31-Mar matched ({debt_26_cit})", _st(de_26)),
         ("M-05", "FY26 EBITDA Margin (on Rev)", ebitda_m, safe_xl([c("EBITDA_FY26"), c("REV_FY26")], f"{c('EBITDA_FY26')}/{c('REV_FY26')}"), "0.00%", "Operating EBITDA / Revenue", _st(ebitda_m)),
@@ -732,8 +739,8 @@ def run_phase2(
         fresh_shares=int(fresh_shares or 0),
         cap_price=cap_price if isinstance(cap_price, Decimal) else Decimal("700"),
         floor_price=floor_price if isinstance(floor_price, Decimal) else Decimal("665"),
-        employee_shares=14000 if deal_id == "TONBO-2026" else 0,
-        employee_discount=Decimal("65") if deal_id == "TONBO-2026" else Decimal("0"),
+        employee_shares=emp_shares_val,
+        employee_discount=emp_disc_val,
     )
     _treas = compute_treasury_working(
         proposed_bid_cr=Decimal(str(deal.get("proposed_bid_cr") or "595.00")),
