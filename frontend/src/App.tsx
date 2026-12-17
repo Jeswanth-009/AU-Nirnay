@@ -200,14 +200,14 @@ export default function App() {
       if (!cancelled) {
         const sec = Math.floor((Date.now() - startedAt) / 1000);
         setWakeElapsedSec(sec);
-        if (sec >= 75) setWakeTimedOut(true);
+        if (sec >= 95) setWakeTimedOut(true);
       }
     }, 1000);
 
     const pollHealth = async () => {
       let attempt = 0;
       while (!cancelled) {
-        if ((Date.now() - startedAt) / 1000 >= 75) {
+        if ((Date.now() - startedAt) / 1000 >= 95) {
           if (!cancelled) setWakeTimedOut(true);
           break;
         }
@@ -467,6 +467,58 @@ export default function App() {
     ? selectedMetric.lineage_fields.findIndex((f) => f.field_id === activeField?.field_id)
     : -1;
 
+  const jumpToPrintedPage = (pageStr: string) => {
+    if (!summary) return;
+    const num = parseInt(pageStr.replace(/[^0-9]/g, ""), 10);
+    if (Number.isNaN(num) || num <= 0) return;
+    const rhpDoc =
+      summary.documents.find((d) => d.detected_type === "RHP" && d.primary_evidence_allowed) ||
+      summary.documents[0];
+    if (!rhpDoc) return;
+    const match = allExtractedFields.find(
+      (f) => String(f.printed_page) === String(num) || f.pdf_page === num
+    );
+    if (match) {
+      setActiveField(match);
+    } else {
+      setActiveField({
+        field_id: `IC-JUMP-${rhpDoc.doc_id}-${num}`,
+        field_name: "IC_NOTE_CITATION",
+        raw_value: `p.${num}`,
+        unit: rhpDoc.detected_type,
+        period: "IC_NOTE_REF",
+        period_date: summary.deal.as_of_date,
+        basis: "VERIFIED_CITATION",
+        source_doc_id: rhpDoc.doc_id,
+        file_name: rhpDoc.file_name,
+        detected_type: rhpDoc.detected_type,
+        printed_page: String(num),
+        pdf_page: num,
+        confidence: 1.0,
+        bbox: null,
+      });
+    }
+    setScreen(1);
+  };
+
+  const renderFactWithCitations = (text: string) => {
+    const parts = text.split(/(\[(?:RHP|DRHP|ANCHOR|POLICY|EXT)[^\]]*p\.\s*\d+[^\]]*\]|\bp\.\s*\d+\b)/gi);
+    return parts.map((part, idx) => {
+      const m = part.match(/p\.\s*(\d+)/i);
+      if (!m) return <React.Fragment key={idx}>{part}</React.Fragment>;
+      return (
+        <button
+          key={idx}
+          type="button"
+          onClick={() => jumpToPrintedPage(m[1])}
+          className="mx-0.5 px-1.5 py-0.5 rounded bg-[#EC691F]/18 hover:bg-[#EC691F] border border-[#EC691F]/45 text-[#FDBA8C] hover:text-white font-mono text-[10.5px] font-semibold transition-colors"
+        >
+          {part} ↗
+        </button>
+      );
+    });
+  };
+
   return (
     <div className="min-h-screen flex flex-col au-ambient-bg text-[#F4F4F7]">
       {/* 56px Top Command Bar */}
@@ -493,7 +545,7 @@ export default function App() {
               setDiffResult(null);
               setDealId(e.target.value);
             }}
-            className="px-3 py-1.5 rounded-xl bg-[#16161F] border border-white/15 text-xs font-semibold text-white max-w-[235px] focus:border-[#EC691F] outline-none"
+            className="px-3 py-1.5 rounded-xl bg-[#16161F] border border-white/15 text-xs font-semibold text-white max-w-[190px] xl:max-w-[235px] focus:border-[#EC691F] outline-none"
           >
             {deals.map((d) => (
               <option key={d.deal_id} value={d.deal_id} className="bg-[#111117]">
@@ -514,7 +566,7 @@ export default function App() {
         {/* Center: Ctrl+K Quick Command Trigger */}
         <button
           onClick={() => setPaletteOpen(true)}
-          className="hidden lg:flex items-center justify-between gap-3 w-72 px-3 py-1.5 rounded-xl bg-[#14141D] hover:bg-[#1C1C28] border border-white/10 text-xs text-zinc-400 transition-colors"
+          className="hidden lg:flex items-center justify-between gap-3 w-56 xl:w-72 px-3 py-1.5 rounded-xl bg-[#14141D] hover:bg-[#1C1C28] border border-white/10 text-xs text-zinc-400 transition-colors"
         >
           <span className="flex items-center gap-2 truncate">
             <Search className="w-3.5 h-3.5 text-[#EC691F]" />
@@ -733,6 +785,11 @@ export default function App() {
                 <span className="text-zinc-500">Mode</span>
                 <span className="text-[#FDBA8C] font-semibold">{summary.app_mode}</span>
               </div>
+              {summary.app_mode === "SANDBOX" && (
+                <div className="pt-1.5 border-t border-white/[0.07] text-[9.5px] font-sans text-zinc-400 leading-snug">
+                  Public cloud sandbox resets after 15m idle; restricted Policy/CME/CRISIL files run strictly in Local Bank mode.
+                </div>
+              )}
             </div>
           </div>
         </aside>
@@ -1781,13 +1838,13 @@ export default function App() {
                           {sec.verified_facts.map((vf, idx) => (
                             <div key={`e-${idx}`} className="flex items-start gap-2.5">
                               <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 font-mono text-[10px] font-bold shrink-0">EXT</span>
-                              <span>{vf.replace(/^\[EXT[^\]]*\]\s*/, "")}</span>
+                              <span>{renderFactWithCitations(vf.replace(/^\[EXT[^\]]*\]\s*/, ""))}</span>
                             </div>
                           ))}
                           {sec.calculated_facts.map((cf, idx) => (
                             <div key={`c-${idx}`} className="flex items-start gap-2.5">
                               <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-mono text-[10px] font-bold shrink-0">CALC</span>
-                              <span>{cf.replace(/^\[CALC[^\]]*\]\s*/, "")}</span>
+                              <span>{renderFactWithCitations(cf.replace(/^\[CALC[^\]]*\]\s*/, ""))}</span>
                             </div>
                           ))}
                           {sec.narrative_ai_synth && (

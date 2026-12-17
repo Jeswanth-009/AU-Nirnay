@@ -119,7 +119,7 @@ export const BootLoader: React.FC<BootLoaderProps> = ({
             <span className="flex items-center gap-2 font-semibold text-white">
               <Activity className="w-3.5 h-3.5 text-[#EC691F]" />
               {timedOut
-                ? "Handshake Timeout (>75s)"
+                ? "Handshake Timeout (>95s)"
                 : backendReady
                 ? "Hydrating Deal Workspace..."
                 : "Establishing Backend Connection..."}

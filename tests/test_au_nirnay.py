@@ -596,3 +596,81 @@ def test_tc15_organizer_parsers_and_conflict_engine():
     )
     assert len(conflicts) == 1
     assert conflicts[0]["category"] == "SOURCE_CONFLICT"
+
+
+def test_tc16_adversarial_missing_mandatory_field_fails_closed():
+    """TC-16 (Adversarial): Missing mandatory credit rating & market cap fail closed (no fabrication, no auto-PASS)."""
+    from decimal import Decimal
+    from backend.au_treasury_engine import compute_treasury_working, evaluate_au_policy_suite
+
+    tr = compute_treasury_working(Decimal("100.00"), Decimal("500"), 20, 0, Decimal("10"))
+    res = evaluate_au_policy_suite(
+        profile="MAINBOARD",
+        bank_mode="AU_SFB",
+        deal_inputs={
+            "mcap_cap_cr": "0",
+            "free_float_pct": "15.0",
+            "profitable_years": 3,
+            "credit_rating": "",
+            "track_record_years": 0,
+            "cap_price": "500",
+        },
+        treasury=tr,
+    )
+    assert res["overall_status"] != "PASS"
+    pol01 = next(r for r in res["rules"] if r["rule_id"] == "POL-01")
+    pol02 = next(r for r in res["rules"] if r["rule_id"] == "POL-02")
+    assert pol01["status"] == "MANUAL_REVIEW"
+    assert pol01["actual_value"] == "NOT UPLOADED"
+    assert pol02["status"] == "MANUAL_REVIEW"
+
+
+def test_tc17_adversarial_amended_price_band_recalculates_limits():
+    """TC-17 (Adversarial): Price band amendment (Rs 700 -> Rs 750) deterministically updates Net OFS, Stop-Loss & 80% MAT."""
+    from decimal import Decimal
+    from backend.au_treasury_engine import compute_net_offer_size, compute_treasury_working
+
+    base_offer = compute_net_offer_size(12174046, 0, Decimal("700"), Decimal("665"), 14000, Decimal("65"))
+    amended_offer = compute_net_offer_size(12174046, 0, Decimal("750"), Decimal("710"), 14000, Decimal("65"))
+    assert Decimal(amended_offer["net_cap_cr"]) > Decimal(base_offer["net_cap_cr"])
+    assert amended_offer["net_cap_cr"] == "912.96"
+
+    tr_amended = compute_treasury_working(
+        proposed_bid_cr=Decimal("595.00"),
+        cap_price=Decimal("750"),
+        lot_size=21,
+        max_qib_shares=8512014,
+        expected_oversub_x=Decimal("25"),
+    )
+    assert tr_amended["snapped_shares"] % 21 == 0
+    assert tr_amended["stop_loss_per_share"] == "37.50"
+    assert tr_amended["stop_loss_trigger_price"] == "712.50"
+    assert tr_amended["mat_80pct_trigger_price"] == "720.00"
+
+
+def test_tc18_adversarial_stale_public_snapshot_raises_flag():
+    """TC-18 (Adversarial): Public portal snapshot older than 24h triggers stale_24h=True with non-reliance caveat."""
+    import tempfile
+    from datetime import datetime, timezone
+    from pathlib import Path
+    from backend.organizer_parsers import parse_public_portal_snapshot
+
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "chittorgarh_stale.csv"
+        p.write_text(
+            "Metric,Value\nQIB,31.4x\nNII,12.1x\nRetail,4.8x\nGMP,495\nretrieval_timestamp,2026-10-14T08:00:00Z\n",
+            encoding="utf-8",
+        )
+        as_of = datetime(2026, 10, 17, 10, 0, 0, tzinfo=timezone.utc)
+        parsed = parse_public_portal_snapshot(p, as_of_utc=as_of)
+        assert parsed["stale_24h"] is True
+        assert parsed["fields"]["GMP_INR"]["value"] == "495"
+        assert "NON-RELIANCE CAVEAT" in parsed["non_reliance_caveat"]
+
+        p_fresh = Path(td) / "chittorgarh_fresh.csv"
+        p_fresh.write_text(
+            "Metric,Value\nQIB,40.0x\nGMP,495\nretrieval_timestamp,2026-10-17T06:00:00Z\n",
+            encoding="utf-8",
+        )
+        fresh = parse_public_portal_snapshot(p_fresh, as_of_utc=as_of)
+        assert fresh["stale_24h"] is False
