@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any, Dict, List
 
 from docx import Document
-from docx.oxml import parse_xml
+from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls
 from docx.shared import Inches, Pt, RGBColor
 
@@ -25,6 +25,55 @@ def _style_table_header(row, bg_hex: str = "42265E") -> None:
                 r.bold = True
                 r.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
                 r.font.size = Pt(9)
+
+
+def apply_table_print_hygiene(tbl) -> None:
+    """Prevents awkward mid-row PDF splits and repeats table headers across page breaks."""
+    for idx, row in enumerate(tbl.rows):
+        trPr = row._tr.get_or_add_trPr()
+        trPr.append(OxmlElement("w:cantSplit"))
+        if idx == 0:
+            trPr.append(OxmlElement("w:tblHeader"))
+
+
+def add_executive_summary_grid(
+    doc: Document,
+    issuer_name: str,
+    symbol: str,
+    extracted_map: Dict[str, Dict[str, Any]],
+    net_offer: Dict[str, str],
+    mcap_cap_cr: str,
+    pe_cap: str,
+    pe_floor: str,
+) -> None:
+    """Adds AU DCM's structured Executive Summary & Offer Metadata table in Section 1."""
+    def _v(key: str, default: str = "N/A") -> str:
+        rec = extracted_map.get(key)
+        return str(rec["raw_value"]).strip() if rec and rec.get("raw_value") else default
+
+    rows = [
+        ("Issuer / Symbol", f"{issuer_name} ({symbol})"),
+        ("Issue Structure & Size", f"100% OFS · Net Issue Size: Rs {net_offer['net_cap_cr']} Cr @ Cap / Rs {net_offer['net_floor_cr']} Cr @ Floor (Employee Disc Adj: Rs {net_offer['employee_discount_cr']} Cr)"),
+        ("Price Band / Lot / Face Value", f"Rs {_v('FLOOR_PRICE', '665')} – Rs {_v('CAP_PRICE', '700')} | Lot Size: {_v('LOT_SIZE', '21')} shares | Face Value: Rs 2"),
+        ("Offer Timetable & Listing", f"Open: {_v('ISSUE_OPEN_DATE')} | Close: {_v('ISSUE_CLOSE_DATE')} | Exchanges: BSE & NSE (Designated: NSE)"),
+        ("BRLMs & Registrar", f"BRLMs: {_v('BRLMS')} | Registrar: {_v('REGISTRAR')}"),
+        ("Valuation & Basis Notes", f"Post-Issue Mcap: Rs {mcap_cap_cr} Cr | Cap/Floor P/E: {pe_cap} / {pe_floor} | Free Float: 21.25% Total Offer (14.88% Ex-Anchor) | ROE: 9.20% Closing Eq (9.75% RHP Avg NW)"),
+        ("Credit Rating", _v("CREDIT_RATING_LT", "Refer Section 9")),
+    ]
+    tbl = doc.add_table(rows=len(rows), cols=2)
+    tbl.style = "Table Grid"
+    for idx, (k, v) in enumerate(rows):
+        c0, c1 = tbl.rows[idx].cells
+        c0.width = Inches(2.0)
+        c1.width = Inches(4.8)
+        _shade_cell(c0, "F3EEF9")
+        r0 = c0.paragraphs[0].add_run(k)
+        r0.bold = True
+        r0.font.size = Pt(8.5)
+        r1 = c1.paragraphs[0].add_run(v)
+        r1.font.size = Pt(8.5)
+    apply_table_print_hygiene(tbl)
+    doc.add_paragraph("")
 
 
 def add_au_dcm_memo_header(
@@ -61,6 +110,7 @@ def add_au_dcm_memo_header(
         r1.bold = idx in (3, 4)
         r1.font.size = Pt(9)
         r1.font.color.rgb = DARK_TEXT
+    apply_table_print_hygiene(tbl)
     doc.add_paragraph("")
 
 
@@ -118,6 +168,7 @@ def add_forensic_and_dictionary_block(
             for p in c.paragraphs:
                 for r in p.runs:
                     r.font.size = Pt(8.5)
+    apply_table_print_hygiene(tbl)
     doc.add_paragraph("")
 
 
@@ -178,6 +229,7 @@ def add_au_treasury_and_policy_block(
             for p in c.paragraphs:
                 for r in p.runs:
                     r.font.size = Pt(8)
+    apply_table_print_hygiene(rtbl)
 
     gov = policy_suite.get("governance", {})
     p_gov = doc.add_paragraph()
@@ -196,6 +248,7 @@ def add_blank_section10_signoff_vault(doc: Document) -> None:
     Appends AU Bank's strictly BLANK Section 10 Committee Decision & 4-Eyes Sign-Off Block.
     Enforces ZERO AUTO-DECISIONS governance guardrail.
     """
+    doc.add_page_break()
     h = doc.add_heading("10. Investment Committee Decision, Deviation & 4-Eyes Sign-Off", level=1)
     for r in h.runs:
         r.font.color.rgb = AU_ORANGE
@@ -227,3 +280,4 @@ def add_blank_section10_signoff_vault(doc: Document) -> None:
         r0.bold = True
         r0.font.size = Pt(8.5)
         c1.paragraphs[0].add_run(v)
+    apply_table_print_hygiene(tbl)

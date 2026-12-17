@@ -714,16 +714,38 @@ def extract_offer_and_kpi_fields(
     return list(found.values())
 
 
+def parse_peer_numeric_row(row_text: str) -> Dict[str, Any]:
+    """
+    Robust row parser for SEBI RHP 'Comparison of accounting ratios with listed industry peers'
+    tables: captures Basis (Standalone/Consolidated), P/E, Diluted EPS, RoNW (%), and NAV
+    even when pdfplumber merges or shifts columns.
+    """
+    basis = "Standalone" if re.search(r"\bStandalone\b", row_text, re.I) else "Consolidated"
+    after_basis = re.split(r"\b(?:Consolidated|Standalone)\b", row_text, maxsplit=1, flags=re.I)[-1]
+    tokens = re.findall(r"(?:\d[\d,]*\.\d+|\d[\d,]*|\bN\.?A\.?\b)", after_basis, re.I)
+    out: Dict[str, Any] = {"basis": basis, "eps": None, "pe_ratio": None, "ronw_pct": None, "nav": None}
+    if len(tokens) >= 7:
+        nav_raw = tokens[-1].replace(",", "")
+        ronw_raw = tokens[-2].replace(",", "")
+        eps_raw = tokens[-3].replace(",", "")
+        pe_raw = tokens[-5].replace(",", "")
+        out["nav"] = None if nav_raw.upper().startswith("N") else nav_raw
+        out["ronw_pct"] = None if ronw_raw.upper().startswith("N") else ronw_raw
+        out["eps"] = None if eps_raw.upper().startswith("N") else eps_raw
+        out["pe_ratio"] = None if pe_raw.upper().startswith("N") else pe_raw
+    return out
+
+
 def _backfill_peer_pe_from_pymupdf(
     doc: pymupdf.Document,
     peers: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
     """
-    If pdfplumber table extraction leaves pe_ratio blank on any peer (due to wrapped
-    3-row headers, footnote superscripts, or spacer columns), locate the P/E column
-    x-band on the peer's PDF page via PyMuPDF word geometry and extract the aligned P/E.
+    If pdfplumber table extraction leaves pe_ratio, eps, or ronw_pct blank on any peer (due to
+    wrapped 3-row headers, footnote superscripts, or spacer columns), locate the peer row on
+    its PDF page via PyMuPDF word geometry and backfill aligned values.
     """
-    missing = [p for p in peers if not str(p.get("pe_ratio") or "").strip()]
+    missing = [p for p in peers if not str(p.get("pe_ratio") or "").strip() or not str(p.get("eps") or "").strip()]
     if not missing:
         return peers
 
@@ -735,6 +757,31 @@ def _backfill_peer_pe_from_pymupdf(
         words = page.get_text("words")
         if not words:
             continue
+
+        lines = group_words_into_lines(words)
+        for pr in missing:
+            if int(pr.get("pdf_page") or 0) != pno:
+                continue
+            key_tokens = [t.lower() for t in re.findall(r"[A-Za-z]{3,}", pr["company_name"]) if t.lower() not in ("and", "the", "for", "limited", "india", "technologies", "products")][:2]
+            if not key_tokens:
+                continue
+            for li, ln in enumerate(lines):
+                ln_txt = " ".join(w[4] for w in ln)
+                next_txt = " ".join(w[4] for w in lines[li + 1]) if li + 1 < len(lines) else ""
+                combined_raw = f"{ln_txt} {next_txt}".strip()
+                if key_tokens[0] in ln_txt.lower() and all(kt in combined_raw.lower() for kt in key_tokens):
+                    parsed = parse_peer_numeric_row(combined_raw)
+                    if parsed.get("basis"):
+                        pr["basis"] = parsed["basis"]
+                    if not pr.get("pe_ratio") and parsed.get("pe_ratio"):
+                        pr["pe_ratio"] = parsed["pe_ratio"]
+                    if not pr.get("eps") and parsed.get("eps"):
+                        pr["eps"] = parsed["eps"]
+                    if not pr.get("ronw_pct") and parsed.get("ronw_pct"):
+                        pr["ronw_pct"] = parsed["ronw_pct"]
+                    if not pr.get("nav") and parsed.get("nav"):
+                        pr["nav"] = parsed["nav"]
+                    break
 
         # 1. Find the x-center of the "P/E" or "P / E" or "Price/Earnings" header column
         pe_x_center: Optional[float] = None
@@ -753,9 +800,8 @@ def _backfill_peer_pe_from_pymupdf(
             continue
 
         # 2. Group words into horizontal lines and match each peer's first 2 distinctive words
-        lines = group_words_into_lines(words)
         for pr in missing:
-            if int(pr.get("pdf_page") or 0) != pno:
+            if int(pr.get("pdf_page") or 0) != pno or str(pr.get("pe_ratio") or "").strip():
                 continue
             key_tokens = [t.lower() for t in re.findall(r"[A-Za-z]{3,}", pr["company_name"]) if t.lower() not in ("and", "the", "for", "limited", "india", "technologies", "products")][:2]
             if not key_tokens:
@@ -881,11 +927,11 @@ def _parse_peers_from_pdfplumber_tables(
                 return None
 
             pe_dec = _cell_num_dec(col_map.get("pe"))
-            eps_dec = clean_decimal(_cell(eps_col))
-            rev_dec = clean_decimal(_cell(col_map.get("rev")))
-            nav_dec = clean_decimal(_cell(col_map.get("nav")))
+            eps_dec = _cell_num_dec(eps_col)
+            rev_dec = _cell_num_dec(col_map.get("rev"))
+            nav_dec = _cell_num_dec(col_map.get("nav"))
             fv_dec = clean_decimal(_cell(col_map.get("fv")))
-            ronw_dec = clean_decimal(_cell(col_map.get("ronw")))
+            ronw_dec = _cell_num_dec(col_map.get("ronw"))
 
             if pe_dec is None and eps_dec is None and rev_dec is None:
                 continue

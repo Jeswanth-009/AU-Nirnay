@@ -584,11 +584,12 @@ def build_ic_note_docx(
     llm_stats = {"ollama_calls": 0, "fallbacks": 0, "dropped_claims": 0}
     ver_suffix = "" if (deal_id == "TONBO-2026" and version == "v1.0") else f"-{deal_id}-{version}"
 
-    from backend.au_treasury_engine import compute_treasury_working, evaluate_au_policy_suite, load_dynamic_deal_inputs
+    from backend.au_treasury_engine import compute_net_offer_size, compute_treasury_working, evaluate_au_policy_suite, load_dynamic_deal_inputs
     from backend.ic_note_au_sections import (
         add_au_dcm_memo_header,
         add_au_treasury_and_policy_block,
         add_blank_section10_signoff_vault,
+        add_executive_summary_grid,
         add_forensic_and_dictionary_block,
     )
 
@@ -600,8 +601,26 @@ def build_ic_note_docx(
     for _r in _ef_all:
         _extracted_map.setdefault(_r["field_name"], dict(_r))
 
+    def _safe_dec(val: Any, default: str) -> Decimal:
+        try:
+            s = str(val or "").replace(",", "").strip()
+            return Decimal(s) if s else Decimal(default)
+        except Exception:
+            return Decimal(default)
+
     _dyn = load_dynamic_deal_inputs(conn, deal_id, deal)
-    _cap_dec_v = Decimal(str(cap_s).replace(",", "")) if cap_s not in ("MISSING_INPUT", "", None) else Decimal("700")
+    _cap_dec_v = _safe_dec(cap_s, "700")
+    _floor_dec_v = _safe_dec(floor_s, "665")
+    _ofs_dec_v = _safe_dec(_extracted_map.get("OFS_SHARES", {}).get("raw_value"), "12174046")
+    _fresh_dec_v = _safe_dec(_extracted_map.get("FRESH_ISSUE_SHARES", {}).get("raw_value"), "0")
+    _net_offer_v = compute_net_offer_size(
+        ofs_shares=int(_ofs_dec_v),
+        fresh_shares=int(_fresh_dec_v),
+        cap_price=_cap_dec_v,
+        floor_price=_floor_dec_v,
+        employee_shares=_dyn["employee_shares"],
+        employee_discount=_dyn["employee_discount"],
+    )
     _post_dec_v = Decimal(str(_extracted_map.get("POST_ISSUE_SHARES", {}).get("raw_value") or "57282100").replace(",", ""))
     _mcap_dec_v = (_post_dec_v * _cap_dec_v) / Decimal("10000000")
     _treas = compute_treasury_working(
@@ -659,6 +678,18 @@ def build_ic_note_docx(
             for run in p.runs:
                 run.font.size = Pt(9.2)
 
+        if num == 1:
+            add_executive_summary_grid(
+                doc_word,
+                deal["issuer_name"],
+                deal_id,
+                _extracted_map,
+                _net_offer_v,
+                mv("M-01"),
+                mv("M-09"),
+                mv("M-10"),
+            )
+
         # Embed dynamic SQLite tables & charts inside Sections 4, 7, 8, and 9
         if num == 4:
             fin_codes = ["M-03", "M-04", "M-05", "M-06", "M-08", "M-17", "M-18", "M-19", "M-20", "M-21"]
@@ -678,7 +709,7 @@ def build_ic_note_docx(
                 [
                     pr["company_name"], pr["basis"], pr["revenue_cr"] or "N/A",
                     pr["eps"] or "N/A", pr["pe_ratio"] or "N/A", pr["nav"] or "N/A",
-                    pr.get("ronw") or "N/A",
+                    f"{pr['ronw_pct']}%" if pr.get("ronw_pct") else "N/A",
                     f"p.{pr['printed_page']} ({pr['disclosure_date'] or peer_dt_s})",
                 ]
                 for pr in peers

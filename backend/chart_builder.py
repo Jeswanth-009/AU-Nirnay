@@ -113,9 +113,9 @@ def build_ic_charts(
                         color="#0F172A",
                     )
 
-        fig.tight_layout()
+        fig.tight_layout(pad=1.6)
         p1 = CHARTS_DIR / f"chart_fin_{safe_id}_{version}.png"
-        fig.savefig(p1)
+        fig.savefig(p1, dpi=220, bbox_inches="tight", pad_inches=0.25)
         plt.close(fig)
         charts["financial_trajectory"] = p1
 
@@ -167,9 +167,9 @@ def build_ic_charts(
                 color="#0F172A",
             )
 
-        fig.tight_layout()
+        fig.tight_layout(pad=1.6)
         p2 = CHARTS_DIR / f"chart_peers_{safe_id}_{version}.png"
-        fig.savefig(p2)
+        fig.savefig(p2, dpi=220, bbox_inches="tight", pad_inches=0.25)
         plt.close(fig)
         charts["peer_valuation"] = p2
 
@@ -202,9 +202,9 @@ def build_ic_charts(
                 fontweight="bold",
                 pad=6,
             )
-            fig.tight_layout()
+            fig.tight_layout(pad=1.6)
             p3 = CHARTS_DIR / f"chart_anchor_{safe_id}_{version}.png"
-            fig.savefig(p3)
+            fig.savefig(p3, dpi=220, bbox_inches="tight", pad_inches=0.25)
             plt.close(fig)
             charts["anchor_mix"] = p3
 
