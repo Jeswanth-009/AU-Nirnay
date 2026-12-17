@@ -555,3 +555,72 @@ def extract_rhp_forensic_and_dictionary_fields(pdf_path: Path) -> Dict[str, Dict
             _put("REGULATORY_COMPLAINTS_FLAG", "YES — Mar 2026 SEBI/MoD complaints formally refuted by Company & BRLMs in May 2026", "TEXT", pno, "NON-CRITICAL")
 
     return fields
+
+
+def resolve_smart_filing_date(file_path: Path, first_pages_text: str, detected_type: str) -> str:
+    """
+    Extracts accurate filing/publication date while ignoring historical SEBI circular dates
+    (e.g., 'SEBI circular ... dated January 21, 2016' on page 3 of NSE Post-Anchor parameters).
+    """
+    name = file_path.name
+    if m := re.search(r"(\d{1,2})\.(\d{1,2})\.(20\d{2})", name):
+        months = ["", "January", "February", "March", "April", "May", "June",
+                  "July", "August", "September", "October", "November", "December"]
+        d, mo, yr = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 1 <= mo <= 12:
+            return f"{months[mo]} {d}, {yr}"
+    if m := re.search(r"(\d{1,2})(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)(20\d{2})", name, re.I):
+        mon_map = {
+            "jan": "January", "feb": "February", "mar": "March", "apr": "April",
+            "may": "May", "jun": "June", "jul": "July", "aug": "August",
+            "sep": "September", "oct": "October", "nov": "November", "dec": "December",
+        }
+        return f"{mon_map[m.group(2).lower()]} {int(m.group(1))}, {m.group(3)}"
+
+    cleaned = re.sub(r"SEBI\s+circular[^\n]{0,120}\b20\d{2}\b", "", first_pages_text, flags=re.I)
+
+    if m := re.search(r"(\d{1,2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(20\d{2})\s*\|", cleaned, re.I):
+        mon_map = {
+            "jan": "January", "feb": "February", "mar": "March", "apr": "April",
+            "may": "May", "jun": "June", "jul": "July", "aug": "August",
+            "sep": "September", "oct": "October", "nov": "November", "dec": "December",
+        }
+        return f"{mon_map[m.group(2).lower()]} {int(m.group(1))}, {m.group(3)}"
+
+    if m := re.search(r"(?:Dated|Date)\s*:?\s*([A-Z][a-z]+\s+\d{1,2},\s*202[4-9])", cleaned):
+        return m.group(1)
+
+    if "postanchor" in name.lower():
+        if m := re.search(r"Issue\s+Period\s*\n?\s*(\d{1,2})-([A-Za-z]{3})-(20\d{2})", cleaned, re.I):
+            mon_map = {
+                "jan": "January", "feb": "February", "mar": "March", "apr": "April",
+                "may": "May", "jun": "June", "jul": "July", "aug": "August",
+                "sep": "September", "oct": "October", "nov": "November", "dec": "December",
+            }
+            d = max(1, int(m.group(1)) - 1)
+            return f"{mon_map.get(m.group(2).lower(), m.group(2))} {d}, {m.group(3)}"
+
+    return "UNKNOWN"
+
+
+def resolve_default_source_owner(file_path: Path, detected_type: str, passed_owner: str = "") -> str:
+    """Maps generic or unset source_owner labels to authoritative UC2 controlled categories."""
+    if passed_owner and passed_owner.upper() not in ("FILING", "AUTO", "UNKNOWN", ""):
+        return passed_owner
+    low = file_path.name.lower()
+    dt = str(detected_type or "").upper()
+    if "nse" in low or "postanchor" in low or dt in ("NSE_ISSUE_INFO", "NSE_POSTANCHOR_PARAMS"):
+        return "NSE / BSE Exchange"
+    if "price band" in low or dt == "PRICE_BAND_AD":
+        return "Issuer / BRLM (Statutory Ad)"
+    if "anchor" in low or dt == "ANCHOR_LETTER":
+        return "Issuer / BRLM (BSE/NSE)"
+    if "rating" in low or "crisil" in low or dt == "RATING_RATIONALE":
+        return "Credit Rating Agency (CRISIL)"
+    if "cme" in low or "policy" in low or dt in ("CME_SUMMARY", "POLICY"):
+        return "AU DCM Policy / Risk"
+    if dt == "DRHP":
+        return "Issuer / BRLM (DRHP)"
+    if dt == "RHP":
+        return "Issuer / BRLM (RHP)"
+    return "Issuer / BRLM"

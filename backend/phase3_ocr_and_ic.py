@@ -669,7 +669,51 @@ def build_ic_note_docx(
         _pol_suite["overall_status"],
     )
 
+    _boilerplate_skip = (
+        "forward-looking statements",
+        "consult their own advisors",
+        "materiality amount",
+        "materiality policy",
+    )
+    _synced_sections_spec = []
     for num, name, bullets, sec_use_llm in sections_spec:
+        clean_bullets = list(bullets)
+        if num in (2, 5, 6):
+            filtered = [b for b in clean_bullets if not any(bp in b.lower() for bp in _boilerplate_skip)]
+            if filtered:
+                clean_bullets = filtered
+        elif num == 1:
+            clean_bullets = [
+                re.sub(
+                    r"Issue Size:\s*INR\s*[0-9,.]+\s*Cr",
+                    f"Issue Size: INR {_net_offer_v['net_cap_cr']} Cr (Net of Employee Discount)",
+                    re.sub(
+                        r"Overall Policy Gate:\s*[A-Z_]+",
+                        f"Overall Policy Gate: {_pol_suite['overall_status']}",
+                        b,
+                    ),
+                )
+                for b in clean_bullets
+            ]
+        elif num == 9:
+            fail_cnt = sum(1 for r in _pol_suite["rules"] if r["status"] == "FAIL")
+            mr_cnt = sum(1 for r in _pol_suite["rules"] if r["status"] == "MANUAL_REVIEW")
+            clean_bullets = [
+                (
+                    f"[CALC] OVERALL POLICY CONCLUSION: {_pol_suite['overall_status']} "
+                    f"({_pol_suite['profile']} | {_pol_suite['bank_mode']}) | "
+                    f"Application Bid: INR {_treas['application_bid_cr']} Cr -> "
+                    f"Expected Allotment: INR {_treas['expected_allotment_cr']} Cr (@{_treas['expected_oversub_x']}x QIB)."
+                ),
+                (
+                    f"[CALC] Evaluated {len(_pol_suite['rules'])} AU Bank policy, qualitative & RBI 2025 CME rules "
+                    f"({fail_cnt} FAIL, {mr_cnt} MANUAL_REVIEW) | "
+                    f"5% Stop-Loss: INR {_treas['stop_loss_trigger_price']} (80% MAT: INR {_treas['mat_80pct_trigger_price']})."
+                ),
+            ]
+        _synced_sections_spec.append((num, name, clean_bullets, sec_use_llm))
+
+    for num, name, bullets, sec_use_llm in _synced_sections_spec:
         h = doc_word.add_heading(f"{num}. {name}", level=2)
         h.runs[0].font.size = Pt(11.5)
         for b in bullets:

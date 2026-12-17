@@ -1245,6 +1245,12 @@ def ingest_single_document(
         else:
             dtype = detected_type
         page_count = len(doc)
+        from backend.organizer_parsers import resolve_default_source_owner, resolve_smart_filing_date
+        _first_txt = "\n".join(doc[i].get_text("text") or "" for i in range(min(3, page_count)))
+        _smart_dt = resolve_smart_filing_date(pdf_path, _first_txt, dtype)
+        if _smart_dt != "UNKNOWN":
+            fdate = _smart_dt
+        source_owner = resolve_default_source_owner(pdf_path, dtype, source_owner)
     else:
         doc = None
         dtype = (doc_type_override or "PUBLIC_SNAPSHOT").upper()
@@ -1252,6 +1258,8 @@ def ingest_single_document(
         rank = rank_map.get(dtype, 5)
         is_scanned = False
         page_count = 1
+        from backend.organizer_parsers import resolve_default_source_owner
+        source_owner = resolve_default_source_owner(pdf_path, dtype, source_owner)
 
     # Task 1 Rule: Sample notes & prior workings are layout references only — never primary evidence
     if dtype in ("SAMPLE_NOTE", "PRIOR_WORKING"):

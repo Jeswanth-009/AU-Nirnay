@@ -203,7 +203,7 @@ export const DealOverview: React.FC<DealOverviewProps> = ({
     const b1 = peerBench?.peer_median_pe
       ? `Valued at ${peerBench.issuer_pe}x Cap P/E (${peerBench.vs_median_pct! > 0 ? "+" : ""}${peerBench.vs_median_pct}% vs. ${peerBench.peer_median_pe}x peer median across ${peerBench.peer_count} listed peers).`
       : `Post-issue Market Cap of ₹${mMap["M-01"]?.display_value || "—"} Cr with EV/EBITDA at ${mMap["M-13"]?.display_value || "—"}.`;
-    const b2 = `FY26 Revenue CAGR at ${mMap["M-03"]?.display_value || "—"} with Restated PAT Margin at ${mMap["M-06"]?.display_value || "—"} and RoNW at ${mMap["M-18"]?.display_value || "—"}.`;
+    const b2 = `FY26 Revenue YoY at ${mMap["M-03"]?.display_value || "—"} with Restated PAT Margin at ${mMap["M-06"]?.display_value || "—"} and RoNW at ${mMap["M-18"]?.display_value || "—"}.`;
     const b3 =
       flags.length > 0
         ? `Top Diligence Flag: ${flags[0].title} (${flags[0].headline}) — click any card below to inspect highlighted PDF source.`
@@ -311,7 +311,7 @@ export const DealOverview: React.FC<DealOverviewProps> = ({
             <ExternalLink className="w-3 h-3 opacity-50" />
           </div>
           <div className="flex items-end justify-between gap-2">
-            <div className="text-2xl font-extrabold font-mono text-white">
+            <div className="text-2xl font-extrabold font-mono text-white whitespace-nowrap tracking-tight">
               ₹{mMap["M-01"]?.display_value || "—"} <span className="text-xs font-medium text-zinc-400">Cr</span>
             </div>
             {trajData.length >= 2 && (

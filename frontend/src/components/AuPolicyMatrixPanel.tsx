@@ -146,7 +146,7 @@ export const AuPolicyMatrixPanel: React.FC<AuPolicyMatrixPanelProps> = ({
           <div className="px-5 py-2.5 border-b border-white/[0.08] bg-[#14141D] flex items-center justify-between">
             <span className="text-xs font-bold text-white">{grp.meta.title}</span>
             <span className="px-2 py-0.5 rounded bg-[#42265E] text-[10px] font-mono text-white">
-              {grp.rows.length} Rules · {grp.meta.badge}
+              {grp.rows.length} Rules · {grp.key === "QUALITATIVE" && suite.profile === "SME" ? "Policy p.42" : grp.meta.badge}
             </span>
           </div>
           <div className="overflow-x-auto">

@@ -520,9 +520,9 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen flex flex-col au-ambient-bg text-[#F4F4F7]">
-      {/* 56px Top Command Bar */}
-      <header className="h-14 px-4 border-b border-white/10 bg-[#0D0D13]/95 backdrop-blur-md flex items-center justify-between gap-3 sticky top-0 z-30">
+    <div className="h-screen flex flex-col overflow-hidden bg-[#09090D] text-[#F4F4F7]">
+      {/* Opaque Fixed Top Command Bar (never bleeds or floats over scrolled cards) */}
+      <header className="shrink-0 z-30 h-14 px-4 border-b border-white/[0.08] bg-[#0B0B11] flex items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
           <div className="flex items-center gap-2.5 shrink-0">
             <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-[#EC691F] to-[#42265E] flex items-center justify-center text-white font-extrabold text-xs tracking-tight shadow-[0_0_20px_rgba(236,105,31,0.3)] border border-white/15">
@@ -623,7 +623,7 @@ export default function App() {
                     Appraisal Pack · {summary.deal.current_version}
                   </div>
                   {[
-                    { key: "excel", title: "Financial Model (.xlsx)", desc: "8-tab workbook · 25/25 LibreOffice verified" },
+                    { key: "excel", title: "Financial Model (.xlsx)", desc: "9-tab workbook · 25/25 LibreOffice verified" },
                     { key: "ic_note_pdf", title: "IC Appraisal Note (.pdf)", desc: "10-section memo with 3 embedded charts" },
                     { key: "ic_note", title: "IC Appraisal Note (.docx)", desc: "Editable Word version (Section 10 blank)" },
                     { key: "exceptions", title: "Exception Report (.xlsx)", desc: "4-tab conflicts, overrides & OCR register" },
@@ -718,9 +718,9 @@ export default function App() {
         </div>
       )}
 
-      {/* Body: Grouped Left Rail + Viewport */}
-      <div className="flex flex-1 min-h-0">
-        <aside className="w-56 shrink-0 border-r border-white/[0.08] bg-[#0C0C11] flex flex-col justify-between py-4 px-3">
+      {/* Body: Independent Scroll Zones (Left Rail + Main Content) */}
+      <div className="flex-1 flex min-h-0 overflow-hidden">
+        <aside className="w-56 shrink-0 border-r border-white/[0.08] bg-[#0B0B11] flex flex-col justify-between overflow-y-auto py-4 px-3">
           <nav className="space-y-5">
             {navGroups.map((grp) => (
               <div key={grp.heading} className="space-y-1">
@@ -794,7 +794,7 @@ export default function App() {
           </div>
         </aside>
 
-        <main className="flex-1 min-w-0 overflow-auto">
+        <main className="flex-1 min-w-0 overflow-y-auto">
           {screen === 0 && (
             <DealOverview
               summary={summary}
@@ -1309,7 +1309,7 @@ export default function App() {
                       </div>
                     </div>
                     <p className="text-xs text-zinc-400 leading-relaxed">
-                      Compiles the 8-tab Excel workbook, runs Headless LibreOffice formula parity, evaluates Policy/CME rules, and exports Word &amp; PDF IC Notes.
+                      Compiles the 9-tab Excel workbook, runs Headless LibreOffice formula parity, evaluates Policy/CME rules, and exports Word &amp; PDF IC Notes.
                     </p>
                     <div className="space-y-1.5 text-xs text-zinc-200">
                       <label className="flex items-center gap-2">
@@ -1402,7 +1402,7 @@ export default function App() {
                         <td className="px-4 py-2.5">
                           <div className="flex items-center gap-1.5">
                             {d.stale_24h ? <span className="text-rose-400 font-bold">STALE</span> : <span className="text-emerald-400">FRESH</span>}
-                            <span className="text-[10px] text-zinc-500">{String(d.retrieval_ts || "").slice(0, 16)}</span>
+                            <span className="text-[10px] text-zinc-400 whitespace-nowrap">{String(d.retrieval_ts || "—").slice(0, 25)}</span>
                           </div>
                         </td>
                         <td className="px-4 py-2.5 text-zinc-500">{String(d.sha256_checksum || "").slice(0, 12)}…</td>
@@ -1848,9 +1848,18 @@ export default function App() {
                             </div>
                           ))}
                           {sec.narrative_ai_synth && (
-                            <div className="p-3 rounded-xl bg-[#42265E]/30 border-l-2 border-[#EC691F] flex items-start gap-2.5">
-                              <span className="px-1.5 py-0.5 rounded bg-[#42265E] text-[#FDBA8C] font-mono text-[10px] font-bold shrink-0">SYNTH</span>
-                              <span className="italic text-zinc-100">{sec.narrative_ai_synth}</span>
+                            <div className="mt-2 p-3.5 rounded-xl bg-[#42265E]/20 border border-[#A78BFA]/30 space-y-1.5">
+                              <div className="flex items-center justify-between text-[10px] font-mono">
+                                <span className="px-2 py-0.5 rounded bg-[#42265E] text-[#FDBA8C] font-bold">
+                                  AI-SYNTH · OLLAMA QWEN2.5-7B
+                                </span>
+                                <span className={sec.claim_verifier_passed ? "text-emerald-400 font-semibold" : "text-amber-300 font-semibold"}>
+                                  {sec.claim_verifier_passed ? "ClaimVerifier=PASS" : "ClaimVerifier=FILTERED"}
+                                </span>
+                              </div>
+                              <p className="text-xs text-zinc-200 leading-relaxed">
+                                {renderFactWithCitations(sec.narrative_ai_synth)}
+                              </p>
                             </div>
                           )}
                         </div>

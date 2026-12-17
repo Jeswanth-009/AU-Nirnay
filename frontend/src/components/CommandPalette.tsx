@@ -223,7 +223,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           </button>
         </div>
 
-        <div className="max-h-[380px] overflow-auto p-2 space-y-1">
+        <div className="max-h-[380px] overflow-auto p-2 pb-3 space-y-1">
           {filtered.map((item, idx) => {
             const active = idx === cursor;
             return (

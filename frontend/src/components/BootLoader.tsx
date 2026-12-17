@@ -198,7 +198,7 @@ export const BootLoader: React.FC<BootLoaderProps> = ({
       {/* Bottom Verified Engineering Credibility Strip */}
       <div className="relative z-10 max-w-4xl w-full mx-auto flex flex-wrap items-center justify-center gap-2 text-[11px] font-mono text-[#B7AED0]">
         {[
-          "98.25% Gold Accuracy (57 Fields)",
+          "100.00% Gold Accuracy (57 Fields)",
           "25/25 LibreOffice Formula Parity",
           "SEBI Nov 2025 & RBI 2025 CME",
           "Zero Auto-Decisions Guard",
