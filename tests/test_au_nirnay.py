@@ -248,7 +248,7 @@ def test_tc04_disclosure_date_lag_guard(compiled_v10: Dict[str, Any]) -> None:
 def test_tc05_headless_libreoffice_parity_all_formulas(compiled_v10: Dict[str, Any]) -> None:
     """TC-05: 100% of Excel formulas match Python Decimal within |Delta| < 1e-6 under LibreOffice."""
     res = compiled_v10["res"]
-    assert res["parity_total"] == 25
+    assert res["parity_total"] == 29
     assert res["parity_passed"] == res["parity_total"]
     for code, row in compiled_v10["metrics"].items():
         assert row["parity_passed"] == 1, f"Parity failed on {code}: delta={row['parity_delta']}"
@@ -418,7 +418,7 @@ def test_tc09_additive_v11_regeneration_preserves_v10_immutability(isolated_work
     body = r_reg.json()
     assert body["previous_version"] == "v1.0"
     assert body["new_version"] == "v1.1"
-    assert body["parity"] == "25/25"
+    assert body["parity"] == "29/29"
 
     # Assert v1.0 raw artifacts are 100% byte-for-byte immutable
     assert db_mod.sha256_file(v10_xlsx) == xlsx_hash_before
@@ -674,3 +674,88 @@ def test_tc18_adversarial_stale_public_snapshot_raises_flag():
         )
         fresh = parse_public_portal_snapshot(p_fresh, as_of_utc=as_of)
         assert fresh["stale_24h"] is False
+
+
+def test_tc19_phase1_fail_closed_three_state_and_zero_tonbo_fallbacks():
+    """
+    TC-19 (Phase 1 P0 Gate):
+      1. Missing Payables / Debt component propagates MISSING_INPUT (never coerced to 0),
+         while an explicit 'Nil'/'0' becomes VERIFIED_ZERO and calculates cleanly.
+      2. compute_treasury_working rejects <=0 or None cap_price / oversub / bid (no ₹1 or 25x silent clamp).
+      3. Omitting post_issue_shares & free_float on an unseen IPO returns MISSING_INPUT / BLOCKED
+         with zero Tonbo fallback values (57,282,100 / 21.25% / ₹700) leaking.
+      4. DIO, DSO, DPO, CCC compute accurately when verified and fail closed when any component is absent.
+    """
+    from decimal import Decimal
+    from backend.au_treasury_engine import compute_treasury_working, evaluate_au_policy_suite
+    from backend.financial_guards import (
+        ValueState,
+        compute_working_capital_cycle,
+        make_strict_input,
+        strict_net_working_capital,
+        strict_sum,
+    )
+
+    # 1. Three-state NWC: missing payables -> MISSING_INPUT; explicit Nil -> VERIFIED_ZERO
+    inv = make_strict_input("INVENTORIES", "100.00")
+    rec = make_strict_input("TRADE_RECEIVABLES", "50.00")
+    pay_missing = make_strict_input("TRADE_PAYABLES", None)
+    nwc_val, nwc_st, nwc_miss = strict_net_working_capital(inv, rec, pay_missing)
+    assert nwc_val is None and nwc_st == "MISSING_INPUT" and "TRADE_PAYABLES" in nwc_miss
+
+    pay_zero = make_strict_input("TRADE_PAYABLES", "Nil")
+    assert pay_zero.state == ValueState.VERIFIED_ZERO
+    nwc_ok, st_ok, miss_ok = strict_net_working_capital(inv, rec, pay_zero)
+    assert nwc_ok == Decimal("150.00") and st_ok == "OK" and miss_ok == []
+
+    # Partial debt: missing LT borrowings blocks total debt
+    lt_miss = make_strict_input("LONG_TERM_BORROWINGS", None)
+    st_val = make_strict_input("SHORT_TERM_BORROWINGS", "45.00")
+    debt_val, debt_st, debt_miss = strict_sum([lt_miss, st_val])
+    assert debt_val is None and debt_st == "MISSING_INPUT" and "LONG_TERM_BORROWINGS" in debt_miss
+
+    # 2. Treasury engine rejects invalid/missing inputs instead of substituting ₹1 or 25x
+    bad_price = compute_treasury_working(Decimal("100"), Decimal("0"), 20, 0, Decimal("10"))
+    assert bad_price["input_status"] == "INVALID_INPUT"
+    assert bad_price["application_bid_cr"] == "MISSING_INPUT"
+
+    bad_oversub = compute_treasury_working(Decimal("100"), Decimal("500"), 20, 0, Decimal("-5"))
+    assert bad_oversub["input_status"] == "INVALID_INPUT"
+
+    missing_bid = compute_treasury_working(None, Decimal("500"), 20, 0, Decimal("10"))
+    assert missing_bid["input_status"] == "MISSING_INPUT"
+
+    # 3. Unseen IPO omitting post_issue_shares & free_float fails closed (zero Tonbo fallback leakage)
+    valid_tr = compute_treasury_working(Decimal("100"), Decimal("500"), 20, 0, Decimal("10"))
+    pol = evaluate_au_policy_suite(
+        profile="MAINBOARD",
+        bank_mode="AU_SFB",
+        deal_inputs={
+            "mcap_cap_cr": None,
+            "post_issue_shares": None,
+            "free_float_pct": None,
+            "profitable_years": 3,
+            "credit_rating": "CRISIL A/Stable",
+            "track_record_years": 10,
+            "cap_price": "500",
+        },
+        treasury=valid_tr,
+    )
+    assert pol["overall_status"] == "BLOCKED"
+    all_text = str(pol)
+    assert "57282100" not in all_text and "5,72,82,100" not in all_text
+    assert "21.25%" not in all_text and "4009.75" not in all_text
+
+    # 4. Decomposed DIO / DSO / DPO / CCC
+    rev = make_strict_input("REVENUE_FROM_OPERATIONS", "365.00")
+    cogs = make_strict_input("MATERIALS_AND_INVENTORY_COGS_PROXY", "182.50")
+    pay = make_strict_input("TRADE_PAYABLES", "36.50")
+    wc = compute_working_capital_cycle(inv, rec, pay, rev, cogs)
+    assert wc["DIO"]["guard_status"] == "OK" and wc["DIO"]["value"] == Decimal("200")
+    assert wc["DSO"]["guard_status"] == "OK" and wc["DSO"]["value"] == Decimal("50")
+    assert wc["DPO"]["guard_status"] == "OK" and wc["DPO"]["value"] == Decimal("73")
+    assert wc["CCC"]["guard_status"] == "OK" and wc["CCC"]["value"] == Decimal("177")
+
+    wc_missing = compute_working_capital_cycle(inv, rec, pay_missing, rev, cogs)
+    assert wc_missing["DPO"]["guard_status"] == "MISSING_INPUT"
+    assert wc_missing["CCC"]["guard_status"] == "MISSING_INPUT"

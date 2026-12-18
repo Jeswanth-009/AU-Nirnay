@@ -19,6 +19,12 @@ if str(Path(__file__).resolve().parent.parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from backend.arbitrator import build_live_exceptions
+from backend.financial_guards import (
+    compute_working_capital_cycle,
+    make_strict_input,
+    strict_net_working_capital,
+    strict_sum,
+)
 from backend.db import (
     ARTIFACTS_DIR,
     CONFIG_DIR,
@@ -385,9 +391,22 @@ def run_phase2(
         if all(x is not None for x in (pbt_26, fin_26))
         else None
     )
-    total_cash_26: Optional[Decimal] = (cash_26 or Decimal("0")) + (obank_26 or Decimal("0"))
-    cogs_26: Optional[Decimal] = (mat_26 or Decimal("0")) + (inv_chg_26 or Decimal("0"))
-    nwc_26: Optional[Decimal] = (inv_26 or Decimal("0")) + (tr_26 or Decimal("0")) - (tp_26 or Decimal("0"))
+    cash_in = make_strict_input("CASH_AND_EQUIVALENTS", cash_26, period="FY26", basis="CONSOLIDATED")
+    obank_in = make_strict_input("OTHER_BANK_BALANCES", obank_26, period="FY26", basis="CONSOLIDATED")
+    total_cash_26, _, _ = strict_sum([cash_in, obank_in])
+
+    mat_in = make_strict_input("COST_OF_MATERIALS", mat_26, period="FY26", basis="CONSOLIDATED")
+    inv_chg_in = make_strict_input("CHANGES_IN_INVENTORIES", inv_chg_26, period="FY26", basis="CONSOLIDATED")
+    cogs_26, _, _ = strict_sum([mat_in, inv_chg_in])
+
+    inv_in = make_strict_input("INVENTORIES", inv_26, period="FY26", basis="CONSOLIDATED")
+    rec_in = make_strict_input("TRADE_RECEIVABLES", tr_26, period="FY26", basis="CONSOLIDATED")
+    pay_in = make_strict_input("TRADE_PAYABLES", tp_26, period="FY26", basis="CONSOLIDATED")
+    nwc_26, _, _ = strict_net_working_capital(inv_in, rec_in, pay_in)
+
+    rev_in = make_strict_input("REVENUE_FROM_OPERATIONS", rev_26, period="FY26", basis=rev_26_b or "CONSOLIDATED")
+    cogs_proxy_in = make_strict_input("MATERIALS_AND_INVENTORY_COGS_PROXY", cogs_26, period="FY26", basis="CONSOLIDATED")
+    wc_cycle = compute_working_capital_cycle(inv_in, rec_in, pay_in, rev_in, cogs_proxy_in)
 
     from backend.au_treasury_engine import load_dynamic_deal_inputs
     dyn = load_dynamic_deal_inputs(conn, deal_id, deal)
@@ -429,9 +448,12 @@ def run_phase2(
         ("ORDER_BOOK_26", "Confirmed Order Book (31-Mar-26)", order_book_26, ob_b, ob_dt, "INR_Cr", ob_cit),
         ("PEER_DATE", "Listed Peer Price Disclosure Date", peer_dt_s or "MISSING_INPUT", "STATIC", peer_dt_s or "MISSING_INPUT", "DATE", peer_dt_cit),
         ("AS_OF_DATE", "Appraisal Reference As-Of Date", effective_as_of, "STATIC", effective_as_of, "DATE", "Appraisal As-Of Date"),
-        ("COGS_FY26", "Direct COGS (Materials + Inv Change, FY26)", cogs_26, "CONSOLIDATED", "2026-03-31", "INR_Cr", f"{mat_26_cit} + {inv_chg_cit}"),
+        ("COGS_FY26", "Direct COGS Proxy (Materials + Inv Change, FY26)", cogs_26, "CONSOLIDATED", "2026-03-31", "INR_Cr", f"{mat_26_cit} + {inv_chg_cit}"),
         ("NWC_FY26", "Net Working Capital (Inv + Rec - Pay, FY26)", nwc_26, "CONSOLIDATED", "2026-03-31", "INR_Cr", f"{inv_26_cit} + {tr_26_cit} - {tp_26_cit}"),
         ("OCF_FY26", "Net Operating Cash Flow (FY26)", ocf_26, "CONSOLIDATED", "2026-03-31", "INR_Cr", ocf_26_cit),
+        ("INV_FY26", "Closing Inventories (FY26)", inv_26, "CONSOLIDATED", "2026-03-31", "INR_Cr", inv_26_cit),
+        ("TR_FY26", "Closing Trade Receivables (FY26)", tr_26, "CONSOLIDATED", "2026-03-31", "INR_Cr", tr_26_cit),
+        ("TP_FY26", "Closing Trade Payables (FY26)", tp_26, "CONSOLIDATED", "2026-03-31", "INR_Cr", tp_26_cit),
     ]
     rmap = {row[0]: idx + 2 for idx, row in enumerate(inputs_rows)}
 
@@ -502,8 +524,12 @@ def run_phase2(
         ("M-17", "FY26 ROCE (EBIT / Capital Employed)", roce_26, safe_xl([c("EBIT_FY26"), c("EQUITY_FY26"), c("DEBT_FY26")], f"{c('EBIT_FY26')}/({c('EQUITY_FY26')}+{c('DEBT_FY26')})"), "0.00%", "EBIT / (Closing Equity + Debt)", _st(roce_26)),
         ("M-18", "FY26 ROE / RoNW (PAT / Closing Equity)", roe_26, safe_xl([c("PAT_FY26"), c("EQUITY_FY26")], f"{c('PAT_FY26')}/{c('EQUITY_FY26')}"), "0.00%", "Restated PAT / Closing Net Worth", _st(roe_26)),
         ("M-19", "FY26 Net Working Capital Days", wc_days_26, safe_xl([c("NWC_FY26"), c("REV_FY26")], f"({c('NWC_FY26')}/{c('REV_FY26')})*365"), "#,##0.0\" d\"", "((Inv + Rec - Pay) / Rev) x 365", _st(wc_days_26)),
-        ("M-20", "FY26 Gross Margin (%)", gross_m_26, safe_xl([c("REV_FY26"), c("COGS_FY26")], f"({c('REV_FY26')}-{c('COGS_FY26')})/{c('REV_FY26')}"), "0.00%", "(Rev - Direct Materials & Inv Chg) / Rev", _st(gross_m_26)),
+        ("M-20", "FY26 Gross Margin (Materials & Inventory Proxy)", gross_m_26, safe_xl([c("REV_FY26"), c("COGS_FY26")], f"({c('REV_FY26')}-{c('COGS_FY26')})/{c('REV_FY26')}"), "0.00%", "(Rev - Materials & Inv Chg Proxy) / Rev", _st(gross_m_26)),
         ("M-21", "FY26 Cash Conversion (OCF / PAT)", ocf_pat_26, safe_xl([c("OCF_FY26"), c("PAT_FY26")], f'IF({c("PAT_FY26")}<=0,"NM",{c("OCF_FY26")}/{c("PAT_FY26")})'), "0.00\"x\"" if isinstance(ocf_pat_26, Decimal) else "@", f"Operating Cash Flow / PAT ({ocf_26_cit})", _st(ocf_pat_26)),
+        ("M-22", "FY26 Inventory Days (DIO — COGS Proxy)", wc_cycle["DIO"]["value"] if wc_cycle["DIO"]["value"] is not None else "MISSING_INPUT", safe_xl([c("INV_FY26"), c("COGS_FY26")], f"({c('INV_FY26')}/{c('COGS_FY26')})*365"), "#,##0.0\" d\"", wc_cycle["DIO"]["formula"], wc_cycle["DIO"]["guard_status"]),
+        ("M-23", "FY26 Receivable Days (DSO)", wc_cycle["DSO"]["value"] if wc_cycle["DSO"]["value"] is not None else "MISSING_INPUT", safe_xl([c("TR_FY26"), c("REV_FY26")], f"({c('TR_FY26')}/{c('REV_FY26')})*365"), "#,##0.0\" d\"", wc_cycle["DSO"]["formula"], wc_cycle["DSO"]["guard_status"]),
+        ("M-24", "FY26 Payable Days (DPO — COGS Proxy)", wc_cycle["DPO"]["value"] if wc_cycle["DPO"]["value"] is not None else "MISSING_INPUT", safe_xl([c("TP_FY26"), c("COGS_FY26")], f"({c('TP_FY26')}/{c('COGS_FY26')})*365"), "#,##0.0\" d\"", wc_cycle["DPO"]["formula"], wc_cycle["DPO"]["guard_status"]),
+        ("M-25", "FY26 Cash Conversion Cycle (CCC)", wc_cycle["CCC"]["value"] if wc_cycle["CCC"]["value"] is not None else "MISSING_INPUT", safe_xl([c("INV_FY26"), c("TR_FY26"), c("TP_FY26"), c("COGS_FY26"), c("REV_FY26")], f"(({c('INV_FY26')}/{c('COGS_FY26')})*365)+(({c('TR_FY26')}/{c('REV_FY26')})*365)-(({c('TP_FY26')}/{c('COGS_FY26')})*365)"), "#,##0.0\" d\"", wc_cycle["CCC"]["formula"], wc_cycle["CCC"]["guard_status"]),
     ]
 
     gt1_exp: Any = "MISSING_INPUT" if (debt_q1 is None or eq_26 is None) else ("PERIOD_MISMATCH_BLOCKED" if debt_q1_dt != eq_26_dt else debt_q1 / eq_26)
@@ -737,17 +763,19 @@ def run_phase2(
     _net_offer = compute_net_offer_size(
         ofs_shares=int(ofs_shares or 0),
         fresh_shares=int(fresh_shares or 0),
-        cap_price=cap_price if isinstance(cap_price, Decimal) else Decimal("700"),
-        floor_price=floor_price if isinstance(floor_price, Decimal) else Decimal("665"),
+        cap_price=cap_price if isinstance(cap_price, Decimal) else Decimal("0"),
+        floor_price=floor_price if isinstance(floor_price, Decimal) else Decimal("0"),
         employee_shares=emp_shares_val,
         employee_discount=emp_disc_val,
     )
+    _prop_bid = Decimal(str(deal["proposed_bid_cr"])) if deal.get("proposed_bid_cr") not in (None, "", "MISSING_INPUT") else None
+    _exp_ov = Decimal(str(deal["expected_qib_oversub_x"])) if deal.get("expected_qib_oversub_x") not in (None, "", "MISSING_INPUT") else None
     _treas = compute_treasury_working(
-        proposed_bid_cr=Decimal(str(deal.get("proposed_bid_cr") or "595.00")),
-        cap_price=cap_price if isinstance(cap_price, Decimal) else Decimal("700"),
+        proposed_bid_cr=_prop_bid,
+        cap_price=cap_price if isinstance(cap_price, Decimal) else None,
         lot_size=dyn["lot_size"],
-        max_qib_shares=dyn["max_qib_shares"] or 8512014,
-        expected_oversub_x=Decimal(str(deal.get("expected_qib_oversub_x") or "25.0")),
+        max_qib_shares=dyn["max_qib_shares"],
+        expected_oversub_x=_exp_ov,
         treps_rate_pct=Decimal(str(deal.get("treps_rate_pct") or "6.50")),
         fd_7d_rate_pct=Decimal(str(deal.get("fd_7d_rate_pct") or "5.50")),
         gmp_inr=dyn["gmp_inr"],
@@ -757,18 +785,18 @@ def run_phase2(
         profile=str(deal.get("profile") or "MAINBOARD"),
         bank_mode=str(deal.get("bank_mode") or "AU_SFB"),
         deal_inputs={
-            "mcap_cap_cr": str(mcap_cr) if isinstance(mcap_cr, Decimal) else "0",
-            "free_float_pct": f"{ex_anchor_ff * Decimal('100'):.2f}" if isinstance(ex_anchor_ff, Decimal) else "21.25",
+            "mcap_cap_cr": str(mcap_cr) if isinstance(mcap_cr, Decimal) else None,
+            "free_float_pct": f"{ex_anchor_ff * Decimal('100'):.2f}" if isinstance(ex_anchor_ff, Decimal) else None,
             "profitable_years": 3,
-            "credit_rating": rating_s or dyn["credit_rating"] or "UNRATED",
+            "credit_rating": rating_s or dyn["credit_rating"] or "",
             "track_record_years": dyn["track_record_years"],
             "has_material_litigation": dyn["has_material_litigation"],
             "litigation_note": dyn["litigation_note"],
             "minor_statutory_delay": dyn["minor_statutory_delay"],
-            "cap_price": str(cap_price) if isinstance(cap_price, Decimal) else "700",
+            "cap_price": str(cap_price) if isinstance(cap_price, Decimal) else None,
             "bid_route": str(deal.get("bid_route") or "QIB_NON_ANCHOR"),
             "stop_loss_waiver": bool(deal.get("stop_loss_waiver")),
-            "post_issue_shares": str(post_shares) if isinstance(post_shares, Decimal) else "57282100",
+            "post_issue_shares": str(post_shares) if isinstance(post_shares, Decimal) else None,
         },
         treasury=_treas,
     )

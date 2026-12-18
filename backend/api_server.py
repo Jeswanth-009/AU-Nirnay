@@ -604,16 +604,26 @@ def get_deal_summary(deal_id: str, x_actor_role: str = Header("MAKER")) -> Dict[
     ]
 
     pbt_26_f = _field_cr("RESTATED_PBT", "FY26")
-    oi_26_f = _field_cr("OTHER_INCOME", "FY26") or 0.0
-    fin_26_f = _field_cr("FINANCE_COSTS", "FY26") or 0.0
-    dep_26_f = _field_cr("DEPRECIATION", "FY26") or 0.0
-    ebitda_26_f = round((pbt_26_f - oi_26_f) + fin_26_f + dep_26_f, 2) if pbt_26_f is not None else None
+    oi_26_f = _field_cr("OTHER_INCOME", "FY26")
+    fin_26_f = _field_cr("FINANCE_COSTS", "FY26")
+    dep_26_f = _field_cr("DEPRECIATION", "FY26")
+    ebitda_26_f = (
+        round((pbt_26_f - (oi_26_f or 0.0)) + fin_26_f + dep_26_f, 2)
+        if all(x is not None for x in (pbt_26_f, fin_26_f, dep_26_f))
+        else None
+    )
     post_sh_f = _field_raw("POST_ISSUE_SHARES", "AS_OF_OFFER")
     eq_26_f = _field_cr("TOTAL_EQUITY", "FY26")
     nav_26_f = round((eq_26_f * 1e7) / post_sh_f, 4) if (eq_26_f and post_sh_f) else None
-    debt_26_f = (_field_cr("SHORT_TERM_BORROWINGS", "FY26") or 0.0) + (_field_cr("LONG_TERM_BORROWINGS", "FY26") or 0.0)
-    cash_26_f = (_field_cr("CASH_AND_BANK", "FY26") or 0.0) + (_field_cr("OTHER_BANK_BALANCES", "FY26") or 0.0)
-    ofs_sh_f = (_field_raw("OFS_SHARES", "AS_OF_OFFER") or 0.0) + (_field_raw("FRESH_ISSUE_SHARES", "AS_OF_OFFER") or 0.0)
+    st_debt_f = _field_cr("SHORT_TERM_BORROWINGS", "FY26")
+    lt_debt_f = _field_cr("LONG_TERM_BORROWINGS", "FY26")
+    debt_26_f = ((st_debt_f or 0.0) + (lt_debt_f or 0.0)) if st_debt_f is not None else None
+    cash_main_f = _field_cr("CASH_AND_BANK", "FY26")
+    cash_other_f = _field_cr("OTHER_BANK_BALANCES", "FY26")
+    cash_26_f = (cash_main_f + cash_other_f) if (cash_main_f is not None and cash_other_f is not None) else None
+    ofs_raw_f = _field_raw("OFS_SHARES", "AS_OF_OFFER")
+    fresh_raw_f = _field_raw("FRESH_ISSUE_SHARES", "AS_OF_OFFER")
+    ofs_sh_f = ((ofs_raw_f or 0.0) + (fresh_raw_f or 0.0)) if (ofs_raw_f is not None or fresh_raw_f is not None) else None
 
     sensitivity_inputs = {
         "post_shares": post_sh_f,
@@ -622,8 +632,8 @@ def get_deal_summary(deal_id: str, x_actor_role: str = Header("MAKER")) -> Dict[
         "floor_price": _field_raw("FLOOR_PRICE", "AS_OF_OFFER"),
         "eps_fy26": _field_raw("DILUTED_EPS", "FY26"),
         "nav_fy26": nav_26_f,
-        "debt_fy26_cr": round(debt_26_f, 2),
-        "cash_fy26_cr": round(cash_26_f, 2),
+        "debt_fy26_cr": round(debt_26_f, 2) if debt_26_f is not None else None,
+        "cash_fy26_cr": round(cash_26_f, 2) if cash_26_f is not None else None,
         "ebitda_fy26_cr": ebitda_26_f,
     }
 
@@ -633,11 +643,13 @@ def get_deal_summary(deal_id: str, x_actor_role: str = Header("MAKER")) -> Dict[
     chain = verify_audit_chain(conn)
     dyn = load_dynamic_deal_inputs(conn, deal_id, state)
     conn.close()
-    _cap_p = _Dec(str(sensitivity_inputs.get("cap_price") or 700))
-    _post_sh = _Dec(str(sensitivity_inputs.get("post_shares") or 57282100))
-    _mcap_val = (_post_sh * _cap_p) / _Dec("10000000")
-    _bid_val = _Dec(str(state.get("proposed_bid_cr") or "25.00"))
-    _oversub = _Dec(str(state.get("expected_qib_oversub_x") or "25.0"))
+    _cap_raw = sensitivity_inputs.get("cap_price") or dyn.get("cap_price")
+    _post_raw = sensitivity_inputs.get("post_shares") or dyn.get("post_issue_shares")
+    _cap_p = _Dec(str(_cap_raw)) if _cap_raw not in (None, "", "MISSING_INPUT") else None
+    _post_sh = _Dec(str(_post_raw)) if _post_raw not in (None, "", "MISSING_INPUT") else None
+    _mcap_val = (_post_sh * _cap_p) / _Dec("10000000") if (_post_sh and _cap_p) else None
+    _bid_val = _Dec(str(state["proposed_bid_cr"])) if state.get("proposed_bid_cr") not in (None, "", "MISSING_INPUT") else None
+    _oversub = _Dec(str(state["expected_qib_oversub_x"])) if state.get("expected_qib_oversub_x") not in (None, "", "MISSING_INPUT") else None
     _treps = _Dec(str(state.get("treps_rate_pct") or "6.50"))
     _fd7 = _Dec(str(state.get("fd_7d_rate_pct") or "5.50"))
     _gmp = dyn["gmp_inr"]
@@ -646,7 +658,7 @@ def get_deal_summary(deal_id: str, x_actor_role: str = Header("MAKER")) -> Dict[
         proposed_bid_cr=_bid_val,
         cap_price=_cap_p,
         lot_size=dyn["lot_size"],
-        max_qib_shares=dyn["max_qib_shares"] or 8512014,
+        max_qib_shares=dyn["max_qib_shares"],
         expected_oversub_x=_oversub,
         treps_rate_pct=_treps,
         fd_7d_rate_pct=_fd7,
@@ -654,9 +666,9 @@ def get_deal_summary(deal_id: str, x_actor_role: str = Header("MAKER")) -> Dict[
         gmp_timestamp=dyn["gmp_timestamp"] or ("16 Oct 2026 (Approved Snapshot)" if _gmp else ""),
     )
     _m14 = next((m for m in metrics if m["metric_code"] == "M-14"), None)
-    _ff_str = str(_m14["display_value"]).replace("%", "") if (_m14 and _m14.get("display_value") not in (None, "MISSING_INPUT")) else "21.25"
+    _ff_str = str(_m14["display_value"]).replace("%", "") if (_m14 and _m14.get("display_value") not in (None, "MISSING_INPUT", "N/A")) else None
     _cr_field = field_lookup.get(("CREDIT_RATING", "AS_OF_OFFER"))
-    _cr_str = str(_cr_field["raw_value"]) if _cr_field else (dyn["credit_rating"] or "UNRATED")
+    _cr_str = str(_cr_field["raw_value"]) if _cr_field else (dyn["credit_rating"] or "")
 
     au_policy_suite = evaluate_au_policy_suite(
         profile=str(state.get("profile") or "MAINBOARD"),
@@ -668,7 +680,7 @@ def get_deal_summary(deal_id: str, x_actor_role: str = Header("MAKER")) -> Dict[
             "existing_cme_sep_cr": state.get("existing_cme_sep_cr"),
             "existing_equity_cr": state.get("existing_equity_cr"),
             "existing_mb_ipo_pipeline_cr": state.get("existing_mb_ipo_pipeline_cr"),
-            "mcap_cap_cr": str(_mcap_val),
+            "mcap_cap_cr": str(_mcap_val) if _mcap_val is not None else None,
             "free_float_pct": _ff_str,
             "profitable_years": 3,
             "credit_rating": _cr_str,
@@ -676,10 +688,10 @@ def get_deal_summary(deal_id: str, x_actor_role: str = Header("MAKER")) -> Dict[
             "has_material_litigation": dyn["has_material_litigation"],
             "litigation_note": dyn["litigation_note"],
             "minor_statutory_delay": dyn["minor_statutory_delay"],
-            "cap_price": str(_cap_p),
+            "cap_price": str(_cap_p) if _cap_p is not None else None,
             "bid_route": str(state.get("bid_route") or "QIB_NON_ANCHOR"),
             "stop_loss_waiver": bool(state.get("stop_loss_waiver")),
-            "post_issue_shares": str(_post_sh),
+            "post_issue_shares": str(_post_sh) if _post_sh is not None else None,
         },
         treasury=au_treasury,
         is_auditor_readonly=is_readonly,
