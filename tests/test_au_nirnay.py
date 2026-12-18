@@ -390,9 +390,11 @@ def test_tc08_four_eyes_approval_lock(isolated_workspace: Dict[str, Any]) -> Non
     )
     assert r_same.status_code == 409
 
-    # Restore distinct maker_id and approve as CHECKER -> 200 OK
+    # Restore distinct maker_id and clear blocking policy/exceptions so working approval -> 200 OK
     conn = db_mod.get_conn()
-    conn.execute("UPDATE deal_state SET maker_id='maker_dcm_01' WHERE deal_id=?", (deal_id,))
+    conn.execute("UPDATE deal_state SET maker_id='maker_dcm_01', overall_policy_status='PASS' WHERE deal_id=?", (deal_id,))
+    conn.execute("UPDATE compliance_tests SET status='PASS' WHERE deal_id=?", (deal_id,))
+    conn.execute("UPDATE exceptions SET adjudication_status='RESOLVED' WHERE deal_id=?", (deal_id,))
     conn.commit()
     conn.close()
     r_ok = client.post(
@@ -401,7 +403,7 @@ def test_tc08_four_eyes_approval_lock(isolated_workspace: Dict[str, Any]) -> Non
         headers=chk_hdrs,
     )
     assert r_ok.status_code == 200
-    assert r_ok.json()["approval_status"] == "CHECKER_APPROVED"
+    assert r_ok.json()["approval_status"] in ("CHECKER_APPROVED", "CHECKER_APPROVED_WORKING")
     assert r_ok.json()["checker_id"] == "checker_dcm_02"
 
 
@@ -1125,3 +1127,144 @@ def test_tc25_hybrid_rhp_copilot_semantic_retrieval_and_abstention(isolated_work
     assert res_abs["engine_used"] == "ABSTENTION_LOW_RELEVANCE"
     assert "Insufficient grounded evidence" in res_abs["answer"]
     assert res_abs["citations"] == []
+
+
+def test_tc26_no_duplicate_routes_and_authenticated_downloads_return_valid_files(isolated_workspace: Dict[str, Any]):
+    """TC-26: Zero duplicate FastAPI routes + authenticated downloads return real binary files & 404 on missing version."""
+    from collections import Counter
+    from backend.api_server import app
+
+    deal_id = isolated_workspace["deal_id"]
+    p2_mod.run_phase2(deal_id, version="v1.0", verbose=False)
+    p3_mod.run_phase3(deal_id, version="v1.0", verbose=False)
+
+    route_keys = [
+        (m, r.path)
+        for r in app.routes
+        if hasattr(r, "methods") and r.path.startswith("/api/")
+        for m in r.methods
+        if m not in ("HEAD", "OPTIONS")
+    ]
+    dups = {k: v for k, v in Counter(route_keys).items() if v > 1}
+    assert not dups, f"Duplicate API route registrations detected: {dups}"
+
+    client = TestClient(app)
+    maker_hdrs = _auth_headers(client, "maker_dcm_01", "AU-Maker#2026")
+    auditor_hdrs = _auth_headers(client, "auditor_acb_01", "AU-Auditor#2026")
+
+    r_xlsx = client.get(f"/api/v1/deals/{deal_id}/download/excel?version=v1.0", headers=maker_hdrs)
+    assert r_xlsx.status_code == 200
+    assert "spreadsheetml" in r_xlsx.headers.get("content-type", "")
+    assert r_xlsx.content[:2] == b"PK" and len(r_xlsx.content) > 5000
+
+    r_pdf = client.get(f"/api/v1/deals/{deal_id}/download/ic_note_pdf?version=v1.0", headers=maker_hdrs)
+    assert r_pdf.status_code == 200
+    assert "application/pdf" in r_pdf.headers.get("content-type", "")
+    assert r_pdf.content[:5] == b"%PDF-" and len(r_pdf.content) > 5000
+
+    r_csv = client.get(f"/api/v1/deals/{deal_id}/download/audit_csv?version=v1.0", headers=maker_hdrs)
+    assert r_csv.status_code == 200
+    assert "text/csv" in r_csv.headers.get("content-type", "")
+    assert b"event_hash" in r_csv.content[:300]
+
+    # Nonexistent version must return 404 (never silently serve v1.0)
+    r_missing = client.get(f"/api/v1/deals/{deal_id}/download/excel?version=v9.9", headers=maker_hdrs)
+    assert r_missing.status_code == 404
+
+    # Unauthorized / unauthenticated checks
+    assert client.get(f"/api/v1/deals/{deal_id}/download/excel?version=v1.0").status_code == 401
+    assert client.get(f"/api/v1/deals/{deal_id}/download/treasury_internal?version=v1.0", headers=auditor_hdrs).status_code == 403
+
+
+def test_tc27_policy_engine_has_zero_tonbo_fallbacks_when_shares_and_lot_deleted(isolated_workspace: Dict[str, Any]):
+    """TC-27: Deleting POST_ISSUE_SHARES and BID_LOT_SIZE must fail closed with zero 57282100/21/4009.75 leakage."""
+    import json
+    from backend import policy_engine
+
+    deal_id = isolated_workspace["deal_id"]
+    conn = db_mod.get_conn()
+    conn.execute(
+        "DELETE FROM extracted_fields WHERE deal_id=? AND field_name IN ('POST_ISSUE_SHARES', 'BID_LOT_SIZE')",
+        (deal_id,),
+    )
+    conn.commit()
+    conn.close()
+
+    p2_mod.run_phase2(deal_id, version="v1.0", verbose=False)
+    pol_res = policy_engine.evaluate_deal_policy(deal_id, version="v1.0")
+    blob = json.dumps(pol_res, default=str)
+
+    assert "57282100" not in blob, "Tonbo POST_ISSUE_SHARES fallback leaked!"
+    assert "4009.75" not in blob, "Tonbo Mcap fallback leaked!"
+    assert str(pol_res.get("overall_status", "")).upper() in ("BLOCKED", "FAIL", "MISSING_INPUT")
+
+
+def test_tc28_checker_cannot_approve_blocked_deal_as_compliance_cleared(isolated_workspace: Dict[str, Any]):
+    """TC-28: BLOCKED deals reject APPROVE_WORKING (HTTP 409) and require explicit MARK_DEVIATION_REVIEW with rationale."""
+    deal_id = isolated_workspace["deal_id"]
+    conn = db_mod.get_conn()
+    conn.execute("UPDATE deal_state SET overall_policy_status='BLOCKED' WHERE deal_id=?", (deal_id,))
+    conn.commit()
+    conn.close()
+
+    client = TestClient(api_mod.app)
+    chk_hdrs = _auth_headers(client, "checker_dcm_02", "AU-Checker#2026")
+
+    r_deny = client.post(
+        f"/api/v1/deals/{deal_id}/approve",
+        json={"action": "APPROVE_WORKING", "rationale": "Looks fine"},
+        headers=chk_hdrs,
+    )
+    assert r_deny.status_code == 409
+    assert "COMPLIANCE_BLOCKED" in r_deny.text
+
+    r_short = client.post(
+        f"/api/v1/deals/{deal_id}/approve",
+        json={"action": "MARK_DEVIATION_REVIEW", "rationale": "too short"},
+        headers=chk_hdrs,
+    )
+    assert r_short.status_code == 400
+
+    r_dev = client.post(
+        f"/api/v1/deals/{deal_id}/approve",
+        json={
+            "action": "MARK_DEVIATION_REVIEW",
+            "rationale": "Escalating POL-09 Singapore High Court litigation to AU Bank IC for explicit deviation review.",
+        },
+        headers=chk_hdrs,
+    )
+    assert r_dev.status_code == 200
+    assert r_dev.json()["approval_status"] == "DEVIATION_REVIEW_REQUIRED"
+
+
+def test_tc29_auditor_redaction_and_scoped_media_tokens(isolated_workspace: Dict[str, Any]):
+    """TC-29: AUDITOR_READONLY gets redacted /desk/portfolio + 60s media tokens enforce deal scope and reject session tokens in URLs."""
+    deal_id = isolated_workspace["deal_id"]
+    p2_mod.run_phase2(deal_id, version="v1.0", verbose=False)
+
+    client = TestClient(api_mod.app)
+    maker_hdrs = _auth_headers(client, "maker_dcm_01", "AU-Maker#2026")
+    auditor_hdrs = _auth_headers(client, "auditor_acb_01", "AU-Auditor#2026")
+
+    r_desk = client.get("/api/v1/desk/portfolio", headers=auditor_hdrs)
+    assert r_desk.status_code == 200
+    body = r_desk.json()
+    assert body.get("capital_base", {}).get("net_worth_cr") == "[REDACTED]"
+
+    raw_session_tok = maker_hdrs["Authorization"].split(" ", 1)[1]
+    r_url_leak = client.get(f"/api/v1/deals/{deal_id}/download/excel?version=v1.0&media_token={raw_session_tok}")
+    assert r_url_leak.status_code in (401, 403)
+
+    r_mt = client.post(
+        "/api/v1/auth/media-token",
+        json={"deal_id": deal_id, "resource_type": "download", "resource_id": "excel"},
+        headers=maker_hdrs,
+    )
+    assert r_mt.status_code == 200
+    mt = r_mt.json()["media_token"]
+
+    r_ok = client.get(f"/api/v1/deals/{deal_id}/download/excel?version=v1.0&media_token={mt}")
+    assert r_ok.status_code == 200 and r_ok.content[:2] == b"PK"
+
+    r_wrong = client.get(f"/api/v1/deals/{deal_id}/download/ic_note_pdf?version=v1.0&media_token={mt}")
+    assert r_wrong.status_code == 403

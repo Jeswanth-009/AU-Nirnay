@@ -188,12 +188,16 @@ def evaluate_policy_rules(
 
     # Delegate core AU policy evaluation to the single authoritative engine (backend.au_treasury_engine)
     prof_years = sum(1 for x in (pat_24, pat_25, pat_26) if isinstance(x, Decimal) and x > 0)
-    lot_sz_val = _get_live_dec(live_fields, "BID_LOT_SIZE", "AS_OF_OFFER") or Decimal("21")
+    lot_sz_val = _get_live_dec(live_fields, "BID_LOT_SIZE", "AS_OF_OFFER")
+    post_sh_ctx = metrics_ctx.get("post_issue_shares")
+    tr_ctx = metrics_ctx.get("track_record_years")
+    oversub_ctx = deal_state.get("expected_qib_oversub_x")
+    oversub_dec = Decimal(str(oversub_ctx)) if oversub_ctx not in (None, "", "MISSING_INPUT") else Decimal("25")
     auth_treasury = compute_treasury_working(
         proposed_bid_cr=bid_cr,
         cap_price=cap_price,
-        lot_size=int(lot_sz_val) if cap_price else None,
-        expected_oversub_x=Decimal("25"),
+        lot_size=int(lot_sz_val) if (cap_price and lot_sz_val is not None) else None,
+        expected_oversub_x=oversub_dec,
     )
     auth_suite = evaluate_au_policy_suite(
         profile=profile_cfg["profile"],
@@ -201,13 +205,13 @@ def evaluate_policy_rules(
         deal_inputs={
             "deal_id": deal_id,
             "mcap_cap_cr": str(mcap_cr) if isinstance(mcap_cr, Decimal) else None,
-            "post_issue_shares": str(metrics_ctx.get("post_issue_shares") or "57282100"),
+            "post_issue_shares": str(post_sh_ctx) if post_sh_ctx not in (None, "", "MISSING_INPUT") else None,
             "post_issue_public_float_pct": str(public_ff * Decimal("100")) if isinstance(public_ff, Decimal) else None,
             "ex_anchor_float_pct": str(ex_anchor_ff * Decimal("100")) if isinstance(ex_anchor_ff, Decimal) else None,
             "profitable_years": prof_years,
             "accounting_basis_note": str(metrics_ctx.get("accounting_basis_note") or ""),
             "credit_rating": rating_s or "",
-            "track_record_years": int(metrics_ctx.get("track_record_years") or 10),
+            "track_record_years": int(tr_ctx) if tr_ctx not in (None, "", "MISSING_INPUT") else None,
             "cap_price": str(cap_price) if cap_price else None,
             "bid_route": bid_route,
             "stop_loss_waiver": sl_waiver,
@@ -437,3 +441,58 @@ def evaluate_policy_rules(
         "profile": profile_cfg["profile"],
         "bank_mode": bank_mode,
     }
+
+
+def evaluate_deal_policy(deal_id: str, version: str = "v1.0") -> Dict[str, Any]:
+    """Convenience wrapper loading live SQLite deal_state & extracted_fields and returning the authoritative policy suite."""
+    import backend.db as db_mod
+    from backend.au_treasury_engine import load_dynamic_deal_inputs
+
+    conn = db_mod.get_conn()
+    ds = dict(conn.execute("SELECT * FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone() or {})
+    dyn = load_dynamic_deal_inputs(conn, deal_id, ds)
+    ef_rows = conn.execute(
+        "SELECT field_name, period, raw_value FROM extracted_fields WHERE deal_id=? ORDER BY confidence DESC",
+        (deal_id,),
+    ).fetchall()
+    cm_rows = {
+        r["metric_code"]: dict(r)
+        for r in conn.execute("SELECT metric_code, display_value, exception_status FROM calculated_metrics WHERE deal_id=? AND version=?", (deal_id, version)).fetchall()
+    }
+    conn.close()
+
+    ef = {(r["field_name"], r["period"]): str(r["raw_value"]) for r in ef_rows}
+    post_sh = dyn.get("post_issue_shares")
+    cap_p = dyn.get("cap_price")
+    mcap_cr = None
+    if post_sh and cap_p:
+        mcap_cr = str((Decimal(post_sh) * cap_p) / Decimal("1e7"))
+
+    lot_sz = dyn.get("lot_size")
+    bid_cr_raw = ds.get("proposed_bid_cr")
+    oversub_raw = ds.get("expected_qib_oversub_x")
+    treasury = compute_treasury_working(
+        proposed_bid_cr=Decimal(str(bid_cr_raw)) if bid_cr_raw else None,
+        cap_price=cap_p,
+        lot_size=lot_sz,
+        max_qib_shares=dyn.get("max_qib_shares") or 0,
+        expected_oversub_x=Decimal(str(oversub_raw)) if oversub_raw else Decimal("25"),
+    )
+    return evaluate_au_policy_suite(
+        profile=str(ds.get("profile") or "MAINBOARD"),
+        bank_mode=str(ds.get("bank_mode") or "AU_SFB"),
+        deal_inputs={
+            "deal_id": deal_id,
+            "mcap_cap_cr": mcap_cr,
+            "post_issue_shares": post_sh,
+            "credit_rating": dyn.get("credit_rating"),
+            "track_record_years": dyn.get("track_record_years"),
+            "cap_price": str(cap_p) if cap_p else None,
+            "profitable_years": sum(
+                1 for p in ("FY24", "FY25", "FY26")
+                if ef.get(("RESTATED_PAT", p)) and Decimal(str(ef[("RESTATED_PAT", p)]).replace(",", "")) > 0
+            ),
+            "accounting_basis_note": dyn.get("accounting_basis_note") or "",
+        },
+        treasury=treasury,
+    )

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional
@@ -7,6 +8,7 @@ from typing import Any, Dict, List, Optional
 import backend.db as db_mod
 
 Q2 = Decimal("0.01")
+APP_MODE = os.getenv("AU_APP_MODE", "DEMO").strip().upper()
 
 
 def _d(val: Any, default: str = "0") -> Decimal:
@@ -34,6 +36,8 @@ def init_bank_desk_tables() -> None:
             policy_verified_by TEXT,
             policy_verified_at TEXT,
             policy_source_ref TEXT,
+            provenance TEXT NOT NULL DEFAULT 'SANDBOX_SEED',
+            as_of_utc TEXT,
             updated_at TEXT NOT NULL
         )
         """
@@ -48,30 +52,40 @@ def init_bank_desk_tables() -> None:
             committed_bid_cr TEXT NOT NULL,
             expected_allotment_cr TEXT NOT NULL DEFAULT '0.00',
             status TEXT NOT NULL DEFAULT 'ACTIVE', -- ACTIVE | RELEASED | ALLOTTED
+            provenance TEXT NOT NULL DEFAULT 'SANDBOX_SEED',
+            as_of_utc TEXT,
             updated_by TEXT NOT NULL,
             updated_at TEXT NOT NULL
         )
         """
     )
 
+    # Idempotent column migrations for existing DBs
+    for tbl in ("bank_capital_config", "bank_portfolio_exposures"):
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+        if "provenance" not in cols:
+            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN provenance TEXT NOT NULL DEFAULT 'SANDBOX_SEED'")
+        if "as_of_utc" not in cols:
+            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN as_of_utc TEXT")
+
     now = datetime.now(timezone.utc).isoformat()
     row = conn.execute("SELECT id FROM bank_capital_config WHERE id=1").fetchone()
-    if not row:
+    if not row and APP_MODE != "ENTERPRISE":
         conn.execute(
             """
             INSERT INTO bank_capital_config (
                 id, paid_up_cap_reserves_cr, net_worth_cr, capital_funds_cr,
                 sep_cme_existing_cr, existing_equity_portfolio_cr, policy_version,
-                policy_verified_by_human, policy_source_ref, updated_at
+                policy_verified_by_human, policy_source_ref, provenance, as_of_utc, updated_at
             ) VALUES (1, '19973.00', '19626.95', '21708.57', '902.71', '16.82',
-                      'AU_INVESTMENT_POLICY_2026_REV1', 0, 'Unverified Provisional Config', ?)
+                      'AU_INVESTMENT_POLICY_2026_REV1', 0, 'Unverified Provisional Config', 'SANDBOX_SEED', ?, ?)
             """,
-            (now,),
+            (now, now),
         )
 
-    # Seed baseline desk exposures once (matches AU Treasury portfolio register)
+    # Seed baseline desk exposures once in DEMO mode (never fabricate in ENTERPRISE mode)
     cnt = conn.execute("SELECT COUNT(*) FROM bank_portfolio_exposures").fetchone()[0]
-    if cnt == 0:
+    if cnt == 0 and APP_MODE != "ENTERPRISE":
         seed_items = [
             ("EXP-EQ-MPOWER", None, "M Power Microfinance Pvt Ltd", "EXISTING_EQUITY", "0.49", "0.49"),
             ("EXP-EQ-NPCI", None, "NPCI", "EXISTING_EQUITY", "15.45", "15.45"),
@@ -86,10 +100,10 @@ def init_bank_desk_tables() -> None:
                 """
                 INSERT INTO bank_portfolio_exposures (
                     exposure_id, deal_id, issuer_name, category,
-                    committed_bid_cr, expected_allotment_cr, status, updated_by, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', 'system_seed', ?)
+                    committed_bid_cr, expected_allotment_cr, status, provenance, as_of_utc, updated_by, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', 'SANDBOX_SEED', ?, 'system_seed', ?)
                 """,
-                (eid, did, name, cat, bid, allot, now),
+                (eid, did, name, cat, bid, allot, now, now),
             )
     conn.commit()
     conn.close()
@@ -103,7 +117,7 @@ def get_bank_desk_snapshot(exclude_deal_id: Optional[str] = None) -> Dict[str, A
     """
     init_bank_desk_tables()
     conn = db_mod.get_conn()
-    cfg = dict(conn.execute("SELECT * FROM bank_capital_config WHERE id=1").fetchone())
+    cfg_row = conn.execute("SELECT * FROM bank_capital_config WHERE id=1").fetchone()
     rows = [
         dict(r)
         for r in conn.execute(
@@ -111,6 +125,48 @@ def get_bank_desk_snapshot(exclude_deal_id: Optional[str] = None) -> Dict[str, A
         ).fetchall()
     ]
     conn.close()
+
+    if not cfg_row:
+        return {
+            "bank_desk_provenance": "MISSING_CME_DATA",
+            "capital_base": {
+                "paid_up_cap_reserves_cr": "MISSING_CME_DATA",
+                "net_worth_cr": "MISSING_CME_DATA",
+                "capital_funds_cr": "MISSING_CME_DATA",
+                "sep_cme_existing_cr": "MISSING_CME_DATA",
+            },
+            "limits_cr": {
+                "agg_cme_40_cap": "0.00",
+                "direct_cme_20_cap": "0.00",
+                "mainboard_15_cap": "0.00",
+                "single_scrip_10_cap": "0.00",
+                "sme_1_5_cap": "0.00",
+                "single_borrower_10_cap": "0.00",
+                "group_borrower_15_cap": "0.00",
+            },
+            "active_exposures_cr": {
+                "existing_equity": "0.00",
+                "mainboard_pipeline": "0.00",
+                "sme_pipeline": "0.00",
+                "total_direct_pipeline": "0.00",
+            },
+            "available_headroom_cr": {
+                "direct_cme_20": "0.00",
+                "mainboard_15": "0.00",
+                "sme_1_5": "0.00",
+            },
+            "policy_governance": {
+                "policy_version": "UNVERIFIED",
+                "policy_verified_by_human": False,
+                "policy_verified_by": None,
+                "policy_verified_at": None,
+                "policy_source_ref": "Missing verified bank CME baseline",
+            },
+            "exposures": rows,
+        }
+
+    cfg = dict(cfg_row)
+    prov = str(cfg.get("provenance") or "SANDBOX_SEED")
 
     puc_res = _d(cfg["paid_up_cap_reserves_cr"])
     nw = _d(cfg["net_worth_cr"])
@@ -133,6 +189,7 @@ def get_bank_desk_snapshot(exclude_deal_id: Optional[str] = None) -> Dict[str, A
     gb_15_cap = (cap_funds * Decimal("0.15")).quantize(Q2, rounding=ROUND_HALF_UP)
 
     return {
+        "bank_desk_provenance": prov,
         "capital_base": {
             "paid_up_cap_reserves_cr": str(puc_res.quantize(Q2)),
             "net_worth_cr": str(nw.quantize(Q2)),

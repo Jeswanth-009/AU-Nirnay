@@ -660,3 +660,37 @@ export async function updateDealLifecycle(
   if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
   return data;
 }
+
+export async function downloadAuthenticatedArtifact(
+  dealId: string,
+  artifactType: string,
+  version?: string
+): Promise<void> {
+  const qs = version ? `?version=${encodeURIComponent(version)}` : "";
+  const res = await fetch(
+    `${API_BASE}/api/v1/deals/${dealId}/download/${encodeURIComponent(artifactType)}${qs}`,
+    { headers: _authHeaders() }
+  );
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const err = await res.json();
+      msg = err.detail?.message || err.detail || msg;
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
+  }
+  const blob = await res.blob();
+  const cd = res.headers.get("content-disposition") || "";
+  const m = cd.match(/filename="?([^"]+)"?/i);
+  const filename = m ? m[1] : `${dealId}_${artifactType}`;
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}

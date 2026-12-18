@@ -7,15 +7,28 @@ import json
 import os
 import secrets
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from fastapi import Depends, Header, HTTPException, Query, UploadFile, status
 
 from backend.db import get_conn
 
-JWT_SECRET = os.environ.get("AU_JWT_SECRET", "au-nirnay-local-dev-secret-set-env-in-prod")
+AU_APP_MODE = os.getenv("AU_APP_MODE", "DEMO").strip().upper()
+if AU_APP_MODE not in ("DEMO", "ENTERPRISE"):
+    raise RuntimeError(f"Invalid AU_APP_MODE='{AU_APP_MODE}'. Expected 'DEMO' or 'ENTERPRISE'.")
+
+JWT_SECRET = os.environ.get("AU_JWT_SECRET", "").strip()
+if AU_APP_MODE == "ENTERPRISE":
+    if not JWT_SECRET or len(JWT_SECRET) < 32 or JWT_SECRET.startswith("dev-") or "changeme" in JWT_SECRET.lower():
+        raise RuntimeError(
+            "AU_APP_MODE=ENTERPRISE requires a strong AU_JWT_SECRET (>=32 chars) via environment variable. Refusing to start."
+        )
+elif not JWT_SECRET:
+    JWT_SECRET = "au-nirnay-local-demo-secret-do-not-use-in-prod-2026"
+
 JWT_TTL_SECONDS = int(os.environ.get("AU_JWT_TTL_SECONDS", "28800"))  # 8 hours
 MAX_UPLOAD_BYTES = int(os.environ.get("AU_MAX_UPLOAD_MB", "50")) * 1024 * 1024
 
@@ -88,16 +101,17 @@ def init_auth_tables() -> None:
         )
         """
     )
-    for actor_id, role, display_name, scope, plain_pw in DEFAULT_BANK_ACCOUNTS:
-        existing = conn.execute("SELECT actor_id FROM auth_users WHERE actor_id=?", (actor_id,)).fetchone()
-        if not existing:
-            conn.execute(
-                """
-                INSERT INTO auth_users (actor_id, role, display_name, deal_scope, password_hash, is_active)
-                VALUES (?, ?, ?, ?, ?, 1)
-                """,
-                (actor_id, role, display_name, scope, hash_password(plain_pw)),
-            )
+    if AU_APP_MODE != "ENTERPRISE":
+        for actor_id, role, display_name, scope, plain_pw in DEFAULT_BANK_ACCOUNTS:
+            existing = conn.execute("SELECT actor_id FROM auth_users WHERE actor_id=?", (actor_id,)).fetchone()
+            if not existing:
+                conn.execute(
+                    """
+                    INSERT INTO auth_users (actor_id, role, display_name, deal_scope, password_hash, is_active)
+                    VALUES (?, ?, ?, ?, ?, 1)
+                    """,
+                    (actor_id, role, display_name, scope, hash_password(plain_pw)),
+                )
     conn.commit()
     conn.close()
 
@@ -233,22 +247,175 @@ def get_current_user(
     return decode_and_verify_token(token)
 
 
+def create_media_token(
+    user: AuthUser,
+    deal_id: str,
+    resource_type: str,
+    resource_id: str,
+    ttl_sec: int = 60,
+) -> str:
+    now = int(time.time())
+    payload = {
+        "sub": user.actor_id,
+        "role": user.role,
+        "name": user.display_name,
+        "deal_scope": user.deal_scope,
+        "scope": "media",
+        "deal_id": deal_id,
+        "resource_type": resource_type,
+        "resource_id": resource_id,
+        "iat": now,
+        "exp": now + ttl_sec,
+        "jti": f"media-{uuid.uuid4().hex}",
+    }
+    h_b64 = _b64url_encode(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8"))
+    p_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    signing_input = f"{h_b64}.{p_b64}".encode("ascii")
+    sig = hmac.new(JWT_SECRET.encode("utf-8"), signing_input, hashlib.sha256).digest()
+    return f"{h_b64}.{p_b64}.{_b64url_encode(sig)}"
+
+
+def decode_raw_jwt_claims(token: str) -> dict:
+    parts = token.strip().split(".")
+    if len(parts) != 3:
+        raise ValueError("Malformed JWT")
+    h_b64, p_b64, sig_b64 = parts
+    signing_input = f"{h_b64}.{p_b64}".encode("ascii")
+    expected_sig = hmac.new(JWT_SECRET.encode("utf-8"), signing_input, hashlib.sha256).digest()
+    actual_sig = _b64url_decode(sig_b64)
+    if not hmac.compare_digest(expected_sig, actual_sig):
+        raise ValueError("Invalid signature")
+    header = json.loads(_b64url_decode(h_b64).decode("utf-8"))
+    if header.get("alg") != "HS256":
+        raise ValueError("Unsupported algorithm")
+    payload = json.loads(_b64url_decode(p_b64).decode("utf-8"))
+    if int(payload.get("exp", 0)) < int(time.time()):
+        raise ValueError("Token expired")
+    return payload
+
+
+def verify_media_token(
+    token: str,
+    expected_deal_id: str,
+    expected_type: str,
+    expected_resource_id: str,
+) -> AuthUser:
+    try:
+        claims = decode_raw_jwt_claims(token)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=f"Invalid media token: {exc}",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if claims.get("scope") != "media":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="General session tokens are not allowed in URL query parameters; request a 60s media token.",
+        )
+    if expected_deal_id != "*" and claims.get("deal_id") != expected_deal_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Media token deal scope mismatch.")
+    if claims.get("resource_type") != expected_type:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Media token resource_type mismatch.")
+    if expected_resource_id != "*" and claims.get("resource_id") != expected_resource_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Media token not valid for this specific resource.")
+    return AuthUser(
+        actor_id=str(claims["sub"]),
+        role=str(claims["role"]).upper(),
+        display_name=str(claims.get("name") or claims["sub"]),
+        deal_scope=str(claims.get("deal_scope") or "*"),
+        jti=str(claims["jti"]),
+        exp=int(claims["exp"]),
+    )
+
+
 def get_current_user_for_media(
     authorization: Optional[str] = Header(None),
+    media_token: Optional[str] = Query(None),
     token: Optional[str] = Query(None),
+    expected_deal_id: str = "*",
+    expected_type: str = "download",
+    expected_resource_id: str = "*",
 ) -> AuthUser:
     """
-    Authenticated dependency for browser-rendered media/downloads (<img> crops, PDF.js, file downloads):
-    accepts Authorization: Bearer <jwt> OR signed ?token=<jwt> (verified against HS256 + expiry + revocation).
+    Authenticated dependency for media/downloads:
+    accepts Authorization: Bearer <session_jwt> OR short-lived ?media_token=<60s_scoped_jwt>.
+    Rejects general session JWTs passed in ?media_token= or ?token= with HTTP 403.
     """
-    raw = _extract_bearer(authorization) or (token.strip() if token else None)
-    if not raw:
+    bearer = _extract_bearer(authorization)
+    if bearer:
+        return decode_and_verify_token(bearer)
+    raw_mt = (media_token or token or "").strip()
+    if not raw_mt:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required to access protected bank files/crops.",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    return decode_and_verify_token(raw)
+    return verify_media_token(raw_mt, expected_deal_id, expected_type, expected_resource_id)
+
+
+AUDITOR_REDACTED_KEYS = {
+    "paid_up_cap_reserves_cr",
+    "paid_up_capital_reserves_cr",
+    "net_worth_cr",
+    "capital_funds_cr",
+    "tier1_capital_cr",
+    "sep_cme_existing_cr",
+    "existing_cme_cr",
+    "existing_equity",
+    "mainboard_pipeline",
+    "sme_pipeline",
+    "total_direct_pipeline",
+    "direct_cme_pipeline_cr",
+    "mainboard_pipeline_cr",
+    "active_pipeline_cr",
+    "committed_bid_cr",
+    "expected_allotment_cr",
+    "committed_exposure_cr",
+    "proposed_bid_cr",
+    "remaining_headroom_cr",
+    "direct_cme_20",
+    "mainboard_15",
+    "sme_1_5",
+    "internal_limit_cr",
+    "agg_cme_40_cap",
+    "direct_cme_20_cap",
+    "mainboard_15_cap",
+    "single_scrip_10_cap",
+    "sme_1_5_cap",
+    "single_borrower_10_cap",
+    "group_borrower_15_cap",
+    "pipeline_deals",
+    "counterparty_exposures",
+    "internal_notes",
+}
+
+
+def redact_for_role(payload: Any, role: str) -> Any:
+    """Enforces server-side confidentiality masking BEFORE JSON serialization."""
+    if str(role or "").upper() != "AUDITOR_READONLY":
+        return payload
+    if isinstance(payload, dict):
+        out: dict = {}
+        is_restricted = str(payload.get("confidentiality", "")).upper() in (
+            "RESTRICTED",
+            "CONFIDENTIAL",
+            "INTERNAL_BANK",
+            "INTERNAL_RESTRICTED",
+        )
+        for k, v in payload.items():
+            kl = k.lower()
+            if kl in AUDITOR_REDACTED_KEYS:
+                out[k] = "[REDACTED]"
+            elif is_restricted and kl in ("raw_value", "normalized_value", "snippet", "clause_text", "value_display", "display_value"):
+                out[k] = "[REDACTED]"
+            else:
+                out[k] = redact_for_role(v, role)
+        return out
+    if isinstance(payload, list):
+        return [redact_for_role(item, role) for item in payload]
+    return payload
 
 
 def require_roles(*allowed_roles: str) -> Callable[[AuthUser], AuthUser]:

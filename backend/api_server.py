@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
@@ -26,6 +26,7 @@ from backend.db import (
     CONFIG_DIR,
     CROPS_DIR,
     DB_PATH,
+    ROOT,
     UPLOAD_DIR,
     append_audit,
     ensure_deal,
@@ -62,17 +63,23 @@ from backend.phase1_run import ingest_single_document
 from backend.phase2_engine import run_phase2
 from backend.phase3_ocr_and_ic import convert_docx_to_pdf, run_phase3, run_scanned_policy_ocr
 from backend.security import (
+    AU_APP_MODE,
     AuthUser,
+    _extract_bearer,
     assert_confidentiality_access,
     assert_deal_access,
     authenticate_user,
     create_access_token,
+    create_media_token,
+    decode_and_verify_token,
     get_current_user,
     get_current_user_for_media,
     init_auth_tables,
     read_validated_upload,
+    redact_for_role,
     require_roles,
     revoke_token,
+    verify_media_token,
 )
 
 APP_MODE = os.getenv("APP_MODE", "LOCAL").upper()
@@ -149,6 +156,28 @@ def auth_me(user: AuthUser = Depends(get_current_user)) -> Dict[str, Any]:
         "deal_scope": user.deal_scope,
         "exp": user.exp,
     }
+
+
+class MediaTokenReq(BaseModel):
+    deal_id: str
+    resource_type: str = "download"  # download | pdf | crop
+    resource_id: str = "*"
+
+
+@app.post("/api/v1/auth/media-token")
+def issue_media_token(
+    req: MediaTokenReq,
+    user: AuthUser = Depends(get_current_user),
+) -> Dict[str, Any]:
+    assert_deal_access(user, req.deal_id)
+    mt = create_media_token(
+        user=user,
+        deal_id=req.deal_id,
+        resource_type=req.resource_type,
+        resource_id=req.resource_id,
+        ttl_sec=60,
+    )
+    return {"media_token": mt, "expires_in_sec": 60}
 
 
 @app.on_event("startup")
@@ -263,7 +292,9 @@ class RegenerateReq(BaseModel):
 
 
 class ApproveReq(BaseModel):
-    approval_note: str
+    action: str = "APPROVE_WORKING"  # SUBMIT_DRAFT | APPROVE_WORKING | MARK_DEVIATION_REVIEW | RETURN_FOR_CORRECTION
+    approval_note: str = ""
+    rationale: str = ""
 
 
 class IcSectionReviewReq(BaseModel):
@@ -273,7 +304,7 @@ class IcSectionReviewReq(BaseModel):
 
 @app.get("/api/v1/health")
 def health() -> Dict[str, Any]:
-    return {"status": "ok", "mode": APP_MODE, "db_exists": DB_PATH.exists()}
+    return {"status": "ok", "mode": APP_MODE, "app_mode": AU_APP_MODE, "db_exists": DB_PATH.exists()}
 
 
 @app.get("/api/v1/profiles")
@@ -400,7 +431,7 @@ def ask_rhp_copilot(
         conn.close()
         raise HTTPException(status_code=400, detail=str(exc))
     conn.close()
-    return result
+    return redact_for_role(result, user.role)
 
 
 @app.post("/api/v1/deals/{deal_id}/run-pipeline")
@@ -800,7 +831,7 @@ def get_deal_summary(
     _p4_conn.close()
     _lifecycle = infer_lifecycle_stage(deal_id)
 
-    return {
+    return redact_for_role({
         "deal": state,
         "app_mode": APP_MODE,
         "active_role": role,
@@ -832,13 +863,15 @@ def get_deal_summary(
         "board_directors": _board_rows,
         "lifecycle_stage": _lifecycle,
         "lifecycle_stages": [{"code": c, "label": l} for c, l in LIFECYCLE_STAGES],
-    }
+    }, role)
 
 
 @app.get("/api/v1/documents/{doc_id}/stream")
 def stream_document(
     doc_id: str,
-    user: AuthUser = Depends(get_current_user_for_media),
+    authorization: Optional[str] = Header(None),
+    media_token: Optional[str] = Query(None),
+    token: Optional[str] = Query(None),
 ) -> FileResponse:
     conn = get_conn()
     row = conn.execute(
@@ -848,6 +881,14 @@ def stream_document(
     conn.close()
     if not row:
         raise HTTPException(status_code=404, detail="Document not found")
+    user = get_current_user_for_media(
+        authorization=authorization,
+        media_token=media_token,
+        token=token,
+        expected_deal_id=row["deal_id"],
+        expected_type="pdf",
+        expected_resource_id=doc_id,
+    )
     assert_deal_access(user, row["deal_id"])
     assert_confidentiality_access(user, row["confidentiality"])
     if (user.role in READONLY_ROLES or APP_MODE == "SANDBOX") and _is_restricted_doc(dict(row)):
@@ -864,7 +905,9 @@ def stream_document(
 @app.get("/api/v1/crops/{filename}")
 def get_crop_image(
     filename: str,
-    user: AuthUser = Depends(get_current_user_for_media),
+    authorization: Optional[str] = Header(None),
+    media_token: Optional[str] = Query(None),
+    token: Optional[str] = Query(None),
 ) -> FileResponse:
     safe_name = Path(filename).name
     target = (CROPS_DIR / safe_name).resolve()
@@ -883,6 +926,14 @@ def get_crop_image(
         (f"%{safe_name}",),
     ).fetchone()
     conn.close()
+    user = get_current_user_for_media(
+        authorization=authorization,
+        media_token=media_token,
+        token=token,
+        expected_deal_id=row["deal_id"] if row else "*",
+        expected_type="crop",
+        expected_resource_id=safe_name,
+    )
     if row:
         assert_deal_access(user, row["deal_id"])
         assert_confidentiality_access(user, row["confidentiality"] or "PUBLIC")
@@ -1388,14 +1439,42 @@ def get_deal_diff(
 def checker_approve(
     deal_id: str,
     req: ApproveReq,
-    user: AuthUser = Depends(require_roles("CHECKER")),
+    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
 ) -> Dict[str, Any]:
     assert_deal_access(user, deal_id)
+    valid_actions = {"SUBMIT_DRAFT", "APPROVE_WORKING", "MARK_DEVIATION_REVIEW", "RETURN_FOR_CORRECTION"}
+    action = (req.action or "APPROVE_WORKING").strip().upper()
+    if action not in valid_actions:
+        raise HTTPException(status_code=400, detail=f"Invalid approval action '{action}'.")
+
+    if action == "SUBMIT_DRAFT":
+        conn = get_conn()
+        st = conn.execute("SELECT * FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
+        if not st:
+            conn.close()
+            raise HTTPException(status_code=404, detail="Deal not found")
+        ver = st["current_version"] or "v1.0"
+        rationale = (req.rationale or req.approval_note or "").strip()
+        conn.execute(
+            "UPDATE deal_state SET approval_status='MAKER_SUBMITTED', maker_id=?, updated_at=? WHERE deal_id=?",
+            (user.actor_id, utc_now_iso(), deal_id),
+        )
+        ev_hash = append_audit(conn, deal_id, ver, user.actor_id, "MAKER_SUBMIT", deal_id, "MAKER_SUBMITTED", rationale or "Submitted working draft for Checker review")
+        conn.close()
+        return {"deal_id": deal_id, "version": ver, "approval_status": "MAKER_SUBMITTED", "maker_id": user.actor_id, "audit_hash": ev_hash}
+
+    if user.role != "CHECKER":
+        raise HTTPException(status_code=403, detail="Only CHECKER role can review or approve submitted drafts.")
+
     conn = get_conn()
     st = conn.execute("SELECT * FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
     if not st:
         conn.close()
         raise HTTPException(status_code=404, detail="Deal not found")
+
+    ver = st["current_version"] or "v1.0"
+    rationale = (req.rationale or req.approval_note or "").strip()
+
     if st["maker_id"] and user.actor_id == st["maker_id"]:
         conn.close()
         raise HTTPException(
@@ -1403,290 +1482,192 @@ def checker_approve(
             detail=f"4-Eyes Governance Violation: checker_id ('{user.actor_id}') cannot equal maker_id ('{st['maker_id']}').",
         )
 
+    pol_rows = conn.execute(
+        "SELECT rule_id, status FROM compliance_tests WHERE deal_id=? AND version=?",
+        (deal_id, ver),
+    ).fetchall()
+    blocking_rules = [r["rule_id"] for r in pol_rows if str(r["status"]).upper() in ("FAIL", "BLOCKED")]
+    overall_policy = str(dict(st).get("overall_policy_status") or "").upper()
+    if overall_policy in ("FAIL", "BLOCKED") and not blocking_rules:
+        blocking_rules.append("OVERALL_POLICY_BLOCKED")
+    open_crit = conn.execute(
+        "SELECT COUNT(*) FROM exceptions WHERE deal_id=? AND version=? AND severity IN ('CRITICAL','HIGH') AND adjudication_status IN ('OPEN','NEEDS_REVIEW')",
+        (deal_id, ver),
+    ).fetchone()[0]
+    is_blocked = bool(blocking_rules) or open_crit > 0
+
+    if action == "APPROVE_WORKING":
+        if is_blocked:
+            conn.close()
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "COMPLIANCE_BLOCKED_APPROVAL_DENIED",
+                    "message": "Cannot grant CHECKER_APPROVED_WORKING while compliance gates are BLOCKED or critical exceptions remain open. Use MARK_DEVIATION_REVIEW with documented rationale or RETURN_FOR_CORRECTION.",
+                    "blocking_rules": blocking_rules,
+                    "open_critical_exceptions": int(open_crit),
+                },
+            )
+        new_status = "CHECKER_APPROVED_WORKING"
+    elif action == "MARK_DEVIATION_REVIEW":
+        if len(rationale) < 20:
+            conn.close()
+            raise HTTPException(status_code=400, detail="MARK_DEVIATION_REVIEW requires a written rationale of at least 20 characters.")
+        new_status = "DEVIATION_REVIEW_REQUIRED"
+    else:
+        if len(rationale) < 10:
+            conn.close()
+            raise HTTPException(status_code=400, detail="RETURN_FOR_CORRECTION requires a written reason of at least 10 characters.")
+        new_status = "RETURNED_FOR_CORRECTION"
+
     conn.execute(
-        "UPDATE deal_state SET approval_status='CHECKER_APPROVED', checker_id=?, updated_at=? WHERE deal_id=?",
-        (user.actor_id, utc_now_iso(), deal_id),
+        "UPDATE deal_state SET approval_status=?, checker_id=?, updated_at=? WHERE deal_id=?",
+        (new_status, user.actor_id, utc_now_iso(), deal_id),
     )
-    ev_hash = append_audit(conn, deal_id, st["current_version"], user.actor_id, "CHECKER_APPROVE", deal_id, "CHECKER_APPROVED", req.approval_note)
+    ev_hash = append_audit(conn, deal_id, ver, user.actor_id, f"CHECKER_{action}", deal_id, new_status, rationale)
     conn.close()
-    return {"deal_id": deal_id, "version": st["current_version"], "approval_status": "CHECKER_APPROVED", "checker_id": user.actor_id, "audit_hash": ev_hash}
+    return {"deal_id": deal_id, "version": ver, "approval_status": new_status, "checker_id": user.actor_id, "audit_hash": ev_hash}
 
 
-@app.get("/api/v1/deals/{deal_id}/download/{artifact}")
+ARTIFACT_SPECS: Dict[str, Dict[str, Any]] = {
+    "excel": {
+        "patterns": ["{prefix}_IPO_Working_{version}.xlsx", "{deal_id}_IPO_Working_{version}.xlsx"],
+        "media_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "restricted_for_auditor": False,
+    },
+    "ic_note": {
+        "patterns": ["{prefix}_IC_Note_{version}.docx", "{deal_id}_IC_Note_{version}.docx"],
+        "media_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "restricted_for_auditor": False,
+    },
+    "ic_note_docx": {
+        "patterns": ["{prefix}_IC_Note_{version}.docx", "{deal_id}_IC_Note_{version}.docx"],
+        "media_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "restricted_for_auditor": False,
+    },
+    "ic_note_pdf": {
+        "patterns": ["{prefix}_IC_Note_{version}.pdf", "{deal_id}_IC_Note_{version}.pdf"],
+        "media_type": "application/pdf",
+        "restricted_for_auditor": False,
+    },
+    "exceptions": {
+        "patterns": ["{slug}_Exception_Report_{version}.xlsx", "{prefix}_Exception_Report_{version}.xlsx"],
+        "media_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "restricted_for_auditor": False,
+    },
+    "exception_report": {
+        "patterns": ["{slug}_Exception_Report_{version}.xlsx", "{prefix}_Exception_Report_{version}.xlsx"],
+        "media_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "restricted_for_auditor": False,
+    },
+    "exceptions_csv": {
+        "patterns": ["{slug}_Exception_Report_{version}.csv", "{prefix}_Exception_Report_{version}.csv"],
+        "media_type": "text/csv; charset=utf-8",
+        "restricted_for_auditor": False,
+    },
+    "treasury_internal": {
+        "patterns": ["{prefix}_Treasury_Internal_{version}.xlsx"],
+        "media_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "restricted_for_auditor": True,
+    },
+}
+
+
+def _resolve_exact_artifact_path(deal_id: str, artifact_type: str, version: str) -> Optional[Path]:
+    spec = ARTIFACT_SPECS.get(artifact_type)
+    if not spec:
+        return None
+    prefix = "Tonbo" if deal_id.upper().startswith("TONBO") else deal_id
+    slug = deal_id.replace("-", "_")
+    search_roots = [
+        ARTIFACTS_DIR / deal_id / version,
+        ARTIFACTS_DIR / deal_id,
+        ARTIFACTS_DIR,
+        ROOT / "submission_pack" / "deliverables",
+    ]
+    for base in search_roots:
+        if not base.exists():
+            continue
+        for pat in spec["patterns"]:
+            cand = base / pat.format(prefix=prefix, deal_id=deal_id, slug=slug, version=version)
+            if cand.is_file() and cand.stat().st_size > 0 and cand.resolve().is_relative_to(base.resolve()):
+                return cand
+    return None
+
+
+@app.get("/api/v1/deals/{deal_id}/download/{artifact_type}")
 def download_artifact(
     deal_id: str,
-    artifact: str,
+    artifact_type: str,
     version: Optional[str] = None,
-    user: AuthUser = Depends(get_current_user_for_media),
+    authorization: Optional[str] = Header(None),
+    media_token: Optional[str] = Query(None),
+    token: Optional[str] = Query(None),
 ) -> Any:
+    user = get_current_user_for_media(
+        authorization=authorization,
+        media_token=media_token,
+        token=token,
+        expected_deal_id=deal_id,
+        expected_type="download",
+        expected_resource_id=artifact_type,
+    )
     assert_deal_access(user, deal_id)
-    allowed_artifacts = {"excel", "ic_note", "ic_note_pdf", "exceptions", "exceptions_csv", "audit_json", "audit_csv"}
-    if artifact not in allowed_artifacts:
-        raise HTTPException(status_code=400, detail="Unknown artifact type")
 
+    all_types = set(ARTIFACT_SPECS.keys()) | {"audit_json", "audit_csv"}
+    if artifact_type not in all_types:
+        raise HTTPException(status_code=400, detail=f"Unsupported artifact_type: {artifact_type}")
 
-class DeskCommitReq(BaseModel):
-    deal_id: str
-    issuer_name: Optional[str] = None
-    profile: str = "MAINBOARD"
-    committed_bid_cr: float
-    expected_allotment_cr: float = 0.0
-    status: str = "ACTIVE"
+    if artifact_type in ARTIFACT_SPECS and user.role == "AUDITOR_READONLY" and ARTIFACT_SPECS[artifact_type]["restricted_for_auditor"]:
+        raise HTTPException(status_code=403, detail="AUDITOR_READONLY cannot download restricted internal artifacts.")
 
-
-class PolicyVerifyReq(BaseModel):
-    policy_version: str = "AU_INVESTMENT_POLICY_2026_REV1"
-    policy_source_ref: str = "Board Approved AU Investment Policy"
-
-
-@app.get("/api/v1/desk/portfolio")
-def get_desk_portfolio(user: AuthUser = Depends(get_current_user)) -> Dict[str, Any]:
-    return get_bank_desk_snapshot()
-
-
-@app.post("/api/v1/desk/exposures/commit")
-def commit_desk_exposure(
-    req: DeskCommitReq,
-    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
-) -> Dict[str, Any]:
-    assert_deal_access(user, req.deal_id)
     conn = get_conn()
-    st = conn.execute("SELECT issuer_name, current_version, profile FROM deal_state WHERE deal_id=?", (req.deal_id,)).fetchone()
-    issuer = req.issuer_name or (st["issuer_name"] if st else req.deal_id)
-    prof = req.profile or (st["profile"] if st else "MAINBOARD")
-    ver = st["current_version"] if st else "v1.0"
-    from decimal import Decimal
-    snap = upsert_deal_desk_exposure(
-        deal_id=req.deal_id,
-        issuer_name=issuer,
-        profile=prof,
-        committed_bid_cr=Decimal(str(req.committed_bid_cr)),
-        expected_allotment_cr=Decimal(str(req.expected_allotment_cr)),
-        actor_id=user.actor_id,
-        status=req.status,
-    )
-    append_audit(
-        conn,
-        req.deal_id,
-        ver,
-        user.actor_id,
-        "DESK_EXPOSURE_COMMITTED",
-        req.deal_id,
-        f"INR {req.committed_bid_cr:.2f} Cr ({req.status})",
-        f"Updated shared AU Treasury Desk pipeline ({prof})",
-    )
-    conn.close()
-    return snap
-
-
-@app.get("/api/v1/deals/{deal_id}/evidence-graph/{node_id}")
-def get_evidence_graph(
-    deal_id: str,
-    node_id: str,
-    version: Optional[str] = None,
-    user: AuthUser = Depends(get_current_user),
-) -> Dict[str, Any]:
-    assert_deal_access(user, deal_id)
-    res = trace_evidence_node(deal_id, node_id, version=version)
-    if not res["upstream_lineage"] and not res["downstream_impact"]:
-        rebuild_deal_evidence_graph(deal_id, res["version"])
-        res = trace_evidence_node(deal_id, node_id, version=res["version"])
-    return res
-
-
-class LifecycleUpdateRequest(BaseModel):
-    stage: str
-    note: str = ""
-
-
-@app.post("/api/v1/deals/{deal_id}/lifecycle")
-def set_deal_lifecycle(
-    deal_id: str,
-    req: LifecycleUpdateRequest,
-    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
-) -> Dict[str, Any]:
-    assert_deal_access(user, deal_id)
     try:
-        new_stage = update_lifecycle_stage(deal_id, req.stage)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    conn = get_conn()
-    st = conn.execute("SELECT current_version FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
-    ver = st["current_version"] if st else "v1.0"
-    append_audit(
-        conn,
-        deal_id,
-        ver,
-        user.actor_id,
-        "UPDATE_LIFECYCLE_STAGE",
-        f"lifecycle:{new_stage}",
-        new_stage,
-        req.note or f"Advanced deal lifecycle to {new_stage}",
-    )
-    conn.close()
-    return {"deal_id": deal_id, "lifecycle_stage": new_stage}
+        row = conn.execute("SELECT current_version FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail=f"Deal {deal_id} not found.")
+        target_version = (version or row["current_version"] or "v1.0").strip()
 
-
-@app.post("/api/v1/desk/policy/verify")
-def verify_desk_policy(
-    req: PolicyVerifyReq,
-    user: AuthUser = Depends(require_roles("CHECKER")),
-) -> Dict[str, Any]:
-    snap = verify_bank_policy_by_checker(
-        checker_id=user.actor_id,
-        policy_version=req.policy_version,
-        policy_source_ref=req.policy_source_ref,
-    )
-    conn = get_conn()
-    append_audit(
-        conn,
-        "DESK-POLICY",
-        "v1.0",
-        user.actor_id,
-        "POLICY_CONFIG_VERIFIED",
-        req.policy_version,
-        "HUMAN_VERIFIED",
-        req.policy_source_ref,
-    )
-    conn.close()
-    return snap
-
-
-@app.get("/api/v1/deals/{deal_id}/evidence-graph/{node_id}")
-def get_evidence_graph(
-    deal_id: str,
-    node_id: str,
-    version: Optional[str] = None,
-    user: AuthUser = Depends(get_current_user),
-) -> Dict[str, Any]:
-    assert_deal_access(user, deal_id)
-    res = trace_evidence_node(deal_id, node_id, version=version)
-    if not res["upstream_lineage"] and not res["downstream_impact"]:
-        rebuild_deal_evidence_graph(deal_id, res["version"])
-        res = trace_evidence_node(deal_id, node_id, version=res["version"])
-    return res
-
-
-class LifecycleUpdateRequest(BaseModel):
-    stage: str
-    note: str = ""
-
-
-@app.post("/api/v1/deals/{deal_id}/lifecycle")
-def set_deal_lifecycle(
-    deal_id: str,
-    req: LifecycleUpdateRequest,
-    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
-) -> Dict[str, Any]:
-    assert_deal_access(user, deal_id)
-    try:
-        new_stage = update_lifecycle_stage(deal_id, req.stage)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    conn = get_conn()
-    st = conn.execute("SELECT current_version FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
-    ver = st["current_version"] if st else "v1.0"
-    append_audit(
-        conn,
-        deal_id,
-        ver,
-        user.actor_id,
-        "UPDATE_LIFECYCLE_STAGE",
-        f"lifecycle:{new_stage}",
-        new_stage,
-        req.note or f"Advanced deal lifecycle to {new_stage}",
-    )
-    conn.close()
-    return {"deal_id": deal_id, "lifecycle_stage": new_stage}
-    conn = get_conn()
-    st = conn.execute("SELECT current_version FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
-    ver = version or (st["current_version"] if st else "v1.0")
-    prefix = "Tonbo" if deal_id == "TONBO-2026" else deal_id
-    slug = deal_id.replace("-", "_")
-
-    if artifact == "excel":
-        p = ARTIFACTS_DIR / f"{prefix}_IPO_Working_{ver}.xlsx"
-        if not p.exists():
-            p = ARTIFACTS_DIR / f"{prefix}_IPO_Working_v1.0.xlsx"
-        conn.close()
-        return FileResponse(p, filename=p.name)
-
-    if artifact == "ic_note":
-        p = ARTIFACTS_DIR / f"{prefix}_IC_Note_{ver}.docx"
-        if not p.exists():
-            p = ARTIFACTS_DIR / f"{prefix}_IC_Note_v1.0.docx"
-        conn.close()
-        return FileResponse(p, filename=p.name)
-
-    if artifact == "ic_note_pdf":
-        p_pdf = ARTIFACTS_DIR / f"{prefix}_IC_Note_{ver}.pdf"
-        if not p_pdf.exists():
-            p_docx = ARTIFACTS_DIR / f"{prefix}_IC_Note_{ver}.docx"
-            if not p_docx.exists():
-                p_docx = ARTIFACTS_DIR / f"{prefix}_IC_Note_v1.0.docx"
-            if p_docx.exists():
-                converted = convert_docx_to_pdf(p_docx)
-                if converted:
-                    p_pdf = converted
-        conn.close()
-        if not p_pdf.exists():
-            raise HTTPException(status_code=404, detail="IC Note PDF not available")
-        return FileResponse(p_pdf, media_type="application/pdf", filename=p_pdf.name)
-
-    if artifact == "exceptions":
-        p = ARTIFACTS_DIR / f"{slug}_Exception_Report_{ver}.xlsx"
-        if not p.exists():
-            build_exception_report(conn, deal_id, ver, verbose=False)
-        conn.close()
-        return FileResponse(p, filename=p.name)
-
-    if artifact == "exceptions_csv":
-        p = ARTIFACTS_DIR / f"{slug}_Exception_Report_{ver}.csv"
-        if not p.exists():
-            build_exception_report(conn, deal_id, ver, verbose=False)
-        conn.close()
-        return FileResponse(p, media_type="text/csv", filename=p.name)
-
-    rows = [dict(r) for r in conn.execute("SELECT * FROM audit_events WHERE deal_id=? ORDER BY seq_no ASC", (deal_id,))]
-    chain = verify_audit_chain(conn)
-    conn.close()
-
-    if artifact == "audit_json":
-        return JSONResponse(content={"deal_id": deal_id, "version": ver, "chain_verification": chain, "events": rows})
-
-    if artifact == "audit_csv":
-        buf = io.StringIO()
-        if rows:
-            enriched = []
-            for r in rows:
-                actor = str(r.get("actor_id") or "SYSTEM")
-                arole = "CHECKER" if "checker" in actor.lower() else ("AUDITOR_READONLY" if "auditor" in actor.lower() else ("MAKER" if "maker" in actor.lower() else "SYSTEM"))
-                tref = str(r.get("target_ref") or r.get("entity_id") or "")
-                src_file, pg_sec = (tref.split("@", 1) + [""])[:2] if "@" in tref else (tref, str(r.get("action") or ""))
-                enriched.append({
-                    "seq_no": r.get("seq_no"),
-                    "timestamp": r.get("timestamp") or r.get("created_at") or "",
-                    "actor_id": actor,
-                    "actor_role": arole,
-                    "action": r.get("action") or "",
-                    "source_file": src_file,
-                    "page_or_section": pg_sec,
-                    "original_value": r.get("original_value") or r.get("value_before") or "",
-                    "revised_value": r.get("revised_value") or r.get("value_after") or "",
-                    "rationale": r.get("rationale") or "",
-                    "version": r.get("version") or ver,
-                    "prev_hash": r.get("prev_hash") or "",
-                    "event_hash": r.get("event_hash") or "",
-                })
-            writer = csv.DictWriter(buf, fieldnames=list(enriched[0].keys()))
+        if artifact_type in ("audit_json", "audit_csv"):
+            rows = [dict(r) for r in conn.execute("SELECT * FROM audit_events WHERE deal_id=? AND version=? ORDER BY seq_no ASC", (deal_id, target_version))]
+            if not rows and version is not None:
+                raise HTTPException(status_code=404, detail=f"No audit trail found for '{deal_id}' at version '{target_version}'.")
+            if not rows:
+                rows = [dict(r) for r in conn.execute("SELECT * FROM audit_events WHERE deal_id=? ORDER BY seq_no ASC", (deal_id,))]
+            chain = verify_audit_chain(conn)
+            if artifact_type == "audit_json":
+                return JSONResponse(content=redact_for_role({"deal_id": deal_id, "version": target_version, "chain_verification": chain, "events": rows}, user.role))
+            buf = io.StringIO()
+            fieldnames = ["seq_no", "timestamp_utc", "actor_id", "action", "target_ref", "after_value", "reason", "version", "prev_hash", "event_hash"]
+            writer = csv.DictWriter(buf, fieldnames=fieldnames)
             writer.writeheader()
-            writer.writerows(enriched)
-        return StreamingResponse(
-            iter([buf.getvalue()]),
-            media_type="text/csv",
-            headers={"Content-Disposition": f"attachment; filename=AU_Nirnay_Audit_{deal_id}_{ver}.csv"},
+            for r in rows:
+                writer.writerow({k: r.get(k, "") for k in fieldnames})
+            return StreamingResponse(
+                iter([buf.getvalue()]),
+                media_type="text/csv; charset=utf-8",
+                headers={
+                    "Content-Disposition": f"attachment; filename=AU_Nirnay_Audit_{deal_id}_{target_version}.csv",
+                    "X-AU-Artifact-Version": target_version,
+                    "Cache-Control": "no-store",
+                },
+            )
+    finally:
+        conn.close()
+
+    file_path = _resolve_exact_artifact_path(deal_id, artifact_type, target_version)
+    if not file_path:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Artifact '{artifact_type}' for deal '{deal_id}' at exact version '{target_version}' not found.",
         )
-    raise HTTPException(status_code=400, detail="Unknown artifact type")
+
+    return FileResponse(
+        path=str(file_path),
+        media_type=ARTIFACT_SPECS[artifact_type]["media_type"],
+        filename=file_path.name,
+        headers={"X-AU-Artifact-Version": target_version, "Cache-Control": "no-store"},
+    )
 
 
 class DeskCommitReq(BaseModel):
@@ -1703,9 +1684,14 @@ class PolicyVerifyReq(BaseModel):
     policy_source_ref: str = "Board Approved AU Investment Policy"
 
 
+class LifecycleUpdateRequest(BaseModel):
+    stage: str
+    note: str = ""
+
+
 @app.get("/api/v1/desk/portfolio")
 def get_desk_portfolio(user: AuthUser = Depends(get_current_user)) -> Dict[str, Any]:
-    return get_bank_desk_snapshot()
+    return redact_for_role(get_bank_desk_snapshot(), user.role)
 
 
 @app.post("/api/v1/desk/exposures/commit")
@@ -1741,54 +1727,6 @@ def commit_desk_exposure(
     )
     conn.close()
     return snap
-
-
-@app.get("/api/v1/deals/{deal_id}/evidence-graph/{node_id}")
-def get_evidence_graph(
-    deal_id: str,
-    node_id: str,
-    version: Optional[str] = None,
-    user: AuthUser = Depends(get_current_user),
-) -> Dict[str, Any]:
-    assert_deal_access(user, deal_id)
-    res = trace_evidence_node(deal_id, node_id, version=version)
-    if not res["upstream_lineage"] and not res["downstream_impact"]:
-        rebuild_deal_evidence_graph(deal_id, res["version"])
-        res = trace_evidence_node(deal_id, node_id, version=res["version"])
-    return res
-
-
-class LifecycleUpdateRequest(BaseModel):
-    stage: str
-    note: str = ""
-
-
-@app.post("/api/v1/deals/{deal_id}/lifecycle")
-def set_deal_lifecycle(
-    deal_id: str,
-    req: LifecycleUpdateRequest,
-    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
-) -> Dict[str, Any]:
-    assert_deal_access(user, deal_id)
-    try:
-        new_stage = update_lifecycle_stage(deal_id, req.stage)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    conn = get_conn()
-    st = conn.execute("SELECT current_version FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
-    ver = st["current_version"] if st else "v1.0"
-    append_audit(
-        conn,
-        deal_id,
-        ver,
-        user.actor_id,
-        "UPDATE_LIFECYCLE_STAGE",
-        f"lifecycle:{new_stage}",
-        new_stage,
-        req.note or f"Advanced deal lifecycle to {new_stage}",
-    )
-    conn.close()
-    return {"deal_id": deal_id, "lifecycle_stage": new_stage}
 
 
 @app.post("/api/v1/desk/policy/verify")
@@ -1828,12 +1766,7 @@ def get_evidence_graph(
     if not res["upstream_lineage"] and not res["downstream_impact"]:
         rebuild_deal_evidence_graph(deal_id, res["version"])
         res = trace_evidence_node(deal_id, node_id, version=res["version"])
-    return res
-
-
-class LifecycleUpdateRequest(BaseModel):
-    stage: str
-    note: str = ""
+    return redact_for_role(res, user.role)
 
 
 @app.post("/api/v1/deals/{deal_id}/lifecycle")

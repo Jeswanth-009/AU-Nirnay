@@ -622,7 +622,7 @@ def evaluate_au_policy_suite(
     statuses = [r["status"] for r in rules]
     if "FAIL" in statuses:
         overall = "FAIL"
-    elif "MISSING_INPUT" in statuses:
+    elif "MISSING_INPUT" in statuses or desk.get("bank_desk_provenance") == "MISSING_CME_DATA":
         overall = "BLOCKED"
     elif "MANUAL_REVIEW" in statuses or "CONDITIONAL" in statuses:
         overall = "MANUAL_REVIEW"
@@ -633,6 +633,7 @@ def evaluate_au_policy_suite(
         "policy_version": rule_version,
         "rule_version": rule_version,
         "policy_verified_by_human": policy_verified,
+        "bank_desk_provenance": desk.get("bank_desk_provenance", "SANDBOX_SEED"),
         "desk_snapshot": desk,
         "profile": prof_key,
         "bank_mode": bank_mode,
@@ -642,11 +643,11 @@ def evaluate_au_policy_suite(
             "mb_15pct_cap_cr": float(int_mb_cap.quantize(Decimal("0.01"))),
             "mb_15pct_used_cr": float((exist_mb + app_cr).quantize(Decimal("0.01"))),
             "mb_15pct_headroom_cr": float((int_mb_avail - app_cr).quantize(Decimal("0.01"))),
-            "mb_15pct_util_pct": float((((exist_mb + app_cr) / int_mb_cap) * Decimal("100")).quantize(Decimal("0.1"))),
+            "mb_15pct_util_pct": float((((exist_mb + app_cr) / int_mb_cap) * Decimal("100")).quantize(Decimal("0.1"))) if int_mb_cap > 0 else 0.0,
             "dir_20pct_cap_cr": float(reg_dir_cap.quantize(Decimal("0.01"))),
             "dir_20pct_used_cr": float((tot_tent + app_cr).quantize(Decimal("0.01"))),
             "dir_20pct_headroom_cr": float((reg_dir_avail - app_cr).quantize(Decimal("0.01"))),
-            "dir_20pct_util_pct": float((((tot_tent + app_cr) / reg_dir_cap) * Decimal("100")).quantize(Decimal("0.1"))),
+            "dir_20pct_util_pct": float((((tot_tent + app_cr) / reg_dir_cap) * Decimal("100")).quantize(Decimal("0.1"))) if reg_dir_cap > 0 else 0.0,
             "allot_50cr_used_cr": float(allot_cr.quantize(Decimal("0.01"))),
             "allot_50cr_util_pct": float(((allot_cr / Decimal("50")) * Decimal("100")).quantize(Decimal("0.1"))),
             "bank_1pct_used_pct": float(bank_hold_pct.quantize(Decimal("0.01"))),

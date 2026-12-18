@@ -762,7 +762,8 @@ def build_ic_note_docx(
         employee_shares=_dyn["employee_shares"],
         employee_discount=_dyn["employee_discount"],
     )
-    _post_dec_v = Decimal(str(_extracted_map.get("POST_ISSUE_SHARES", {}).get("raw_value") or "57282100").replace(",", ""))
+    _post_raw = _extracted_map.get("POST_ISSUE_SHARES", {}).get("raw_value")
+    _post_dec_v = Decimal(str(_post_raw).replace(",", "")) if _post_raw not in (None, "", "MISSING_INPUT") else Decimal("0")
     _mcap_dec_v = (_post_dec_v * _cap_dec_v) / Decimal("10000000")
     _treas = compute_treasury_working(
         proposed_bid_cr=Decimal(str(deal.get("proposed_bid_cr") or "595.00")),

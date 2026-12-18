@@ -35,6 +35,7 @@ import {
 } from "lucide-react";
 import {
   API_BASE,
+  downloadAuthenticatedArtifact,
   fetchDeals,
   fetchEvidenceGraph,
   fetchSummary,
@@ -660,15 +661,21 @@ export default function App() {
                     { key: "exceptions", title: "Exception Report (.xlsx)", desc: "4-tab conflicts, overrides & OCR register" },
                     { key: "audit_csv", title: "SHA-256 Audit Log (.csv)", desc: `${summary.audit_chain.total} hash-linked events` },
                   ].map((item) => (
-                    <a
+                    <button
                       key={item.key}
-                      href={withAuthToken(`${API_BASE}/api/v1/deals/${dealId}/download/${item.key}`)}
-                      onClick={() => setExportOpen(false)}
-                      className="block px-3.5 py-2.5 hover:bg-[#222230] transition-colors"
+                      onClick={async () => {
+                        setExportOpen(false);
+                        try {
+                          await downloadAuthenticatedArtifact(dealId, item.key, summary.deal.current_version);
+                        } catch (e: any) {
+                          showToast("err", e.message || "Download failed");
+                        }
+                      }}
+                      className="w-full text-left block px-3.5 py-2.5 hover:bg-[#222230] transition-colors"
                     >
                       <div className="text-xs font-bold text-white">{item.title}</div>
                       <div className="text-[10.5px] text-zinc-400 mt-0.5">{item.desc}</div>
-                    </a>
+                    </button>
                   ))}
                 </div>
               </>
@@ -1694,21 +1701,71 @@ export default function App() {
                         Maker: <strong className="text-white">{summary.deal.maker_id || "NONE"}</strong> · Current Actor: <strong className="text-[#FDBA8C]">{actorId}</strong>
                       </div>
                       <input disabled={isReadOnly} value={approveNote} onChange={(e) => setApproveNote(e.target.value)} className={`w-full px-3 py-2 rounded-xl text-xs ${inputDark}`} />
-                      <button
-                        disabled={isReadOnly}
-                        onClick={async () => {
-                          try {
-                            const res = await postJson(`/api/v1/deals/${dealId}/approve`, { approval_note: approveNote }, actorId, role);
-                            showToast("ok", `4-Eyes Approved by ${res.checker_id} on ${res.version}`);
-                            await reload();
-                          } catch (e: any) {
-                            showToast("err", e.message);
-                          }
-                        }}
-                        className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-bold text-xs"
-                      >
-                        Checker Sign-Off &amp; Lock Version
-                      </button>
+                      {["BLOCKED", "FAIL"].includes(String(summary.deal.overall_policy_status || "").toUpperCase()) ? (
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            disabled={isReadOnly}
+                            onClick={async () => {
+                              try {
+                                const res = await postJson(
+                                  `/api/v1/deals/${dealId}/approve`,
+                                  { action: "MARK_DEVIATION_REVIEW", rationale: approveNote },
+                                  actorId,
+                                  role
+                                );
+                                showToast("ok", `Marked ${res.approval_status} by ${res.checker_id}`);
+                                await reload();
+                              } catch (e: any) {
+                                showToast("err", e.message);
+                              }
+                            }}
+                            className="flex-1 py-2.5 px-3 rounded-xl bg-amber-600 hover:bg-amber-500 disabled:opacity-40 text-white font-bold text-xs"
+                          >
+                            Flag for Deviation Review (Requires Rationale)
+                          </button>
+                          <button
+                            disabled={isReadOnly}
+                            onClick={async () => {
+                              try {
+                                const res = await postJson(
+                                  `/api/v1/deals/${dealId}/approve`,
+                                  { action: "RETURN_FOR_CORRECTION", rationale: approveNote },
+                                  actorId,
+                                  role
+                                );
+                                showToast("ok", `Returned to Maker (${res.approval_status})`);
+                                await reload();
+                              } catch (e: any) {
+                                showToast("err", e.message);
+                              }
+                            }}
+                            className="py-2.5 px-3 rounded-xl bg-[#181822] hover:bg-[#222230] border border-white/15 disabled:opacity-40 text-zinc-200 font-semibold text-xs"
+                          >
+                            Return to Maker
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          disabled={isReadOnly}
+                          onClick={async () => {
+                            try {
+                              const res = await postJson(
+                                `/api/v1/deals/${dealId}/approve`,
+                                { action: "APPROVE_WORKING", rationale: approveNote, approval_note: approveNote },
+                                actorId,
+                                role
+                              );
+                              showToast("ok", `Working Verified by ${res.checker_id} on ${res.version}`);
+                              await reload();
+                            } catch (e: any) {
+                              showToast("err", e.message);
+                            }
+                          }}
+                          className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-bold text-xs"
+                        >
+                          Approve Working (Pending IC Decision)
+                        </button>
+                      )}
                     </div>
                   </div>
 
