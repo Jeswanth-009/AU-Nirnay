@@ -1029,3 +1029,99 @@ def test_tc23_phase4_waca_board_evidence_graph_and_lifecycle(isolated_workspace:
     )
     assert r_ok.status_code == 200
     assert r_ok.json()["lifecycle_stage"] == "ANCHOR"
+
+
+def test_tc24_entity_bound_claim_verifier_rejects_swapped_metrics():
+    """
+    TC-24 (Entity-Bound AI Claim Verification Gate):
+      1. Swapped-metric sentence ('FY26 Restated PAT was Rs 362.65 Cr') is caught & stripped
+         even though 362.65 exists in allowed_fact_blobs (belongs to Revenue, not PAT).
+      2. Directional mismatch ('FY26 Revenue grew 22.69%' when Revenue declined) is rejected.
+      3. Correctly bound sentence ('FY26 Revenue from Operations was Rs 362.65 Cr') passes cleanly.
+    """
+    from backend.phase3_ocr_and_ic import verify_ai_claims, verify_structured_claim_json
+
+    blobs = [
+        "M-03 | Revenue from Operations (FY26): 362.65 Cr (-22.69% YoY decline).",
+        "M-06 | Restated PAT (FY26): 50.88 Cr.",
+    ]
+
+    # 1. Swapped metric-to-number pair must be stripped
+    swapped = "FY26 Restated PAT was Rs 362.65 Cr."
+    kept_txt, dropped, ok = verify_ai_claims(swapped, blobs)
+    assert ok is False
+    assert len(dropped) == 1
+    assert "ENTITY_MISMATCH" in dropped[0]
+    assert "362.65" not in kept_txt
+
+    # 2. Directional mismatch must be stripped
+    wrong_dir = "FY26 Revenue from Operations grew by 22.69% to Rs 362.65 Cr."
+    _, dropped_dir, ok_dir = verify_ai_claims(wrong_dir, blobs)
+    assert ok_dir is False
+    assert any("DIRECTION_MISMATCH" in d for d in dropped_dir)
+
+    # 3. Structured JSON claim object verification passes for valid bound claim
+    valid_json = [
+        {
+            "sentence": "FY26 Revenue from Operations declined 22.69% to Rs 362.65 Cr.",
+            "evidence": [
+                {"metric_code": "M-03", "field_name": "REVENUE_FROM_OPS", "period": "FY26", "expected_value": "362.65", "direction": "DECREASE"}
+            ],
+        }
+    ]
+    v_txt, v_drop, v_ok = verify_structured_claim_json(valid_json, blobs, known_codes={"M-03", "M-06"})
+    assert v_ok is True
+    assert v_drop == []
+    assert "362.65" in v_txt
+
+
+def test_tc25_hybrid_rhp_copilot_semantic_retrieval_and_abstention(isolated_workspace: Dict[str, Any]):
+    """
+    TC-25 (Hybrid Semantic + BM25 RHP Copilot & Abstention Gate):
+      1. Section-aware hybrid BM25 + semantic cosine + RRF retrieval answers nuanced MD&A/Risk queries
+         ('Why did FY26 top-line drop?') with exact Risk/MD&A citations.
+      2. Out-of-scope query ('What is the live Bitcoin price in USD today?') triggers explicit abstention.
+    """
+    import sqlite3
+    from backend.rhp_copilot import answer_rhp_question
+
+    deal_id = isolated_workspace["deal_id"]
+    p2_mod.run_phase2(deal_id=deal_id, version="v1.0", actor_id="maker_dcm_01", verbose=False)
+
+    conn = db_mod.get_conn()
+    # Seed a cached RHP doc & Risk Factor / MD&A page in the isolated temp DB
+    doc_id = "DOC-RHP-HYBRID"
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO documents (
+            doc_id, deal_id, file_name, detected_type, filing_date, source_rank, storage_uri,
+            confidentiality, sha256_checksum, is_scanned, page_count, ingestion_ts, primary_evidence_allowed
+        ) VALUES (?, ?, 'Test_RHP.pdf', 'RHP', '2026-10-10', 1, 'nonexistent_rhp.pdf', 'PUBLIC', 'abc', 0, 20, '2026-10-10', 1)
+        """,
+        (doc_id, deal_id),
+    )
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO document_pages_cache (doc_id, pdf_page, printed_page, page_text)
+        VALUES (?, 42, '37', ?)
+        """,
+        (
+            doc_id,
+            "RISK FACTORS: Internal Risks. Revenue from operations declined 22.69% in Fiscal 2026 to Rs 362.65 Cr primarily due to geopolitical conflict in West Asia and deferred international export orders from overseas defence customers.",
+        ),
+    )
+    conn.commit()
+
+    # 1. Semantic MD&A / Risk query
+    res_mda = answer_rhp_question(conn, deal_id, "Why did FY26 top-line drop?", use_llm=False)
+    assert res_mda.get("abstained") is False
+    assert len(res_mda["citations"]) >= 1
+    assert any("West Asia" in c["snippet"] or "362.65" in c["snippet"] for c in res_mda["citations"])
+
+    # 2. Out-of-scope query must trigger explicit abstention
+    res_abs = answer_rhp_question(conn, deal_id, "What is the live Bitcoin price in USD today?", use_llm=False)
+    conn.close()
+    assert res_abs.get("abstained") is True
+    assert res_abs["engine_used"] == "ABSTENTION_LOW_RELEVANCE"
+    assert "Insufficient grounded evidence" in res_abs["answer"]
+    assert res_abs["citations"] == []

@@ -78,6 +78,24 @@ def verify_fact_against_source(fact: str, source_text: str) -> Tuple[bool, List[
     return len(unbound) == 0, unbound
 
 
+def verify_entity_bound_fact(
+    fact: str,
+    source_text: str,
+    expected_entity: Optional[str] = None,
+    allowed_entity_nums: Optional[Set[str]] = None,
+) -> Tuple[bool, List[str]]:
+    """Checks both numeric grounding against source_text and optional entity-level number binding."""
+    ok, unbound = verify_fact_against_source(fact, source_text)
+    if not ok:
+        return False, unbound
+    if expected_entity and allowed_entity_nums is not None:
+        fact_nums = _extract_nums(fact)
+        mismatch = sorted(fact_nums - allowed_entity_nums)
+        if mismatch:
+            return False, [f"ENTITY_MISMATCH:{expected_entity}:{n}" for n in mismatch]
+    return True, []
+
+
 def _clean_page_text(raw: str) -> str:
     lines = []
     for ln in raw.splitlines():

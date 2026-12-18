@@ -224,19 +224,95 @@ def extract_number_tokens(text: str) -> Set[str]:
     return norm
 
 
-def verify_ai_claims(prose: str, allowed_fact_blobs: List[str]) -> Tuple[str, List[str], bool]:
+_ENTITY_PATTERNS: List[Tuple[str, str]] = [
+    ("RESTATED_PAT", r"\b(?:restated\s+pat|restated\s+profit\s+after\s+tax|profit\s+after\s+tax|\bpat\b)\b"),
+    ("REVENUE_FROM_OPS", r"\b(?:revenue\s+from\s+operations|top[- ]?line|revenue|turnover)\b"),
+    ("EBITDA", r"\b(?:operating\s+ebitda|\bebitda\b)\b"),
+    ("ORDER_BOOK", r"\b(?:confirmed\s+order\s+book|order\s+book)\b"),
+    ("MCAP", r"\b(?:post-?issue\s+market\s+cap|market\s+cap)\b"),
+    ("NET_OCF", r"\b(?:operating\s+cash\s+flow|\bocf\b)\b"),
+    ("DILUTED_EPS", r"\b(?:diluted\s+eps|\beps\b)\b"),
+]
+
+_DECREASE_WORDS = re.compile(r"\b(?:declin(?:ed|e|ing)|drop(?:ped|s)?|contract(?:ed|ion|s)?|fell|fall(?:ing)?|shr[au]nk|decreas(?:ed|e|ing)|negative|loss)\b", re.I)
+_INCREASE_WORDS = re.compile(r"\b(?:grew|grow(?:th|ing)?|increas(?:ed|e|ing)|rose|risen|expand(?:ed|ing)?|surged|jumped|higher)\b", re.I)
+
+
+def _infer_entity_bindings(allowed_fact_blobs: List[str]) -> Dict[str, Dict[str, Any]]:
+    """Extracts entity -> {nums, direction, basis} bindings from verified fact blobs."""
+    bindings: Dict[str, Dict[str, Any]] = {}
+    for blob in allowed_fact_blobs:
+        for seg in re.split(r"[\n;]+", blob):
+            s = seg.strip()
+            if not s:
+                continue
+            nums = extract_number_tokens(s)
+            if not nums:
+                continue
+            for ent_key, pat in _ENTITY_PATTERNS:
+                if re.search(pat, s, re.I):
+                    rec = bindings.setdefault(ent_key, {"nums": set(), "direction": None, "basis": set()})
+                    rec["nums"].update(nums)
+                    if re.search(r"-\d|\(\d", s) or _DECREASE_WORDS.search(s):
+                        rec["direction"] = "DECREASE"
+                    elif _INCREASE_WORDS.search(s):
+                        rec["direction"] = "INCREASE"
+                    if "standalone" in s.lower():
+                        rec["basis"].add("STANDALONE")
+                    if "consolidated" in s.lower():
+                        rec["basis"].add("CONSOLIDATED")
+    return bindings
+
+
+def verify_ai_claims(
+    prose: str,
+    allowed_fact_blobs: List[str],
+    entity_bindings: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Tuple[str, List[str], bool]:
     allowed_nums: Set[str] = set()
     for blob in allowed_fact_blobs:
         allowed_nums.update(extract_number_tokens(blob))
+
+    inferred = _infer_entity_bindings(allowed_fact_blobs)
+    if entity_bindings:
+        for k, v in entity_bindings.items():
+            cur = inferred.setdefault(k, {"nums": set(), "direction": None, "basis": set()})
+            cur["nums"].update(str(x).replace(",", "").rstrip("0").rstrip(".") if "." in str(x) else str(x).replace(",", "") for x in v.get("nums", []))
+            if v.get("direction"):
+                cur["direction"] = v["direction"]
 
     sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", prose.strip()) if s.strip()]
     kept: List[str] = []
     dropped: List[str] = []
 
     for sent in sentences:
-        unbound = extract_number_tokens(sent) - allowed_nums
+        sent_nums = extract_number_tokens(sent)
+        unbound = sent_nums - allowed_nums
         if unbound:
             dropped.append(f"[UNBOUND {sorted(unbound)}] {sent}")
+            continue
+
+        # Check 2 & 3: Entity-to-Number binding & directional consistency
+        entity_err: Optional[str] = None
+        mentioned_entities = [ek for ek, pat in _ENTITY_PATTERNS if re.search(pat, sent, re.I)]
+        if len(mentioned_entities) == 1 and sent_nums:
+            ek = mentioned_entities[0]
+            if ek in inferred and inferred[ek]["nums"]:
+                foreign = sent_nums - inferred[ek]["nums"]
+                # Only flag as swapped if those foreign numbers actually belong to a DIFFERENT known entity
+                swapped_from = [
+                    other_k for other_k, o_rec in inferred.items()
+                    if other_k != ek and (foreign & o_rec["nums"])
+                ]
+                if swapped_from:
+                    entity_err = f"[ENTITY_MISMATCH {ek}<-{swapped_from} {sorted(foreign)}]"
+                elif inferred[ek].get("direction") == "DECREASE" and _INCREASE_WORDS.search(sent) and not _DECREASE_WORDS.search(sent):
+                    entity_err = f"[DIRECTION_MISMATCH {ek} expected DECREASE]"
+                elif inferred[ek].get("direction") == "INCREASE" and _DECREASE_WORDS.search(sent) and not _INCREASE_WORDS.search(sent):
+                    entity_err = f"[DIRECTION_MISMATCH {ek} expected INCREASE]"
+
+        if entity_err:
+            dropped.append(f"{entity_err} {sent}")
         else:
             kept.append(sent)
 
@@ -245,20 +321,73 @@ def verify_ai_claims(prose: str, allowed_fact_blobs: List[str]) -> Tuple[str, Li
     return " ".join(kept), dropped, len(dropped) == 0
 
 
+def verify_structured_claim_json(
+    claims_payload: Any,
+    allowed_fact_blobs: List[str],
+    known_codes: Optional[Set[str]] = None,
+    entity_bindings: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Tuple[str, List[str], bool]:
+    """
+    Verifies structured Qwen2.5-7B JSON claim objects:
+      [{"sentence": "...", "evidence": [{"metric_code": "M-03", "field_name": "...", "period": "FY26", "expected_value": "362.65", "direction": "DECREASE"}]}]
+    """
+    if not isinstance(claims_payload, list):
+        return verify_ai_claims(str(claims_payload or ""), allowed_fact_blobs, entity_bindings)
+
+    kept_sents: List[str] = []
+    dropped: List[str] = []
+    for item in claims_payload:
+        if not isinstance(item, dict) or not item.get("sentence"):
+            continue
+        sent = str(item["sentence"]).strip()
+        ev_list = item.get("evidence") or []
+        bad_ev = False
+        for ev in ev_list:
+            if not isinstance(ev, dict):
+                continue
+            mc = str(ev.get("metric_code") or "").strip()
+            if known_codes and mc and mc not in known_codes:
+                dropped.append(f"[UNKNOWN_METRIC {mc}] {sent}")
+                bad_ev = True
+                break
+            ev_dir = str(ev.get("direction") or "").upper()
+            if ev_dir == "DECREASE" and _INCREASE_WORDS.search(sent) and not _DECREASE_WORDS.search(sent):
+                dropped.append(f"[DIRECTION_MISMATCH {mc or ev.get('field_name')}] {sent}")
+                bad_ev = True
+                break
+            if ev_dir == "INCREASE" and _DECREASE_WORDS.search(sent) and not _INCREASE_WORDS.search(sent):
+                dropped.append(f"[DIRECTION_MISMATCH {mc or ev.get('field_name')}] {sent}")
+                bad_ev = True
+                break
+        if bad_ev:
+            continue
+
+        v_txt, v_drop, v_ok = verify_ai_claims(sent, allowed_fact_blobs, entity_bindings)
+        if v_ok:
+            kept_sents.append(v_txt)
+        else:
+            dropped.extend(v_drop)
+
+    if not kept_sents:
+        return "Reviewers should evaluate the verified metrics and open exceptions above alongside management clarifications before finalizing committee views.", dropped, len(dropped) == 0
+    return " ".join(kept_sents), dropped, len(dropped) == 0
+
+
 def call_local_ollama(section_name: str, verified_bullets: List[str]) -> Tuple[str, str]:
     prompt = (
         f"You are an institutional Debt Capital Markets analyst drafting neutral, concise IC Note synthesis for section '{section_name}'.\n"
         "STRICT RULES:\n"
-        "1. Write exactly 2 neutral sentences summarizing ONLY the verified facts below.\n"
+        "1. Return ONLY a JSON array of up to 2 claim objects: "
+        "[{\"sentence\": \"...\", \"evidence\": [{\"metric_code\": \"...\", \"field_name\": \"...\", \"period\": \"...\", \"expected_value\": \"...\", \"direction\": \"INCREASE|DECREASE|FLAT\"}]}].\n"
         "2. Do NOT invent any new numbers, percentages, ratios, or dates not explicitly present below.\n"
-        "3. Do NOT give a Bid / Do Not Bid recommendation.\n\n"
-        "VERIFIED FACTS:\n" + "\n".join(f"- {b}" for b in verified_bullets) + "\n\nSYNTHESIS (2 sentences):"
+        "3. Do NOT swap numbers across metrics or give a Bid / Do Not Bid recommendation.\n\n"
+        "VERIFIED FACTS:\n" + "\n".join(f"- {b}" for b in verified_bullets) + "\n\nJSON CLAIMS:"
     )
     body = json.dumps({
         "model": OLLAMA_MODEL,
         "prompt": prompt,
         "stream": False,
-        "options": {"temperature": 0.0, "num_predict": 140},
+        "options": {"temperature": 0.0, "num_predict": 220},
     }).encode("utf-8")
 
     req = urllib.request.Request(OLLAMA_URL, data=body, headers={"Content-Type": "application/json"}, method="POST")
@@ -267,6 +396,15 @@ def call_local_ollama(section_name: str, verified_bullets: List[str]) -> Tuple[s
             data = json.loads(resp.read().decode("utf-8"))
             text = (data.get("response") or "").strip()
             if text:
+                if "[" in text and "]" in text:
+                    try:
+                        parsed = json.loads(text[text.index("[") : text.rindex("]") + 1])
+                        if isinstance(parsed, list):
+                            sents = [str(c.get("sentence", "")).strip() for c in parsed if isinstance(c, dict) and c.get("sentence")]
+                            if sents:
+                                return " ".join(sents), "OLLAMA_QWEN2.5_7B"
+                    except Exception:
+                        pass
                 return text, "OLLAMA_QWEN2.5_7B"
     except (urllib.error.URLError, TimeoutError, Exception) as exc:
         return (

@@ -7,6 +7,7 @@ import sqlite3
 import time
 import urllib.error
 import urllib.request
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -23,8 +24,10 @@ from backend.narrative_extractor import (
 
 STOPWORDS: Set[str] = {
     "what", "why", "how", "when", "where", "which", "who", "whose", "whom",
+    "is", "are", "was", "were", "be", "been", "being", "the", "and", "for",
+    "in", "on", "at", "by", "to", "of", "as", "an", "or", "do", "did", "does",
     "this", "that", "these", "those", "with", "from", "into", "about", "there",
-    "their", "have", "been", "were", "will", "would", "could", "should", "does",
+    "their", "have", "will", "would", "could", "should",
     "company", "issuer", "tonbo", "explain", "summarize", "tell", "give", "show",
     "please", "between", "under", "over", "than", "then", "also", "more", "most",
     "some", "such", "only", "very", "just", "much", "many", "each", "both", "they",
@@ -48,7 +51,92 @@ DOMAIN_SYNONYMS: Dict[str, List[str]] = {
     "peer": ["valuation", "multiple", "paras", "patterns", "astra", "zen", "bharat"],
     "order": ["backlog", "book", "contracts", "defence", "pipeline"],
     "drhp": ["revision", "reduced", "ofs", "shares", "order", "changed"],
+    "revenue": ["sales", "top-line", "topline", "turnover", "export", "deferred", "decline", "contract", "drop", "west", "asia"],
+    "top-line": ["revenue", "sales", "export", "deferred", "decline", "drop", "west", "asia", "conflict"],
+    "topline": ["revenue", "sales", "export", "deferred", "decline", "drop", "west", "asia", "conflict"],
+    "drop": ["decline", "declined", "decrease", "decreased", "contract", "contracted", "deferred", "reduction", "fell"],
+    "contract": ["decline", "declined", "decrease", "drop", "deferred", "export", "west", "asia"],
+    "export": ["international", "west", "asia", "geopolitical", "conflict", "deferred", "overseas"],
 }
+
+SECTION_PATTERNS: List[Tuple[str, str]] = [
+    ("RISK_FACTORS", r"\brisk\s+factors?\b|internal\s+risks|external\s+risks"),
+    ("MDA", r"management.?s\s+discussion\s+and\s+analysis|results\s+of\s+operations|revenue\s+from\s+operations"),
+    ("LITIGATION", r"outstanding\s+litigation|material\s+developments|legal\s+proceedings|tax\s+proceedings"),
+    ("RELATED_PARTY", r"related\s+party\s+transactions?"),
+    ("BASIS_FOR_OFFER_PRICE", r"basis\s+for\s+offer\s+price|listed\s+industry\s+peers|accounting\s+ratios"),
+    ("OUR_BUSINESS", r"\bour\s+business\b|manufacturing\s+facilit|competitive\s+strengths"),
+    ("FINANCIAL_STATEMENTS", r"restated\s+consolidated\s+statement|cash\s+flows?\s+from\s+operating"),
+]
+
+
+def _detect_section_tag(text: str) -> str:
+    head = (text or "")[:1200].lower()
+    for tag, pat in SECTION_PATTERNS:
+        if re.search(pat, head):
+            return tag
+    return "GENERAL"
+
+
+def _chunk_page_text(
+    doc_id: str,
+    pdf_page: int,
+    printed_page: str,
+    page_text: str,
+    chunk_chars: int = 1100,
+    overlap: int = 200,
+) -> List[Dict[str, Any]]:
+    sec = _detect_section_tag(page_text)
+    if len(page_text) <= chunk_chars:
+        return [{
+            "doc_id": doc_id,
+            "pdf_page": pdf_page,
+            "printed_page": printed_page,
+            "section_tag": sec,
+            "page_text": page_text,
+        }]
+    chunks: List[Dict[str, Any]] = []
+    start = 0
+    while start < len(page_text):
+        end = min(len(page_text), start + chunk_chars)
+        sub = page_text[start:end].strip()
+        if len(sub) >= 60:
+            chunks.append({
+                "doc_id": doc_id,
+                "pdf_page": pdf_page,
+                "printed_page": printed_page,
+                "section_tag": sec,
+                "page_text": sub,
+            })
+        if end >= len(page_text):
+            break
+        start = max(start + 1, end - overlap)
+    return chunks
+
+
+def _char_ngram_vec(text: str, n: int = 3) -> Counter:
+    cleaned = re.sub(r"[^a-z0-9\s]", " ", (text or "").lower())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    grams: List[str] = []
+    for tok in _tokenize(cleaned):
+        grams.append(f"w:{tok}")
+        if len(tok) >= n:
+            grams.extend(tok[i : i + n] for i in range(len(tok) - n + 1))
+    return Counter(grams)
+
+
+def _cosine_counter(a: Counter, b: Counter) -> float:
+    if not a or not b:
+        return 0.0
+    common = set(a.keys()) & set(b.keys())
+    if not common:
+        return 0.0
+    dot = sum(a[k] * b[k] for k in common)
+    na = math.sqrt(sum(v * v for v in a.values()))
+    nb = math.sqrt(sum(v * v for v in b.values()))
+    if na <= 0 or nb <= 0:
+        return 0.0
+    return dot / (na * nb)
 
 
 def _is_recommendation_query(question: str) -> bool:
@@ -260,16 +348,30 @@ def answer_rhp_question(
     for drow in primary_docs:
         _ensure_doc_pages_cached(conn, drow)
 
-    # 3. Expand query tokens with domain synonyms & score cached pages (lightweight BM25/TF-IDF)
+    # 3. Section-Aware Chunking + Hybrid BM25 Lexical & Local Semantic Cosine + RRF Reranking
     q_tokens = _tokenize(q_clean)
     expanded: Set[str] = set(q_tokens)
     for tok in q_tokens:
         if tok in DOMAIN_SYNONYMS:
             expanded.update(DOMAIN_SYNONYMS[tok])
 
+    q_vec = _char_ngram_vec(q_clean + " " + " ".join(sorted(expanded - set(q_tokens))))
+
+    # Detect query section intent for gentle section-aware boost
+    q_low_for_sec = q_clean.lower()
+    target_secs: Set[str] = set()
+    if any(k in q_low_for_sec for k in ("risk", "conflict", "west asia", "export", "concentrat", "delay")):
+        target_secs.add("RISK_FACTORS")
+    if any(k in q_low_for_sec for k in ("revenue", "top-line", "topline", "drop", "declin", "contract", "margin", "mda", "ebitda", "ocf", "cash")):
+        target_secs.update({"MDA", "RISK_FACTORS"})
+    if any(k in q_low_for_sec for k in ("litigation", "suit", "court", "tax", "gst")):
+        target_secs.add("LITIGATION")
+    if any(k in q_low_for_sec for k in ("peer", "valuation", "p/e", "price")):
+        target_secs.add("BASIS_FOR_OFFER_PRICE")
+
     doc_ids = [d["doc_id"] for d in primary_docs]
     doc_by_id = {d["doc_id"]: d for d in primary_docs}
-    scored_pages: List[Tuple[float, Dict[str, Any]]] = []
+    chunks: List[Dict[str, Any]] = []
 
     if doc_ids:
         placeholders = ",".join("?" for _ in doc_ids)
@@ -281,27 +383,114 @@ def answer_rhp_question(
         for pg in all_pages:
             txt = pg["page_text"]
             low = txt.lower()
-            # Penalize Table of Contents / cover pages
             if "table of contents" in low[:250] or pg["pdf_page"] <= 5:
                 continue
-            score = 0.0
-            exact_hits = 0
-            for qt in q_tokens:
-                cnt = low.count(qt)
-                if cnt > 0:
-                    exact_hits += 1
-                    score += 3.0 * (1.0 + math.log(cnt))
-            for syn in (expanded - set(q_tokens)):
-                cnt = low.count(syn)
-                if cnt > 0:
-                    score += 1.0 * (1.0 + 0.5 * math.log(cnt))
-            if exact_hits >= 2:
-                score += 4.0 * exact_hits
-            if score > 0:
-                scored_pages.append((score, dict(pg)))
+            chunks.extend(
+                _chunk_page_text(
+                    pg["doc_id"],
+                    int(pg["pdf_page"]),
+                    pg["printed_page"] or str(pg["pdf_page"]),
+                    txt,
+                )
+            )
 
-    scored_pages.sort(key=lambda x: x[0], reverse=True)
-    top_pages = [p for _, p in scored_pages[:4]]
+    bm25_scores: List[Tuple[int, float, int, int]] = []
+    sem_scores: List[Tuple[int, float]] = []
+    if chunks and (q_tokens or expanded):
+        n_docs = len(chunks)
+        doc_freqs: Counter = Counter()
+        chunk_toks: List[List[str]] = []
+        for ch in chunks:
+            toks = _tokenize(ch["page_text"])
+            chunk_toks.append(toks)
+            for t in set(toks):
+                doc_freqs[t] += 1
+        avg_dl = sum(len(t) for t in chunk_toks) / max(1, n_docs)
+        k1, b = 1.5, 0.75
+
+        for idx, ch in enumerate(chunks):
+            toks = chunk_toks[idx]
+            tf = Counter(toks)
+            dl = len(toks)
+            bm25 = 0.0
+            exact_hits = 0
+            syn_hits = 0
+            for qt in q_tokens:
+                f = tf.get(qt, 0)
+                if f > 0:
+                    exact_hits += 1
+                    idf = math.log(1.0 + (n_docs - doc_freqs[qt] + 0.5) / (doc_freqs[qt] + 0.5))
+                    bm25 += idf * ((f * (k1 + 1.0)) / (f + k1 * (1.0 - b + b * (dl / max(1.0, avg_dl)))))
+            for syn in (expanded - set(q_tokens)):
+                f = tf.get(syn, 0)
+                if f > 0:
+                    syn_hits += 1
+                    idf = math.log(1.0 + (n_docs - doc_freqs[syn] + 0.5) / (doc_freqs[syn] + 0.5))
+                    bm25 += 0.65 * idf * ((f * (k1 + 1.0)) / (f + k1 * (1.0 - b + b * (dl / max(1.0, avg_dl)))))
+            if ch["section_tag"] in target_secs and (exact_hits > 0 or syn_hits > 0 or bm25 > 0):
+                bm25 *= 1.15
+            sem = _cosine_counter(q_vec, _char_ngram_vec(ch["page_text"]))
+            bm25_scores.append((idx, bm25, exact_hits, syn_hits))
+            sem_scores.append((idx, sem))
+
+    # Reciprocal Rank Fusion (RRF)
+    bm25_ranked = sorted(bm25_scores, key=lambda x: x[1], reverse=True)
+    sem_ranked = sorted(sem_scores, key=lambda x: x[1], reverse=True)
+    top_bm25 = bm25_ranked[0][1] if bm25_ranked else 0.0
+    top_exact = max((x[2] for x in bm25_ranked[:5]), default=0)
+    top_syn = max((x[3] for x in bm25_ranked[:5]), default=0)
+    top_sem = sem_ranked[0][1] if sem_ranked else 0.0
+
+    # Explicit Abstention Gate: require sufficient lexical+semantic grounding across the query
+    top_distinct = max((x[2] + x[3] for x in bm25_ranked[:5]), default=0)
+    min_distinct_req = 2 if len(q_tokens) >= 3 else 1
+    exact_cov = top_exact / max(1, len(q_tokens))
+    missing_oov_entity = bool(chunks) and any(
+        len(qt) >= 5 and qt not in DOMAIN_SYNONYMS and doc_freqs.get(qt, 0) == 0
+        for qt in q_tokens
+    )
+    if (
+        not chunks
+        or (top_bm25 < 0.5 and top_sem < 0.18)
+        or (top_exact == 0 and top_syn == 0 and top_sem < 0.25)
+        or (top_distinct < min_distinct_req and top_bm25 < 2.8 and top_sem < 0.22)
+        or (len(q_tokens) >= 4 and exact_cov < 0.45 and top_syn < 2 and top_sem < 0.25)
+        or (missing_oov_entity and top_syn < 2 and top_sem < 0.45)
+    ):
+        return {
+            "deal_id": deal_id,
+            "version": ver,
+            "question": q_clean,
+            "answer": "Insufficient grounded evidence in ingested filings to answer this question.",
+            "engine_used": "ABSTENTION_LOW_RELEVANCE",
+            "claim_verifier_passed": True,
+            "unbound_stripped": [],
+            "governance_blocked": False,
+            "abstained": True,
+            "citations": [],
+            "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+        }
+
+    rrf_map: Dict[int, float] = {}
+    for rank, (idx, sc, _, _) in enumerate(bm25_ranked[:40], start=1):
+        if sc > 0:
+            rrf_map[idx] = rrf_map.get(idx, 0.0) + 1.0 / (60.0 + rank)
+    for rank, (idx, sc) in enumerate(sem_ranked[:40], start=1):
+        if sc > 0.05:
+            rrf_map[idx] = rrf_map.get(idx, 0.0) + 0.85 / (60.0 + rank)
+
+    fused_ids = [idx for idx, _ in sorted(rrf_map.items(), key=lambda x: x[1], reverse=True)]
+    seen_pages: Set[Tuple[str, int]] = set()
+    top_pages: List[Dict[str, Any]] = []
+    for idx in fused_ids:
+        ch = chunks[idx]
+        pk = (ch["doc_id"], int(ch["pdf_page"]))
+        if pk in seen_pages:
+            continue
+        seen_pages.add(pk)
+        top_pages.append(ch)
+        if len(top_pages) >= 4:
+            break
 
     # 4. Extract best non-boilerplate snippet + real PyMuPDF bbox per cited page
     citations: List[Dict[str, Any]] = []
@@ -398,6 +587,7 @@ def answer_rhp_question(
         "claim_verifier_passed": verifier_ok,
         "unbound_stripped": stripped,
         "governance_blocked": False,
+        "abstained": False,
         "citations": citations,
         "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
     }
