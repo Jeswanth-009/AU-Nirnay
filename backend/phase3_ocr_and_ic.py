@@ -591,7 +591,10 @@ def build_ic_note_docx(
         add_blank_section10_signoff_vault,
         add_executive_summary_grid,
         add_forensic_and_dictionary_block,
+        add_selling_shareholder_waca_block,
+        add_verified_board_governance_block,
     )
+    from backend.evidence_graph import init_phase4_tables, rebuild_deal_evidence_graph
 
     _ef_all = conn.execute(
         "SELECT * FROM extracted_fields WHERE deal_id=? ORDER BY confidence DESC",
@@ -733,6 +736,29 @@ def build_ic_note_docx(
                 mv("M-09"),
                 mv("M-10"),
             )
+
+        elif num == 2:
+            init_phase4_tables(conn)
+            _board_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM board_directors WHERE deal_id=? ORDER BY id ASC",
+                    (deal_id,),
+                ).fetchall()
+            ]
+            add_verified_board_governance_block(doc_word, _board_rows)
+
+        elif num == 3:
+            init_phase4_tables(conn)
+            _waca_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM selling_shareholders WHERE deal_id=? ORDER BY id ASC",
+                    (deal_id,),
+                ).fetchall()
+            ]
+            _cap_v = _extracted_map.get("CAP_PRICE", {}).get("raw_value")
+            add_selling_shareholder_waca_block(doc_word, _waca_rows, _cap_v)
 
         # Embed dynamic SQLite tables & charts inside Sections 4, 7, 8, and 9
         if num == 4:
@@ -909,6 +935,12 @@ def run_phase3(
         status_txt = "INTACT" if chain["intact"] else "TAMPERED"
         print(f"\n[3/3] Audit Hash Chain    : {status_txt} ({chain['total']}/{chain['total']} SHA-256 events verified | Head={ev_hash[:20]}...)")
     conn.close()
+
+    try:
+        from backend.evidence_graph import rebuild_deal_evidence_graph
+        rebuild_deal_evidence_graph(deal_id, version)
+    except Exception:
+        pass
 
     return {
         "deal_id": deal_id,

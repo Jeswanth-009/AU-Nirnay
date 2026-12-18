@@ -36,17 +36,20 @@ import {
 import {
   API_BASE,
   fetchDeals,
+  fetchEvidenceGraph,
   fetchSummary,
   fetchVersionDiff,
   getAccessToken,
   loginAsPersona,
   postJson,
+  updateDealLifecycle,
   uploadDocument,
   withAuthToken,
   type ActorRole,
   type CopilotCitation,
   type DealListItem,
   type DealSummary,
+  type EvidenceGraphResponse,
   type LineageField,
   type MetricItem,
   type VersionDiffResponse,
@@ -140,6 +143,20 @@ export default function App() {
 
   // Screen 5: Editorial IC Note outline jump
   const [activeSecNum, setActiveSecNum] = useState<number>(1);
+  const [evidenceGraph, setEvidenceGraph] = useState<EvidenceGraphResponse | null>(null);
+  const [evidenceLoading, setEvidenceLoading] = useState(false);
+
+  const openEvidenceTrace = async (nodeId: string) => {
+    setEvidenceLoading(true);
+    try {
+      const g = await fetchEvidenceGraph(dealId, nodeId, summary?.deal.current_version);
+      setEvidenceGraph(g);
+    } catch (e: any) {
+      showToast("err", e.message || "Failed to load evidence graph");
+    } finally {
+      setEvidenceLoading(false);
+    }
+  };
 
   const isReadOnly = role === "AUDITOR_READONLY";
 
@@ -812,9 +829,19 @@ export default function App() {
           {screen === 0 && (
             <DealOverview
               summary={summary}
+              isReadOnly={isReadOnly}
               onJumpToMetric={jumpToMetric}
               onOpenScreen={(s) => setScreen(s)}
               onOpenCopilot={() => setCopilotOpen(true)}
+              onAdvanceLifecycle={async (stage) => {
+                try {
+                  await updateDealLifecycle(dealId, stage);
+                  showToast("ok", `Lifecycle advanced to ${stage}`);
+                  await reload();
+                } catch (e: any) {
+                  showToast("err", e.message || "Failed to update lifecycle");
+                }
+              }}
             />
           )}
 
@@ -954,7 +981,16 @@ export default function App() {
                         </span>
                       </div>
                       <h2 className="text-sm font-bold text-white pt-1">{selectedMetric.metric_name}</h2>
-                      <div className="text-2xl font-extrabold font-mono text-[#EC691F]">{selectedMetric.display_value}</div>
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="text-2xl font-extrabold font-mono text-[#EC691F]">{selectedMetric.display_value}</div>
+                        <button
+                          disabled={evidenceLoading}
+                          onClick={() => openEvidenceTrace(selectedMetric.metric_code)}
+                          className="px-2 py-1 rounded-lg bg-[#1E192E] hover:bg-[#2A2242] border border-[#A78BFA]/35 text-[10px] font-mono text-zinc-200"
+                        >
+                          Trace 6-Hop Lineage
+                        </button>
+                      </div>
                     </div>
 
                     {/* Unrounded Formula Proof Card */}
@@ -1800,6 +1836,13 @@ export default function App() {
                       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] pb-2.5">
                         <div className="text-sm font-bold text-white">{sec.section_number}. {sec.section_name}</div>
                         <div className="flex items-center gap-2">
+                          <button
+                            disabled={evidenceLoading}
+                            onClick={() => openEvidenceTrace(`SEC-${sec.section_number}`)}
+                            className="px-2 py-1 rounded-lg bg-[#1E192E] hover:bg-[#2A2242] border border-[#A78BFA]/35 text-[10px] font-mono text-zinc-200"
+                          >
+                            Trace 6-Hop Lineage
+                          </button>
                           <span className={`px-2.5 py-0.5 rounded-md text-[10px] font-mono font-bold ${sec.reviewer_status === "APPROVED" ? "bg-emerald-500/20 text-emerald-300" : sec.reviewer_status === "NEEDS_REVISION" ? "bg-rose-500/20 text-rose-300" : "bg-[#181822] text-zinc-400"}`}>
                             {sec.reviewer_status}
                           </span>
@@ -1980,6 +2023,70 @@ export default function App() {
               >
                 Create Deal
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {evidenceGraph && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex justify-end">
+          <div className="w-full max-w-xl bg-[#0D0D13] border-l border-white/15 h-full flex flex-col">
+            <div className="px-5 py-4 border-b border-white/10 flex items-center justify-between bg-[#12121A]">
+              <div>
+                <div className="text-[10px] font-mono uppercase tracking-wider text-[#A78BFA]">
+                  6-Hop Relational Evidence Graph · {evidenceGraph.version}
+                </div>
+                <div className="text-sm font-bold text-white">
+                  Root Node: <span className="font-mono text-[#EC691F]">{evidenceGraph.root_node_id}</span>
+                </div>
+              </div>
+              <button
+                onClick={() => setEvidenceGraph(null)}
+                className="p-1.5 rounded-lg bg-[#181822] hover:bg-[#222230] text-zinc-300"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 overflow-y-auto space-y-4 text-xs">
+              <div className="flex flex-wrap gap-1.5">
+                {evidenceGraph.hops_connected.map((h) => (
+                  <span key={h} className="px-2 py-0.5 rounded bg-[#42265E] text-[10px] font-mono text-white">
+                    {h}
+                  </span>
+                ))}
+              </div>
+              <div className="space-y-2">
+                <div className="text-[11px] font-mono uppercase text-zinc-400">
+                  Upstream Source Lineage ({evidenceGraph.upstream_lineage.length})
+                </div>
+                {evidenceGraph.upstream_lineage.length === 0 ? (
+                  <div className="text-zinc-500 font-mono text-[11px]">No upstream edges for this root node.</div>
+                ) : (
+                  evidenceGraph.upstream_lineage.map((e, i) => (
+                    <div key={`up-${i}`} className="p-2.5 rounded-xl bg-[#16161F] border border-white/[0.08] font-mono text-[11px]">
+                      <span className="text-sky-300">{e.src_type}:{e.src_id}</span>{" "}
+                      <span className="text-zinc-500">──[{e.relation}]──▶</span>{" "}
+                      <span className="text-emerald-300">{e.dst_type}:{e.dst_id}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+              <div className="space-y-2">
+                <div className="text-[11px] font-mono uppercase text-zinc-400">
+                  Downstream Impact &amp; Approvals ({evidenceGraph.downstream_impact.length})
+                </div>
+                {evidenceGraph.downstream_impact.length === 0 ? (
+                  <div className="text-zinc-500 font-mono text-[11px]">No downstream edges for this root node.</div>
+                ) : (
+                  evidenceGraph.downstream_impact.map((e, i) => (
+                    <div key={`dn-${i}`} className="p-2.5 rounded-xl bg-[#16161F] border border-white/[0.08] font-mono text-[11px]">
+                      <span className="text-emerald-300">{e.src_type}:{e.src_id}</span>{" "}
+                      <span className="text-zinc-500">──[{e.relation}]──▶</span>{" "}
+                      <span className="text-[#FDBA8C]">{e.dst_type}:{e.dst_id}</span>
+                    </div>
+                  ))
+                )}
+              </div>
             </div>
           </div>
         </div>

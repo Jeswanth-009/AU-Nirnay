@@ -281,3 +281,79 @@ def add_blank_section10_signoff_vault(doc: Document) -> None:
         r0.font.size = Pt(8.5)
         c1.paragraphs[0].add_run(v)
     apply_table_print_hygiene(tbl)
+
+
+def add_selling_shareholder_waca_block(
+    doc: Document,
+    shareholders: List[Dict[str, Any]],
+    cap_price: Any = None,
+) -> None:
+    """Renders Selling Shareholder WACA & Exit-Multiple @ Cap table in Section 3 (Issue Details)."""
+    if not shareholders:
+        return
+    h = doc.add_heading("Selling Shareholder OFS WACA & Exit Multiple @ Cap [EXT / CALC]", level=2)
+    for r in h.runs:
+        r.font.color.rgb = AU_PURPLE
+
+    tbl = doc.add_table(rows=1 + len(shareholders), cols=6)
+    tbl.style = "Table Grid"
+    hdr = tbl.rows[0].cells
+    hdr[0].text = "Selling Shareholder"
+    hdr[1].text = "Category"
+    hdr[2].text = "Shares Offered"
+    hdr[3].text = "WACA (INR)"
+    hdr[4].text = f"Exit Multiple (@ Rs {cap_price or 'Cap'})"
+    hdr[5].text = "Source"
+    _style_table_header(tbl.rows[0], "42265E")
+
+    for idx, sh in enumerate(shareholders, start=1):
+        row = tbl.rows[idx].cells
+        sh_cnt = f"{int(sh['shares_offered']):,}" if sh.get("shares_offered") else "N/A"
+        row[0].text = str(sh.get("shareholder_name") or "")
+        row[1].text = str(sh.get("category") or "")
+        row[2].text = sh_cnt
+        row[3].text = str(sh.get("waca_display") or "N/A")
+        row[4].text = str(sh.get("exit_multiple_display") or "N/A")
+        row[5].text = f"p.{sh.get('pdf_page') or '—'}"
+        for c in row:
+            for p in c.paragraphs:
+                for r in p.runs:
+                    r.font.size = Pt(8)
+    apply_table_print_hygiene(tbl)
+    doc.add_paragraph("")
+
+
+def add_verified_board_governance_block(
+    doc: Document,
+    directors: List[Dict[str, Any]],
+) -> None:
+    """Renders verified Board of Directors roster in Section 2 (Company & Governance)."""
+    if not directors:
+        return
+    h = doc.add_heading("Verified Board of Directors Roster (RHP Our Management) [EXT]", level=2)
+    for r in h.runs:
+        r.font.color.rgb = AU_PURPLE
+
+    tbl = doc.add_table(rows=1 + len(directors), cols=5)
+    tbl.style = "Table Grid"
+    hdr = tbl.rows[0].cells
+    hdr[0].text = "Director Name"
+    hdr[1].text = "Verified RHP Designation"
+    hdr[2].text = "Category"
+    hdr[3].text = "DIN"
+    hdr[4].text = "Source"
+    _style_table_header(tbl.rows[0], "42265E")
+
+    for idx, d in enumerate(directors, start=1):
+        row = tbl.rows[idx].cells
+        row[0].text = str(d.get("director_name") or "")
+        row[1].text = str(d.get("designation") or "")
+        row[2].text = str(d.get("category") or "")
+        row[3].text = str(d.get("din") or "—")
+        row[4].text = f"p.{d.get('pdf_page') or '—'}"
+        for c in row:
+            for p in c.paragraphs:
+                for r in p.runs:
+                    r.font.size = Pt(8)
+    apply_table_print_hygiene(tbl)
+    doc.add_paragraph("")

@@ -233,6 +233,54 @@ export interface SensitivityInputs {
   ebitda_fy26_cr: number | null;
 }
 
+export interface SellingShareholderRow {
+  id: number;
+  deal_id: string;
+  shareholder_name: string;
+  category: string;
+  shares_offered: number | null;
+  waca_inr: string | null;
+  waca_display: string;
+  exit_multiple_display: string;
+  exit_multiple_numeric: string | null;
+  pdf_page: number | null;
+  source_file: string | null;
+}
+
+export interface BoardDirectorRow {
+  id: number;
+  deal_id: string;
+  director_name: string;
+  designation: string;
+  category: string;
+  din: string | null;
+  pdf_page: number | null;
+  source_file: string | null;
+}
+
+export interface LifecycleStageItem {
+  code: string;
+  label: string;
+}
+
+export interface EvidenceEdge {
+  src_type: string;
+  src_id: string;
+  dst_type: string;
+  dst_id: string;
+  relation: string;
+  meta: Record<string, any>;
+}
+
+export interface EvidenceGraphResponse {
+  deal_id: string;
+  version: string;
+  root_node_id: string;
+  hops_connected: string[];
+  upstream_lineage: EvidenceEdge[];
+  downstream_impact: EvidenceEdge[];
+}
+
 export interface DealSummary {
   deal: {
     deal_id: string;
@@ -278,6 +326,10 @@ export interface DealSummary {
   sensitivity_inputs?: SensitivityInputs;
   au_treasury?: AuTreasuryWorking;
   au_policy_suite?: AuPolicySuite;
+  selling_shareholders?: SellingShareholderRow[];
+  board_directors?: BoardDirectorRow[];
+  lifecycle_stage?: string;
+  lifecycle_stages?: LifecycleStageItem[];
 }
 
 export interface AuProRataRow {
@@ -573,6 +625,36 @@ export async function askCopilot(
     method: "POST",
     headers: _authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ question, use_llm: useLlm }),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+  return data;
+}
+
+export async function fetchEvidenceGraph(
+  dealId: string,
+  nodeId: string,
+  version?: string
+): Promise<EvidenceGraphResponse> {
+  const qs = version ? `?version=${encodeURIComponent(version)}` : "";
+  const res = await fetch(
+    `${API_BASE}/api/v1/deals/${dealId}/evidence-graph/${encodeURIComponent(nodeId)}${qs}`,
+    { headers: _authHeaders() }
+  );
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+  return data;
+}
+
+export async function updateDealLifecycle(
+  dealId: string,
+  stage: string,
+  note = ""
+): Promise<{ deal_id: string; lifecycle_stage: string }> {
+  const res = await fetch(`${API_BASE}/api/v1/deals/${dealId}/lifecycle`, {
+    method: "POST",
+    headers: _authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ stage, note }),
   });
   const data = await res.json();
   if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);

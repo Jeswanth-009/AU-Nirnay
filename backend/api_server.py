@@ -43,6 +43,14 @@ from backend.bank_desk import (
     upsert_deal_desk_exposure,
     verify_bank_policy_by_checker,
 )
+from backend.evidence_graph import (
+    LIFECYCLE_STAGES,
+    infer_lifecycle_stage,
+    init_phase4_tables,
+    rebuild_deal_evidence_graph,
+    trace_evidence_node,
+    update_lifecycle_stage,
+)
 from backend.exception_report import build_exception_report
 from backend.forensics import (
     compute_anchor_sebi_audit,
@@ -775,6 +783,23 @@ def get_deal_summary(
         is_auditor_readonly=is_readonly,
     )
 
+    init_phase4_tables()
+    _p4_conn = get_conn()
+    _waca_rows = [
+        dict(r)
+        for r in _p4_conn.execute(
+            "SELECT * FROM selling_shareholders WHERE deal_id=? ORDER BY id ASC", (deal_id,)
+        ).fetchall()
+    ]
+    _board_rows = [
+        dict(r)
+        for r in _p4_conn.execute(
+            "SELECT * FROM board_directors WHERE deal_id=? ORDER BY id ASC", (deal_id,)
+        ).fetchall()
+    ]
+    _p4_conn.close()
+    _lifecycle = infer_lifecycle_stage(deal_id)
+
     return {
         "deal": state,
         "app_mode": APP_MODE,
@@ -803,6 +828,10 @@ def get_deal_summary(
         "sensitivity_inputs": sensitivity_inputs,
         "au_treasury": au_treasury,
         "au_policy_suite": au_policy_suite,
+        "selling_shareholders": _waca_rows,
+        "board_directors": _board_rows,
+        "lifecycle_stage": _lifecycle,
+        "lifecycle_stages": [{"code": c, "label": l} for c, l in LIFECYCLE_STAGES],
     }
 
 
@@ -1450,6 +1479,54 @@ def commit_desk_exposure(
     return snap
 
 
+@app.get("/api/v1/deals/{deal_id}/evidence-graph/{node_id}")
+def get_evidence_graph(
+    deal_id: str,
+    node_id: str,
+    version: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+) -> Dict[str, Any]:
+    assert_deal_access(user, deal_id)
+    res = trace_evidence_node(deal_id, node_id, version=version)
+    if not res["upstream_lineage"] and not res["downstream_impact"]:
+        rebuild_deal_evidence_graph(deal_id, res["version"])
+        res = trace_evidence_node(deal_id, node_id, version=res["version"])
+    return res
+
+
+class LifecycleUpdateRequest(BaseModel):
+    stage: str
+    note: str = ""
+
+
+@app.post("/api/v1/deals/{deal_id}/lifecycle")
+def set_deal_lifecycle(
+    deal_id: str,
+    req: LifecycleUpdateRequest,
+    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
+) -> Dict[str, Any]:
+    assert_deal_access(user, deal_id)
+    try:
+        new_stage = update_lifecycle_stage(deal_id, req.stage)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    conn = get_conn()
+    st = conn.execute("SELECT current_version FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
+    ver = st["current_version"] if st else "v1.0"
+    append_audit(
+        conn,
+        deal_id,
+        ver,
+        user.actor_id,
+        "UPDATE_LIFECYCLE_STAGE",
+        f"lifecycle:{new_stage}",
+        new_stage,
+        req.note or f"Advanced deal lifecycle to {new_stage}",
+    )
+    conn.close()
+    return {"deal_id": deal_id, "lifecycle_stage": new_stage}
+
+
 @app.post("/api/v1/desk/policy/verify")
 def verify_desk_policy(
     req: PolicyVerifyReq,
@@ -1473,6 +1550,54 @@ def verify_desk_policy(
     )
     conn.close()
     return snap
+
+
+@app.get("/api/v1/deals/{deal_id}/evidence-graph/{node_id}")
+def get_evidence_graph(
+    deal_id: str,
+    node_id: str,
+    version: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+) -> Dict[str, Any]:
+    assert_deal_access(user, deal_id)
+    res = trace_evidence_node(deal_id, node_id, version=version)
+    if not res["upstream_lineage"] and not res["downstream_impact"]:
+        rebuild_deal_evidence_graph(deal_id, res["version"])
+        res = trace_evidence_node(deal_id, node_id, version=res["version"])
+    return res
+
+
+class LifecycleUpdateRequest(BaseModel):
+    stage: str
+    note: str = ""
+
+
+@app.post("/api/v1/deals/{deal_id}/lifecycle")
+def set_deal_lifecycle(
+    deal_id: str,
+    req: LifecycleUpdateRequest,
+    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
+) -> Dict[str, Any]:
+    assert_deal_access(user, deal_id)
+    try:
+        new_stage = update_lifecycle_stage(deal_id, req.stage)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    conn = get_conn()
+    st = conn.execute("SELECT current_version FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
+    ver = st["current_version"] if st else "v1.0"
+    append_audit(
+        conn,
+        deal_id,
+        ver,
+        user.actor_id,
+        "UPDATE_LIFECYCLE_STAGE",
+        f"lifecycle:{new_stage}",
+        new_stage,
+        req.note or f"Advanced deal lifecycle to {new_stage}",
+    )
+    conn.close()
+    return {"deal_id": deal_id, "lifecycle_stage": new_stage}
     conn = get_conn()
     st = conn.execute("SELECT current_version FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
     ver = version or (st["current_version"] if st else "v1.0")
@@ -1618,6 +1743,54 @@ def commit_desk_exposure(
     return snap
 
 
+@app.get("/api/v1/deals/{deal_id}/evidence-graph/{node_id}")
+def get_evidence_graph(
+    deal_id: str,
+    node_id: str,
+    version: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+) -> Dict[str, Any]:
+    assert_deal_access(user, deal_id)
+    res = trace_evidence_node(deal_id, node_id, version=version)
+    if not res["upstream_lineage"] and not res["downstream_impact"]:
+        rebuild_deal_evidence_graph(deal_id, res["version"])
+        res = trace_evidence_node(deal_id, node_id, version=res["version"])
+    return res
+
+
+class LifecycleUpdateRequest(BaseModel):
+    stage: str
+    note: str = ""
+
+
+@app.post("/api/v1/deals/{deal_id}/lifecycle")
+def set_deal_lifecycle(
+    deal_id: str,
+    req: LifecycleUpdateRequest,
+    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
+) -> Dict[str, Any]:
+    assert_deal_access(user, deal_id)
+    try:
+        new_stage = update_lifecycle_stage(deal_id, req.stage)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    conn = get_conn()
+    st = conn.execute("SELECT current_version FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
+    ver = st["current_version"] if st else "v1.0"
+    append_audit(
+        conn,
+        deal_id,
+        ver,
+        user.actor_id,
+        "UPDATE_LIFECYCLE_STAGE",
+        f"lifecycle:{new_stage}",
+        new_stage,
+        req.note or f"Advanced deal lifecycle to {new_stage}",
+    )
+    conn.close()
+    return {"deal_id": deal_id, "lifecycle_stage": new_stage}
+
+
 @app.post("/api/v1/desk/policy/verify")
 def verify_desk_policy(
     req: PolicyVerifyReq,
@@ -1641,3 +1814,51 @@ def verify_desk_policy(
     )
     conn.close()
     return snap
+
+
+@app.get("/api/v1/deals/{deal_id}/evidence-graph/{node_id}")
+def get_evidence_graph(
+    deal_id: str,
+    node_id: str,
+    version: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+) -> Dict[str, Any]:
+    assert_deal_access(user, deal_id)
+    res = trace_evidence_node(deal_id, node_id, version=version)
+    if not res["upstream_lineage"] and not res["downstream_impact"]:
+        rebuild_deal_evidence_graph(deal_id, res["version"])
+        res = trace_evidence_node(deal_id, node_id, version=res["version"])
+    return res
+
+
+class LifecycleUpdateRequest(BaseModel):
+    stage: str
+    note: str = ""
+
+
+@app.post("/api/v1/deals/{deal_id}/lifecycle")
+def set_deal_lifecycle(
+    deal_id: str,
+    req: LifecycleUpdateRequest,
+    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
+) -> Dict[str, Any]:
+    assert_deal_access(user, deal_id)
+    try:
+        new_stage = update_lifecycle_stage(deal_id, req.stage)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    conn = get_conn()
+    st = conn.execute("SELECT current_version FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
+    ver = st["current_version"] if st else "v1.0"
+    append_audit(
+        conn,
+        deal_id,
+        ver,
+        user.actor_id,
+        "UPDATE_LIFECYCLE_STAGE",
+        f"lifecycle:{new_stage}",
+        new_stage,
+        req.note or f"Advanced deal lifecycle to {new_stage}",
+    )
+    conn.close()
+    return {"deal_id": deal_id, "lifecycle_stage": new_stage}

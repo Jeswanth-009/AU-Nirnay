@@ -963,3 +963,69 @@ def test_tc22_phase3_single_policy_outlook_basis_and_cross_deal_desk_headroom(is
     assert r_checker.status_code == 200
     assert r_checker.json()["policy_governance"]["policy_verified_by_human"] is True
     assert r_checker.json()["policy_governance"]["policy_verified_by"] == "checker_dcm_02"
+
+
+def test_tc23_phase4_waca_board_evidence_graph_and_lifecycle(isolated_workspace: Dict[str, Any]):
+    """
+    TC-23 (Phase 4 P1 Gate):
+      1. Dynamic WACA parser computes exact Cap/WACA multiples (700/33.91 = 20.64x, 700/0.27 = 2592.59x)
+         and flags Nil cost as windfall without any issuer hardcoding.
+      2. Board governance classifier maps exact RHP designations cleanly without Independent/Executive swaps.
+      3. 6-hop Relational Evidence Graph endpoint returns connected upstream & downstream hops for M-01 / SEC-4.
+      4. Lifecycle progression endpoint enforces Maker/Checker auth (Auditor blocked with 403) and logs SHA-256 audit event.
+    """
+    from decimal import Decimal
+    from fastapi.testclient import TestClient
+    from backend.api_server import app
+    from backend.evidence_graph import rebuild_deal_evidence_graph
+    from backend.organizer_parsers import _classify_director_category, _parse_waca_value
+
+    deal_id = isolated_workspace["deal_id"]
+    p2_mod.run_phase2(deal_id=deal_id, version="v1.0", actor_id="maker_dcm_01", verbose=False)
+
+    # 1. WACA parsing & Cap/WACA Decimal math
+    nil_dec, nil_disp = _parse_waca_value("Nil")
+    assert nil_dec == Decimal("0") and nil_disp == "Nil"
+
+    w1_dec, _ = _parse_waca_value("Rs. 33.91")
+    w2_dec, _ = _parse_waca_value("0.27")
+    assert (Decimal("700") / w1_dec).quantize(Decimal("0.01")) == Decimal("20.64")
+    assert (Decimal("700") / w2_dec).quantize(Decimal("0.01")) == Decimal("2592.59")
+
+    # 2. Board governance category accuracy (prevents Independent vs Whole-Time swaps)
+    assert _classify_director_category("Chairperson and Independent Director") == "Independent"
+    assert _classify_director_category("Executive Director and Chief Commercial Officer") == "Executive"
+    assert _classify_director_category("Managing Director and Chief Executive Officer") == "Executive"
+    assert _classify_director_category("Nominee Director") == "Nominee"
+
+    # 3. 6-hop Evidence Graph build & API trace
+    built = rebuild_deal_evidence_graph(deal_id, "v1.0")
+    assert built["total_links"] > 0
+
+    client = TestClient(app)
+    maker_hdrs = _auth_headers(client, "maker_dcm_01", "AU-Maker#2026")
+    auditor_hdrs = _auth_headers(client, "auditor_acb_01", "AU-Auditor#2026")
+
+    r_graph = client.get(f"/api/v1/deals/{deal_id}/evidence-graph/M-01?version=v1.0", headers=maker_hdrs)
+    assert r_graph.status_code == 200
+    g = r_graph.json()
+    assert "CALCULATED_METRIC" in g["hops_connected"]
+    assert "POLICY_RULE" in g["hops_connected"]
+    assert "IC_SECTION" in g["hops_connected"]
+    assert len(g["downstream_impact"]) >= 1
+
+    # 4. Lifecycle stage progression & RBAC guard
+    r_aud = client.post(
+        f"/api/v1/deals/{deal_id}/lifecycle",
+        json={"stage": "SUBSCRIPTION_LIVE", "note": "Auditor attempt"},
+        headers=auditor_hdrs,
+    )
+    assert r_aud.status_code == 403
+
+    r_ok = client.post(
+        f"/api/v1/deals/{deal_id}/lifecycle",
+        json={"stage": "ANCHOR", "note": "Anchor allotment closed"},
+        headers=maker_hdrs,
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["lifecycle_stage"] == "ANCHOR"

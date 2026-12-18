@@ -33,16 +33,20 @@ import type { DealSummary } from "../api";
 
 interface DealOverviewProps {
   summary: DealSummary;
+  isReadOnly?: boolean;
   onJumpToMetric: (metricCode: string) => void;
   onOpenScreen: (screen: 0 | 1 | 2 | 3 | 4 | 5) => void;
   onOpenCopilot: () => void;
+  onAdvanceLifecycle?: (stage: string) => Promise<void>;
 }
 
 export const DealOverview: React.FC<DealOverviewProps> = ({
   summary,
+  isReadOnly = false,
   onJumpToMetric,
   onOpenScreen,
   onOpenCopilot,
+  onAdvanceLifecycle,
 }) => {
   const [trajMode, setTrajMode] = useState<"CR" | "MARGIN">("CR");
   const [peerMode, setPeerMode] = useState<"PE" | "RONW">("PE");
@@ -219,6 +223,38 @@ export const DealOverview: React.FC<DealOverviewProps> = ({
 
   return (
     <div className="p-6 max-w-[1480px] mx-auto w-full space-y-6">
+      {/* 7-Step IPO Lifecycle Progression Bar */}
+      {summary.lifecycle_stages && summary.lifecycle_stages.length > 0 && (
+        <div className="au-card rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[10px] font-mono uppercase tracking-wider text-zinc-400">
+            IPO Lifecycle Timeline
+          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {summary.lifecycle_stages.map((st, i) => {
+              const curIdx = summary.lifecycle_stages!.findIndex((x) => x.code === summary.lifecycle_stage);
+              const isCurrent = st.code === summary.lifecycle_stage;
+              const isDone = curIdx >= 0 && i < curIdx;
+              return (
+                <button
+                  key={st.code}
+                  disabled={isReadOnly || !onAdvanceLifecycle}
+                  onClick={() => onAdvanceLifecycle && onAdvanceLifecycle(st.code)}
+                  className={`px-2.5 py-1 rounded-lg text-[10.5px] font-mono border transition-colors disabled:cursor-default ${
+                    isCurrent
+                      ? "bg-[#EC691F] border-[#EC691F] text-white font-bold shadow-[0_2px_10px_rgba(236,105,31,0.3)]"
+                      : isDone
+                      ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-300"
+                      : "bg-[#16161F] border-white/10 text-zinc-400 hover:border-white/25"
+                  }`}
+                >
+                  {i + 1}. {st.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Executive Deal Hero Banner */}
       <div className="au-card rounded-2xl p-5 relative overflow-hidden">
         <div className="absolute top-0 inset-x-0 h-[2px] bg-gradient-to-r from-[#42265E] via-[#EC691F] to-[#42265E]" />
@@ -891,6 +927,117 @@ export const DealOverview: React.FC<DealOverviewProps> = ({
               </div>
             ))}
           </div>
+        </div>
+      )}
+
+      {/* Institutional Governance Row: Selling Shareholder WACA & Verified Board Roster */}
+      {((summary.selling_shareholders && summary.selling_shareholders.length > 0) ||
+        (summary.board_directors && summary.board_directors.length > 0)) && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          {summary.selling_shareholders && summary.selling_shareholders.length > 0 && (
+            <div className="lg:col-span-6 au-card rounded-2xl p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="text-sm font-bold text-white">Selling Shareholder WACA &amp; Exit Multiples</h3>
+                  <p className="text-[11px] text-zinc-400">Extracted from RHP / Price Band Ad — surfaces OFS exit windfalls</p>
+                </div>
+                <span className="px-2 py-0.5 rounded bg-[#42265E] text-[10px] font-mono text-white">
+                  {summary.selling_shareholders.length} Sellers
+                </span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="border-b border-white/10 text-[10px] font-mono uppercase text-zinc-400">
+                      <th className="py-1.5 text-left">Shareholder</th>
+                      <th className="py-1.5 text-left">Category</th>
+                      <th className="py-1.5 text-right">Shares</th>
+                      <th className="py-1.5 text-right">WACA (₹)</th>
+                      <th className="py-1.5 text-right">Exit @ Cap</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/[0.06]">
+                    {summary.selling_shareholders.map((sh) => {
+                      const isWindfall =
+                        sh.waca_display === "Nil" ||
+                        (sh.exit_multiple_numeric !== null && parseFloat(sh.exit_multiple_numeric) >= 20);
+                      return (
+                        <tr key={sh.id} className="hover:bg-[#16161F]">
+                          <td className="py-1.5 pr-2 text-zinc-200 font-medium">{sh.shareholder_name}</td>
+                          <td className="py-1.5 pr-2 text-zinc-400 text-[11px]">{sh.category}</td>
+                          <td className="py-1.5 text-right font-mono text-zinc-300">
+                            {sh.shares_offered ? sh.shares_offered.toLocaleString("en-IN") : "—"}
+                          </td>
+                          <td className="py-1.5 text-right font-mono text-zinc-200">{sh.waca_display}</td>
+                          <td className="py-1.5 text-right font-mono">
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                isWindfall
+                                  ? "bg-amber-500/20 text-amber-300 border border-amber-500/35"
+                                  : "bg-[#16161F] text-zinc-300"
+                              }`}
+                            >
+                              {sh.exit_multiple_display}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {summary.board_directors && summary.board_directors.length > 0 && (
+            <div className="lg:col-span-6 au-card rounded-2xl p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="text-sm font-bold text-white">Verified Board of Directors Roster</h3>
+                  <p className="text-[11px] text-zinc-400">Exact RHP Our Management designations (prevents role swaps)</p>
+                </div>
+                <span className="px-2 py-0.5 rounded bg-[#42265E] text-[10px] font-mono text-white">
+                  {summary.board_directors.length} Directors
+                </span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="border-b border-white/10 text-[10px] font-mono uppercase text-zinc-400">
+                      <th className="py-1.5 text-left">Director</th>
+                      <th className="py-1.5 text-left">RHP Designation</th>
+                      <th className="py-1.5 text-left">Category</th>
+                      <th className="py-1.5 text-right">Page</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/[0.06]">
+                    {summary.board_directors.map((d) => {
+                      const catCls =
+                        d.category === "Independent"
+                          ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                          : d.category === "Executive"
+                          ? "bg-[#EC691F]/15 text-[#FDBA8C] border-[#EC691F]/35"
+                          : d.category === "Nominee"
+                          ? "bg-purple-500/15 text-purple-300 border-purple-500/30"
+                          : "bg-zinc-500/15 text-zinc-300 border-zinc-500/30";
+                      return (
+                        <tr key={d.id} className="hover:bg-[#16161F]">
+                          <td className="py-1.5 pr-2 text-zinc-200 font-medium">{d.director_name}</td>
+                          <td className="py-1.5 pr-2 text-zinc-400 text-[11px]">{d.designation}</td>
+                          <td className="py-1.5 pr-2">
+                            <span className={`px-1.5 py-0.5 rounded border text-[10px] font-mono ${catCls}`}>
+                              {d.category}
+                            </span>
+                          </td>
+                          <td className="py-1.5 text-right font-mono text-zinc-400">p.{d.pdf_page || "—"}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

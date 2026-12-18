@@ -1491,7 +1491,9 @@ def ingest_single_document(
     # Phase 2: Wire organizer_parsers & UC2 Data Dictionary / Forensic RHP extractors
     from backend.organizer_parsers import (
         detect_rhp_vs_crisil_conflicts,
+        extract_board_governance_roster,
         extract_rhp_forensic_and_dictionary_fields,
+        extract_selling_shareholder_waca,
         parse_cme_pptx,
         parse_nse_issue_info,
         parse_postanchor_parameters,
@@ -1499,6 +1501,7 @@ def ingest_single_document(
         parse_public_portal_snapshot,
         parse_rating_rationale as org_parse_rating_rationale,
     )
+    from backend.evidence_graph import infer_lifecycle_stage, init_phase4_tables
 
     conn.execute("UPDATE documents SET source_owner=? WHERE doc_id=?", (source_owner, doc_id))
 
@@ -1507,6 +1510,56 @@ def ingest_single_document(
 
     if dtype == "RHP" and pdf_path.suffix.lower() == ".pdf" and primary_evidence_allowed:
         extra_fields.update(extract_rhp_forensic_and_dictionary_fields(pdf_path))
+        init_phase4_tables(conn)
+        cap_row = conn.execute(
+            "SELECT raw_value FROM extracted_fields WHERE deal_id=? AND field_name='CAP_PRICE' ORDER BY confidence DESC LIMIT 1",
+            (deal_id,),
+        ).fetchone()
+        cap_dec = None
+        if cap_row:
+            try:
+                cap_dec = Decimal(str(cap_row["raw_value"]).replace(",", ""))
+            except Exception:
+                cap_dec = None
+        waca_rows = extract_selling_shareholder_waca(pdf_path, cap_price=cap_dec)
+        if waca_rows:
+            conn.execute("DELETE FROM selling_shareholders WHERE deal_id=?", (deal_id,))
+            now_iso = utc_now_iso()
+            conn.executemany(
+                """
+                INSERT INTO selling_shareholders (
+                    deal_id, shareholder_name, category, shares_offered,
+                    waca_inr, waca_display, exit_multiple_display, exit_multiple_numeric,
+                    pdf_page, source_file, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        deal_id, r["shareholder_name"], r["category"], r["shares_offered"],
+                        r["waca_inr"], r["waca_display"], r["exit_multiple_display"],
+                        r["exit_multiple_numeric"], r["pdf_page"], r["source_file"], now_iso,
+                    )
+                    for r in waca_rows
+                ],
+            )
+        board_rows = extract_board_governance_roster(pdf_path)
+        if board_rows:
+            conn.execute("DELETE FROM board_directors WHERE deal_id=?", (deal_id,))
+            now_iso = utc_now_iso()
+            conn.executemany(
+                """
+                INSERT INTO board_directors (
+                    deal_id, director_name, designation, category, din, pdf_page, source_file, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        deal_id, r["director_name"], r["designation"], r["category"],
+                        r["din"], r["pdf_page"], r["source_file"], now_iso,
+                    )
+                    for r in board_rows
+                ],
+            )
 
     elif dtype == "NSE_ISSUE_INFO" or "issue information" in low_name:
         parsed = parse_nse_issue_info(pdf_path)
@@ -1520,6 +1573,35 @@ def ingest_single_document(
     elif dtype == "PRICE_BAND_AD" or "price band" in low_name:
         pb = org_parse_price_band_ad(pdf_path, crops_dir=CROPS_DIR)
         extra_fields.update(pb["fields"])
+        if pdf_path.suffix.lower() == ".pdf" and primary_evidence_allowed:
+            init_phase4_tables(conn)
+            cap_dec = None
+            if "CAP_PRICE" in pb["fields"]:
+                try:
+                    cap_dec = Decimal(str(pb["fields"]["CAP_PRICE"]["value"]).replace(",", ""))
+                except Exception:
+                    cap_dec = None
+            waca_rows = extract_selling_shareholder_waca(pdf_path, cap_price=cap_dec)
+            if waca_rows:
+                conn.execute("DELETE FROM selling_shareholders WHERE deal_id=?", (deal_id,))
+                now_iso = utc_now_iso()
+                conn.executemany(
+                    """
+                    INSERT INTO selling_shareholders (
+                        deal_id, shareholder_name, category, shares_offered,
+                        waca_inr, waca_display, exit_multiple_display, exit_multiple_numeric,
+                        pdf_page, source_file, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            deal_id, r["shareholder_name"], r["category"], r["shares_offered"],
+                            r["waca_inr"], r["waca_display"], r["exit_multiple_display"],
+                            r["exit_multiple_numeric"], r["pdf_page"], r["source_file"], now_iso,
+                        )
+                        for r in waca_rows
+                    ],
+                )
 
     elif dtype == "CME_SUMMARY" and pdf_path.suffix.lower() == ".pptx":
         cme = parse_cme_pptx(pdf_path)
@@ -1630,6 +1712,10 @@ def ingest_single_document(
         )
         extracted_count += 1
     conn.commit()
+    try:
+        infer_lifecycle_stage(deal_id)
+    except Exception:
+        pass
 
     return {
         "doc_id": doc_id,

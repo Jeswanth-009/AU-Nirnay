@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional
 
-from backend.db import get_conn
+import backend.db as db_mod
 
 Q2 = Decimal("0.01")
 
@@ -19,7 +19,7 @@ def _d(val: Any, default: str = "0") -> Decimal:
 
 
 def init_bank_desk_tables() -> None:
-    conn = get_conn()
+    conn = db_mod.get_conn()
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS bank_capital_config (
@@ -102,7 +102,7 @@ def get_bank_desk_snapshot(exclude_deal_id: Optional[str] = None) -> Dict[str, A
     its bid isn't double-counted.
     """
     init_bank_desk_tables()
-    conn = get_conn()
+    conn = db_mod.get_conn()
     cfg = dict(conn.execute("SELECT * FROM bank_capital_config WHERE id=1").fetchone())
     rows = [
         dict(r)
@@ -184,7 +184,7 @@ def upsert_deal_desk_exposure(
     cat = "SME_IPO" if str(profile).upper() == "SME" else "MAINBOARD_IPO"
     eid = f"EXP-DEAL-{deal_id}"
     now = datetime.now(timezone.utc).isoformat()
-    conn = get_conn()
+    conn = db_mod.get_conn()
     conn.execute(
         """
         INSERT OR REPLACE INTO bank_portfolio_exposures (
@@ -217,7 +217,7 @@ def verify_bank_policy_by_checker(
     """Authenticated Checker sign-off transitioning policy_verified_by_human from provisional (0) to verified (1)."""
     init_bank_desk_tables()
     now = datetime.now(timezone.utc).isoformat()
-    conn = get_conn()
+    conn = db_mod.get_conn()
     conn.execute(
         """
         UPDATE bank_capital_config

@@ -7,7 +7,7 @@ import re
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -624,3 +624,210 @@ def resolve_default_source_owner(file_path: Path, detected_type: str, passed_own
     if dt == "RHP":
         return "Issuer / BRLM (RHP)"
     return "Issuer / BRLM"
+
+
+def _parse_waca_value(raw: str) -> tuple[Optional[Decimal], str]:
+    s = re.sub(r"[₹Rs.,\s]", "", str(raw or "").strip(), flags=re.I)
+    low = str(raw or "").strip().lower()
+    if not low or low in ("n/a", "na", "not applicable", "—"):
+        return None, "N/A"
+    if low in ("nil", "zero", "0", "0.0", "0.00", "-"):
+        return Decimal("0"), "Nil"
+    m = re.search(r"(\d[\d,]*(?:\.\d+)?)", str(raw))
+    if not m:
+        return None, str(raw).strip()
+    val = Decimal(m.group(1).replace(",", ""))
+    return val, f"{val:.2f}"
+
+
+def extract_selling_shareholder_waca(
+    pdf_path: Path,
+    cap_price: Optional[Decimal] = None,
+    max_pages: int = 25,
+) -> List[Dict[str, Any]]:
+    """
+    Dynamically extracts Selling Shareholder OFS tables (Name, Category, Shares Offered,
+    WACA per share, and Exit Multiple @ Cap = Cap / WACA) from SEBI RHP Cover / Price Band Ads.
+    Zero issuer hardcoding.
+    """
+    import pdfplumber
+
+    rows_out: List[Dict[str, Any]] = []
+    seen_names: set[str] = set()
+
+    with pdfplumber.open(pdf_path) as pdf:
+        limit = min(len(pdf.pages), max_pages)
+        for p_idx in range(limit):
+            page = pdf.pages[p_idx]
+            txt = page.extract_text() or ""
+            if not re.search(r"(weighted\s+average\s+cost\s+of\s+acquisition|selling\s+shareholders?)", txt, re.I):
+                continue
+
+            tables = page.extract_tables() or []
+            for tbl in tables:
+                if not tbl or len(tbl) < 2:
+                    continue
+                header_joined = " ".join(str(c or "") for c in tbl[0]).lower()
+                if "selling shareholder" not in header_joined and "weighted average cost" not in header_joined:
+                    if len(tbl) > 2:
+                        header_joined = " ".join(str(c or "") for c in tbl[1]).lower()
+                        data_rows = tbl[2:]
+                    else:
+                        continue
+                else:
+                    data_rows = tbl[1:]
+
+                if "cost" not in header_joined and "waca" not in header_joined:
+                    continue
+
+                hdr_cells = [str(c or "").lower() for c in (tbl[0] if "cost" in " ".join(str(c or "") for c in tbl[0]).lower() else tbl[1])]
+                name_idx = 0
+                cat_idx = next((i for i, h in enumerate(hdr_cells) if "type" in h or "category" in h), None)
+                sh_idx = next((i for i, h in enumerate(hdr_cells) if "equity shares" in h or "offered" in h or "number of" in h), None)
+                waca_idx = next((i for i, h in enumerate(hdr_cells) if "cost" in h or "waca" in h or "acquisition" in h), len(hdr_cells) - 1)
+
+                for raw_row in data_rows:
+                    cells = [re.sub(r"\s+", " ", str(c or "")).strip() for c in raw_row]
+                    if not cells or not cells[name_idx]:
+                        continue
+                    name = cells[name_idx]
+                    if re.search(r"^(total|sr\.?\s*no|name\s+of|particulars|note)", name, re.I):
+                        continue
+                    if len(name) < 3 or name.lower() in seen_names:
+                        continue
+
+                    if re.fullmatch(r"\d+\.?", name) and len(cells) > 1:
+                        name = cells[1]
+                        if not name or re.search(r"^(total|name)", name, re.I):
+                            continue
+
+                    category = cells[cat_idx] if (cat_idx is not None and cat_idx < len(cells) and cells[cat_idx]) else "Selling Shareholder"
+                    if "promoter" in category.lower():
+                        cat_norm = "Promoter"
+                    elif any(k in category.lower() for k in ("investor", "corporate", "fund", "pe", "vc")):
+                        cat_norm = "Investor / Corporate"
+                    else:
+                        cat_norm = category[:40]
+
+                    shares_offered: Optional[int] = None
+                    if sh_idx is not None and sh_idx < len(cells):
+                        m_sh = re.search(r"(\d[\d,]{2,})", cells[sh_idx])
+                        if m_sh:
+                            shares_offered = int(m_sh.group(1).replace(",", ""))
+
+                    raw_waca = cells[waca_idx] if waca_idx < len(cells) else ""
+                    waca_dec, waca_disp = _parse_waca_value(raw_waca)
+
+                    exit_mult_disp = "N/A"
+                    exit_mult_num: Optional[str] = None
+                    if cap_price is not None and cap_price > 0 and waca_dec is not None:
+                        if waca_dec == 0:
+                            exit_mult_disp = "Nil Cost (Windfall)"
+                            exit_mult_num = "INF"
+                        else:
+                            mult = (cap_price / waca_dec).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                            exit_mult_disp = f"{mult}x"
+                            exit_mult_num = str(mult)
+
+                    seen_names.add(name.lower())
+                    rows_out.append({
+                        "shareholder_name": name,
+                        "category": cat_norm,
+                        "shares_offered": shares_offered,
+                        "waca_inr": str(waca_dec) if waca_dec is not None else None,
+                        "waca_display": waca_disp,
+                        "exit_multiple_display": exit_mult_disp,
+                        "exit_multiple_numeric": exit_mult_num,
+                        "pdf_page": p_idx + 1,
+                        "source_file": pdf_path.name,
+                    })
+    return rows_out
+
+
+def _classify_director_category(designation: str) -> str:
+    low = designation.lower()
+    if "independent" in low:
+        return "Independent"
+    if "nominee" in low:
+        return "Nominee"
+    if any(k in low for k in ("managing director", "whole-time", "whole time", "executive director", "ceo")):
+        return "Executive"
+    if "non-executive" in low or "non executive" in low:
+        return "Non-Executive"
+    return "Director"
+
+
+def extract_board_governance_roster(pdf_path: Path) -> List[Dict[str, Any]]:
+    """
+    Dynamically extracts the Board of Directors roster (Name, Exact RHP Designation,
+    DIN, Governance Category, PDF Page) from the RHP 'Our Management' / 'Board of Directors' section.
+    Prevents manual designation swaps (e.g., Independent vs Whole-Time).
+    """
+    import pdfplumber
+    import pymupdf
+
+    doc = pymupdf.open(pdf_path)
+    candidate_pages: List[int] = []
+    for i in range(len(doc)):
+        txt = doc[i].get_text("text") or ""
+        if re.search(r"\bOUR\s+MANAGEMENT\b", txt) and re.search(r"Board\s+of\s+Directors", txt, re.I):
+            candidate_pages.extend(range(i, min(len(doc), i + 5)))
+            break
+    if not candidate_pages:
+        for i in range(len(doc)):
+            txt = doc[i].get_text("text") or ""
+            if re.search(r"Board\s+of\s+Directors", txt, re.I) and re.search(r"\bDIN\b", txt):
+                candidate_pages.extend(range(i, min(len(doc), i + 4)))
+                break
+    doc.close()
+
+    directors: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    if not candidate_pages:
+        return directors
+
+    with pdfplumber.open(pdf_path) as pdf:
+        for p_idx in sorted(set(candidate_pages)):
+            tables = pdf.pages[p_idx].extract_tables() or []
+            for tbl in tables:
+                if not tbl or len(tbl) < 2:
+                    continue
+                hdr = [re.sub(r"\s+", " ", str(c or "")).strip().lower() for c in tbl[0]]
+                hdr_join = " ".join(hdr)
+                if "designation" not in hdr_join or not any(k in hdr_join for k in ("name", "director", "din")):
+                    continue
+
+                name_col = next((i for i, h in enumerate(hdr) if "name" in h or "director" in h), 0)
+                desig_col = next((i for i, h in enumerate(hdr) if "designation" in h), 1)
+                din_col = next((i for i, h in enumerate(hdr) if "din" in h), None)
+
+                for raw_row in tbl[1:]:
+                    cells = [re.sub(r"\s+", " ", str(c or "")).strip() for c in raw_row]
+                    if len(cells) <= max(name_col, desig_col):
+                        continue
+                    raw_name = cells[name_col]
+                    desig = cells[desig_col]
+                    if not raw_name or not desig or re.search(r"^(sr\.?\s*no|name|total)", raw_name, re.I):
+                        continue
+
+                    clean_name = re.split(r"\b(?:Designation|Age|DIN|Address)\s*:", raw_name, maxsplit=1, flags=re.I)[0].strip(" ,;-")
+                    din_val = ""
+                    if din_col is not None and din_col < len(cells):
+                        if m_din := re.search(r"\b(\d{8})\b", cells[din_col]):
+                            din_val = m_din.group(1)
+                    if not din_val:
+                        if m_din := re.search(r"\bDIN\s*:?\s*(\d{8})\b", raw_name, re.I):
+                            din_val = m_din.group(1)
+
+                    if len(clean_name) < 3 or clean_name.lower() in seen:
+                        continue
+                    seen.add(clean_name.lower())
+                    directors.append({
+                        "director_name": clean_name,
+                        "designation": desig,
+                        "category": _classify_director_category(desig),
+                        "din": din_val or "—",
+                        "pdf_page": p_idx + 1,
+                        "source_file": pdf_path.name,
+                    })
+    return directors
