@@ -13,15 +13,15 @@
 
 [![Live Workbench](https://img.shields.io/badge/LIVE%20TERMINAL-OPEN%20WORKBENCH-EC691F?style=for-the-badge&logo=vercel&logoColor=white)](https://au-nirnay.vercel.app/)
 [![API Docs](https://img.shields.io/badge/FASTAPI%20SWAGGER-LIVE%20OPENAPI-42265E?style=for-the-badge&logo=fastapi&logoColor=white)](https://au-nirnay-api.onrender.com/docs)
-[![3-Min Demo](https://img.shields.io/badge/WALKTHROUGH-3--MIN%20VIDEO-181822?style=for-the-badge&logo=youtube&logoColor=EC691F)](<YOUR-DEMO-VIDEO-URL>)
 
 <br />
 
-![Extraction Accuracy](https://img.shields.io/badge/Gold%20Extraction-100.00%25%20(57%20Fields)-10B981?style=flat-square&labelColor=111117)
-![LibreOffice Parity](https://img.shields.io/badge/LibreOffice%20Parity-25%2F25%20Exact%20(%7C%CE%94%7C%20%3C%201e--6)-10B981?style=flat-square&labelColor=111117)
-![Test Suite](https://img.shields.io/badge/Governance%20Pytest-15%2F15%20Passing-7C4DFF?style=flat-square&labelColor=111117)
-![Audit Chain](https://img.shields.io/badge/SHA--256%20Ledger-145%2F145%20Intact-EC691F?style=flat-square&labelColor=111117)
-![Cycle Time](https://img.shields.io/badge/First--Draft%20Time-23.18s%20(93.5%25%20Saved)-42265E?style=flat-square&labelColor=111117)
+![Extraction Accuracy](https://img.shields.io/badge/Gold%20Strict%20Exact-100.00%25%20(57%2F57)-10B981?style=flat-square&labelColor=111117)
+![Peer Matrix](https://img.shields.io/badge/Peer%20Matrix%20Strict-25%2F25%20Cells-10B981?style=flat-square&labelColor=111117)
+![LibreOffice Parity](https://img.shields.io/badge/LibreOffice%20Parity-29%2F29%20Exact%20(%7C%CE%94%7C%20%3C%201e--6)-10B981?style=flat-square&labelColor=111117)
+![Test Suite](https://img.shields.io/badge/Governance%20Pytest-25%2F25%20Passing-7C4DFF?style=flat-square&labelColor=111117)
+![Audit Chain](https://img.shields.io/badge/SHA--256%20Ledger-250%2F250%20Intact-EC691F?style=flat-square&labelColor=111117)
+![Cycle Time](https://img.shields.io/badge/Modelled%20Draft%20Reduction-93.24%25%20(81.03s%20Auto)-42265E?style=flat-square&labelColor=111117)
 ![Governance](https://img.shields.io/badge/Governance-Zero%20Auto--Decisions-EC691F?style=flat-square&labelColor=111117)
 
 <br />
@@ -67,13 +67,14 @@ On the surface, **Tonbo Imaging India Limited** presents an attractive defense-t
 
 | Evaluation Area | Rubric Weight | Acceptance Indicator | Verified AU Nirnay Result | Proof & Artifact |
 | :--- | :---: | :--- | :--- | :--- |
-| **Extraction Accuracy** | **20%** | `≥ 95%` accuracy for mandatory fields | **100.00%** exact-value accuracy · **100.00%** field recall across 57 gold fields | `eval/eval_gold_50fields.py` |
-| **Numerical Accuracy** | **20%** | `100%` formula-driven accuracy | **25 / 25** Excel formulas verified via Headless LibreOffice (`\|Δ\| < 1e-6`) + `0.000 Cr` BS & CF tie-outs | `backend/phase2_engine.py` |
-| **Source Traceability** | **15%** | `100%` of material facts linked to source/page | **100.00%** dual-page citations (`printed_page` + `pdf_page`) + interactive PyMuPDF bounding-box viewer | Screen 1 `PdfSourceViewer.tsx` |
-| **Policy Compliance** | **15%** | All applicable limits tested; breaches & uncertainty flagged | All **7 mandatory AU rules** + issuer/annual/group limits + **RBI 2025 CME** (`AU SFB` & `Universal Bank`) + fail-closed `MANUAL REVIEW` | `config/policy_rules.yaml` + Screen 4 |
-| **Output Completeness** | **10%** | `≥ 90%` standard note sections populated | **9 / 9** analytical IC Note sections populated with 3 embedded charts; **Section 10 kept strictly blank** | `Tonbo_IC_Note_v1.0.pdf` / `.docx` |
-| **Productivity** | **10%** | `≥ 60%` reduction in first-draft prep time | **23.18s** automated end-to-end compile (**~93.5%** time saved vs. ~6.5 hr manual DCM baseline) | `eval/benchmark_report.md` |
-| **Usability & Auditability** | **10%** | Correct, approve, regenerate & inspect version history | Always-Dark AU Terminal, `Ctrl+K` Command Palette, 4-Eyes Dual-Key Vault (`HTTP 409`), **145 / 145** intact SHA-256 chain | `tests/test_au_nirnay.py` (`15/15`) |
+| **Extraction Accuracy** | **20%** | `≥ 95%` accuracy for mandatory fields | **100.00% (57/57)** Strict Exact (`\|Δ\| = 0`) · **100.00% (57/57)** dup-penalized Precision/Recall · **25/25** Peer Matrix cells · **47** OCR items (`avg s_ocr = 0.9981`) | `eval/eval_gold_50fields.py` |
+| **Numerical Accuracy** | **20%** | `100%` formula-driven accuracy | **29 / 29** Excel formulas verified via Headless LibreOffice (`\|Δ\| < 1e-6`) + `0.000 Cr` BS & CF tie-outs | `backend/phase2_engine.py` |
+| **Source Traceability** | **15%** | `100%` of material facts linked to source/page | **100.00%** dual-page citations (`printed_page` + `pdf_page`) + PyMuPDF bounding-box viewer + **6-Hop Relational Evidence Graph** (`479` links) | Screen 1 `PdfSourceViewer.tsx` + `backend/evidence_graph.py` |
+| **Policy Compliance** | **15%** | All applicable limits tested; breaches & uncertainty flagged | **Single Authoritative Policy Engine** (`au_treasury_engine.py` + `bank_desk.py`): **19 Mainboard / 6 SME rules**, structured rating outlook, mixed-basis flag, **RBI 2025 CME** (`AU SFB` / `Universal Bank`), cross-deal desk headroom | `config/policy_rules.yaml` + Screen 4 |
+| **Output Completeness** | **10%** | `≥ 90%` standard note sections populated | **9 / 9** analytical IC Note sections populated with **WACA + Board tables** & 3 charts; **Section 10 kept strictly blank** | `Tonbo_IC_Note_v1.0.pdf` / `.docx` |
+| **Productivity** | **10%** | `≥ 60%` reduction in first-draft prep time | **36.76s** v1.0 compile (`81.03s` full fresh benchmark); **93.24% Projected First-Draft Time Reduction (Modelled)** (`26.35 min` vs. `390.0 min` manual baseline + `25.0 min` human review) | `eval/benchmark_report.md` |
+| **Usability & Auditability** | **10%** | Correct, approve, regenerate & inspect version history | Signed **HS256 JWT** auth, `AUDITOR_READONLY` `[REDACTED]` masking, 4-Eyes Vault (`HTTP 409`), **250 / 250** intact SHA-256 chain, **25 / 25** pytest | `tests/test_au_nirnay.py` (`25/25`) |
+| **Multi-Issuer Validation** | **Bonus** | Zero-hardcode generalization | **2 Genuine 2026 Public SEBI RHPs**: `Sonaselection_India_RHP_Sep2026.pdf` (`80` fields, `9` directors, `29/29` parity, `ZeroTonboLeak=True`) & `SMR_Jewels_SME_RHP_Lakhs_May2026.pdf` (`4` peers, `2` directors, `27/29` parity, `ZeroTonboLeak=True`) + **Synthetic Multi-Issuer Regression Fixture** (`Apex_Precision_Aero_RHP.pdf`, `102` fields, `29/29` parity) + `10/10` Synthetic-Document Boundary Stress Tests | `eval/real_sebi_rhp_report.json` + `eval/benchmark_report.md` |
 
 ---
 
@@ -82,11 +83,11 @@ On the surface, **Tonbo Imaging India Limited** presents an attractive defense-t
 | UC2 Task / Stage | Specification Mandate | AU Nirnay Implementation |
 | :--- | :--- | :--- |
 | **Task 1 — Document Ingestion & Parsing** *(MVP Stages 1–2)* | Ingest RHP, DRHP, Anchor, redacted Investment Policy, time-stamped public snapshots & output templates; store Doc ID, type, version/date, source owner, confidentiality, SHA-256 checksum & retrieval timestamp; OCR scanned pages | `backend/phase1_run.py`, `backend/doc_parsers.py`, Screen 2 **Drag-and-Drop Data Room** (`PyMuPDF` + `pdfplumber` + `RapidOCR` 250 DPI crop generation + `24h` stale-data flagging) |
-| **Task 2 — Field Extraction & Citations** *(MVP Stage 3)* | Extract issuer, issue, financials, ratios, valuation, peers, risks, objects & anchor fields with unit, period, source, page, confidence & validation status; flag critical/non-critical missing without fabricating | `backend/field_extractor.py`, Screen 1 **Extracted Field Registry** (`CRITICAL` / `NON-CRITICAL` filter) + interactive **PDF Bounding-Box Lineage** |
-| **Task 3 — Source Validation & Exceptions** *(MVP Stage 3–5)* | Apply strict source hierarchy (`R1 RHP > R2 Exchange > R3 Anchor > R4 Policy > R5 Public Snapshot > R6 Prior Note`); never silently pick a value on conflict; export Exception Report | `backend/conflict_detector.py`, `backend/exception_report.py`, Screen 4 **Conflict Arbitrator** & 4-tab `.xlsx` Exception Report |
-| **Task 4 — Calculation & Policy Engine** *(MVP Stages 4–5)* | Deterministic unrounded math with formula, inputs, unit, period & lineage; guard `DIV/0`, negative denominators & non-comparable periods; enforce all 7 mandatory AU policy checks + issuer/annual/CME headroom | `backend/phase2_engine.py`, `config/policy_rules.yaml`, Headless LibreOffice parity harness, Screen 2 **Live Bid Simulator** & Screen 4 **Policy & RBI 2025 CME Matrix** |
-| **Task 5 — IPO Working & IC Note Generation** *(MVP Stage 6)* | Standardised reusable templates for Mainboard & SME IPOs; explicitly tag extracted facts, calculated metrics & AI narrative; mark unavailable/N/A cleanly | `backend/excel_builder.py` + `backend/au_working_sheet.py` (9-tab `.xlsx` incl. `09_AU_Treasury_Working`), `backend/ic_note_builder.py` (10-section `.docx`/`.pdf` with `EXT` / `CALC` / `SYNTH` tags), Screen 5 **Editorial IC Note Reader** |
-| **Task 6 — Workflow, Versioning & Audit Trail** *(MVP Stage 7)* | Reviewer comments, immutable overrides with rationale, additive versions (`v1.0 → v1.1`), 4-Eyes Maker/Checker approval, confidentiality RBAC & exportable audit log | `backend/api_server.py`, `backend/audit_chain.py`, Screen 4 **4-Eyes Dual-Key Vault**, Version Diff comparator & SHA-256 Audit Ledger CSV |
+| **Task 2 — Field Extraction & Citations** *(MVP Stage 3)* | Extract issuer, issue, financials, ratios, valuation, peers, risks, objects & anchor fields with unit, period, source, page, confidence & validation status; flag critical/non-critical missing without fabricating | `backend/phase1_run.py` + `backend/organizer_parsers.py`, Screen 1 **Extracted Field Registry** (`CRITICAL` / `NON-CRITICAL` filter) + interactive **PDF Bounding-Box Lineage** |
+| **Task 3 — Source Validation & Exceptions** *(MVP Stage 3–5)* | Apply strict source hierarchy (`R1 RHP > R2 Exchange > R3 Anchor > R4 Policy > R5 Public Snapshot > R6 Prior Note`); never silently pick a value on conflict; export Exception Report | `backend/arbitrator.py`, `backend/exception_report.py`, Screen 4 **Conflict Arbitrator** & 4-tab `.xlsx` Exception Report |
+| **Task 4 — Calculation & Policy Engine** *(MVP Stages 4–5)* | Deterministic unrounded math with formula, inputs, unit, period & lineage; guard `DIV/0`, negative denominators & non-comparable periods; enforce all 7 mandatory AU policy checks + issuer/annual/CME headroom | `backend/phase2_engine.py` + `backend/au_treasury_engine.py` + `backend/bank_desk.py`, `config/policy_rules.yaml`, Headless LibreOffice parity harness, Screen 2 **Live Bid Simulator** & Screen 4 **Policy & RBI 2025 CME Matrix** |
+| **Task 5 — IPO Working & IC Note Generation** *(MVP Stage 6)* | Standardised reusable templates for Mainboard & SME IPOs; explicitly tag extracted facts, calculated metrics & AI narrative; mark unavailable/N/A cleanly | `backend/phase2_engine.py` + `backend/au_working_sheet.py` (9-tab `.xlsx` incl. `09_AU_Treasury_Working`), `backend/phase3_ocr_and_ic.py` + `backend/ic_note_au_sections.py` (10-section `.docx`/`.pdf` with `EXT` / `CALC` / `SYNTH` tags), Screen 5 **Editorial IC Note Reader** |
+| **Task 6 — Workflow, Versioning & Audit Trail** *(MVP Stage 7)* | Reviewer comments, immutable overrides with rationale, additive versions (`v1.0 → v1.1`), 4-Eyes Maker/Checker approval, confidentiality RBAC & exportable audit log | `backend/api_server.py` + `backend/security.py`, `backend/db.py` + `backend/evidence_graph.py`, Screen 4 **4-Eyes Dual-Key Vault**, Version Diff comparator & SHA-256 Audit Ledger CSV |
 
 ---
 
@@ -200,7 +201,7 @@ Every compiled version (`v1.0`, `v1.1`, …) generates a complete, immutable **4
 
 | Deliverable | Structure & Contents |
 | :--- | :--- |
-| **`Tonbo_IPO_Working_v1.0.xlsx`** *(8 Tabs)* | `01_Cover_Summary` · `02_Financials` (live formulas) · `03_Valuation_Peers` · `04_Anchor_SEBI2025` · `05_Objects_Litigation` · `06_Policy_CME` · `07_Source_Lineage` · `08_Audit_Trail` — verified **25/25** via Headless LibreOffice |
+| **`Tonbo_IPO_Working_v1.0.xlsx`** *(9 Tabs)* | `01_Inputs` · `02_Financials` (live formulas) · `03_Peers` · `04_Anchor` · `05_Limits` · `06_Exceptions` · `07_Audit` · `08_Guard_Tests` · `09_AU_Treasury_Working` — verified **29/29** via Headless LibreOffice |
 | **`Tonbo_IC_Note_v1.0.pdf` & `.docx`** *(10 Sections)* | 1. Executive Summary · 2. Company & Industry Profile · 3. Issue Details · 4. Financial Analysis (embedded trajectory chart) · 5. Strengths · 6. Key Risks & Forensic Radar · 7. Valuation & Peers (embedded peer chart) · 8. Anchor Assessment (embedded anchor chart) · 9. Policy & CME Compliance · **10. Committee Recommendation & 4-Eyes Sign-Off (Strictly Blank)** |
 | **`Tonbo_Exception_Report_v1.0.xlsx`** *(4 Tabs)* | `01_Open_Conflicts` (DRHP→RHP diffs & source rank) · `02_Missing_Stale_Items` · `03_Reviewer_Overrides` · `04_OCR_Verification_Log` |
 | **`Tonbo_Audit_Trail_v1.0.csv`** | Complete chronological export of `seq_no`, `action`, `actor_id`, `role`, `version`, `source/page`, `before_value`, `after_value`, `rationale`, `prev_hash`, and `event_hash` |
@@ -239,14 +240,18 @@ ollama pull qwen2.5:7b
 # Run end-to-end deterministic pipeline on Tonbo Imaging (TONBO-2026)
 python -m backend.pipeline --deal-id TONBO-2026 --version v1.0
 
-# Run 11-case automated governance, 4-Eyes, RBAC & math test suite
+# Run 25-case automated governance, 4-Eyes, RBAC, security & AI-guard test suite
 pytest -v tests/test_au_nirnay.py
 
-# Run 57-field gold extraction accuracy benchmark
+# Run hardened 57-field gold + 25-cell peer + OCR benchmark
 python eval/eval_gold_50fields.py
 
-# Build complete submission_pack/ archive
+# Run genuine 2026 SEBI RHP validation (eval/real_sebi_rhps/*.pdf)
+python eval/run_real_sebi_rhp_validation.py
+
+# Build complete submission_pack/ & clean < 25 MiB release archive
 python scripts/build_submission_pack.py
+python scripts/build_release_zip.py
 
 # Start FastAPI server (http://127.0.0.1:8000)
 uvicorn backend.api_server:app --reload --port 8000
@@ -278,43 +283,58 @@ docker run -p 7860:7860 -e APP_MODE=SANDBOX au-nirnay-sandbox
 ```text
 AU-Nirnay/
 ├── backend/
-│   ├── api_server.py            # FastAPI RBAC server, CORS/Range PDF streaming, 4-Eyes & Copilot endpoints
+│   ├── api_server.py            # FastAPI JWT RBAC server, CORS/Range PDF streaming, Desk, Evidence Graph & Copilot endpoints
+│   ├── security.py              # Pure-stdlib HS256 JWT + PBKDF2-SHA256 auth, token revocation & 50 MB magic-byte upload guard
 │   ├── bootstrap_sandbox.py     # Build-time pre-baker for sanitized public TONBO-2026 + APEX-AERO-2026
-│   ├── db.py                    # Normalized SQLite schema (deals, documents, fields, metrics, compliance, audit)
-│   ├── phase1_run.py            # Dual-parser ingestion orchestrator + RapidOCR crop pipeline
-│   ├── doc_parsers.py           # RHP, DRHP, Anchor, Price Band, Rating & Policy extractors
-│   ├── field_extractor.py       # Multi-unit normalizer (Lakhs/Mn/Cr) + PyMuPDF bounding-box aligner
-│   ├── phase2_engine.py         # Unrounded Decimal engine + Headless LibreOffice Calc parity + Policy-as-Code
-│   ├── phase3_ocr_and_ic.py     # OCR queue builder + Claim-Verified Qwen2.5-7B synthesis + PDF export
+│   ├── db.py                    # Normalized SQLite schema, SHA-256 hash-linked audit ledger & version snapshots
+│   ├── phase1_run.py            # Dual-parser ingestion orchestrator + RapidOCR crop pipeline + WACA/Board persistence
+│   ├── doc_parsers.py           # Price Band Ad OCR, CME Summary, Rating Rationale & Snapshot parsers
+│   ├── organizer_parsers.py     # NSE Issue Info, Post-Anchor, WACA exit-multiple, Board roster & CRISIL conflict extractors
+│   ├── arbitrator.py            # 6-tier source-hierarchy conflict detector & 24h stale-snapshot watermarker
+│   ├── financial_guards.py      # 3-state arithmetic (VERIFIED_VALUE / VERIFIED_ZERO / MISSING_INPUT) & DIO/DSO/DPO/CCC
+│   ├── phase2_engine.py         # Unrounded Decimal engine + Headless LibreOffice Calc parity + 9-tab Excel builder
+│   ├── au_treasury_engine.py    # Single authoritative policy engine (19 Mainboard / 6 SME rules) + TREPS/FD bid simulator
+│   ├── au_working_sheet.py      # 09_AU_Treasury_Working Excel tab & institutional print layout polish
+│   ├── bank_desk.py             # Persistent SQLite bank-wide capital baseline, multi-deal pipeline & Checker policy verification
+│   ├── evidence_graph.py        # 6-hop Relational Evidence Graph (Document -> Field -> Metric -> Policy -> IC -> Approval)
+│   ├── forensics.py             # DRHP->RHP Filing Drift, Forensic Red-Flag Radar & SEBI Nov 2025 Anchor Overhang audit
+│   ├── phase3_ocr_and_ic.py     # OCR queue builder, Entity-Bound AI Claim Verifier, 10-sec Word/PDF IC Note & LibreOffice PDF
+│   ├── ic_note_au_sections.py   # Executive Summary, WACA, Board Governance, Forensic Disclosures & Blank Section 10 builders
+│   ├── narrative_extractor.py   # TOC-routed RHP narrative extraction (Qwen2.5-7B + extractive fallback)
+│   ├── rhp_copilot.py           # Section-aware hybrid BM25 + semantic cosine + RRF Copilot with abstention & GOVERNANCE_GUARD
 │   ├── chart_builder.py         # High-DPI matplotlib charts embedded into Word/PDF IC Notes
-│   ├── excel_builder.py         # 9-tab formula-driven IPO Working (.xlsx) generator (incl. 09_AU_Treasury_Working)
-│   ├── ic_note_builder.py       # 10-section institutional IC Note (.docx / .pdf) generator (Sec 10 blank)
-│   ├── exception_report.py      # 4-tab Exception Report (.xlsx) generator
-│   ├── rhp_copilot.py           # SQLite-cached page retriever + Claim Verifier + GOVERNANCE_GUARD
-│   ├── audit_chain.py           # Append-only SHA-256 hash-linked event ledger & integrity verifier
+│   ├── exception_report.py      # Standalone 4-tab Exception Report (.xlsx & .csv) generator
+│   ├── policy_engine.py         # Authoritative policy wrapper delegating to au_treasury_engine
 │   └── pipeline.py              # End-to-end CLI compiler
 ├── config/
-│   └── policy_rules.yaml        # Configurable AU Bank 7-rule matrix + RBI 2025 CME (SFB & Universal Bank)
+│   ├── field_catalog.yaml       # CRITICAL vs. NON_CRITICAL vs. OPTIONAL_ZERO field registry
+│   ├── profiles.yaml            # MAINBOARD vs. SME regulatory rule profiles
+│   └── policy_rules.yaml        # Configurable AU Bank policy rules + RBI 2025 CME schedules
 ├── frontend/
 │   └── src/
-│       ├── App.tsx              # Always-Dark AU Terminal shell, 7-Stage MVP Bar & 6 screens
-│       ├── api.ts               # Typed FastAPI client with X-Actor-Id & X-Actor-Role RBAC headers
+│       ├── App.tsx              # Always-Dark AU Terminal shell, JWT Persona Switcher, 6 screens & Evidence Graph drawer
+│       ├── api.ts               # Typed FastAPI client with in-memory Bearer JWT & signed media URLs
 │       └── components/
 │           ├── BootLoader.tsx         # Full-screen Telemetry Cold-Start Handshake Console
 │           ├── CommandPalette.tsx     # Ctrl+K instant metric/rule/screen navigator
-│           ├── DealOverview.tsx       # Executive Tear Sheet, Forensic Radar, Interactive Recharts & Slider
+│           ├── DealOverview.tsx       # Executive Tear Sheet, Lifecycle Bar, WACA/Board cards, Recharts & Slider
+│           ├── AuTreasuryPanel.tsx    # Dual-Track Bid Simulator & Bank-Wide Desk commit controls
+│           ├── AuPolicyMatrixPanel.tsx# Policy-as-Code Matrix + Checker policy verification badge
 │           ├── PdfSourceViewer.tsx    # PDF.js canvas with highlighted PyMuPDF bounding-box overlay
-│           ├── RhpCopilotDrawer.tsx   # Citation Copilot drawer with evidence cards & GOVERNANCE_GUARD
+│           ├── RhpCopilotDrawer.tsx   # Hybrid Citation Copilot drawer with abstention & GOVERNANCE_GUARD
 │           └── JudgeTourBar.tsx       # 90-second guided walkthrough bar
 ├── eval/
-│   ├── gold_tonbo_50fields.json       # 57-field human-verified Tonbo gold benchmark
-│   ├── eval_gold_50fields.py          # Accuracy, recall & dual-page citation evaluator
-│   └── run_unseen_ipo_and_benchmark.py# Multi-issuer benchmark harness
+│   ├── gold_tonbo_50fields.json          # 57-field human-verified Tonbo gold benchmark
+│   ├── eval_gold_50fields.py             # Strict Exact, rounding-tolerant, 25-cell peer & OCR evaluator
+│   ├── run_real_sebi_rhp_validation.py   # Genuine 2026 public SEBI RHP multi-issuer validator
+│   ├── run_substitute_stress_test.py     # 10/10 Synthetic-Document Boundary Stress Tests
+│   └── run_unseen_ipo_and_benchmark.py   # Synthetic multi-issuer regression & runtime benchmark
 ├── tests/
-│   └── test_au_nirnay.py              # 11-case pytest governance, RBAC, 4-Eyes & unit-parity suite
+│   └── test_au_nirnay.py                 # 25-case isolated pytest suite (TC-01–TC-25)
 ├── scripts/
-│   └── build_submission_pack.py       # Reproducible submission_pack/ packager
-├── Dockerfile                         # Pre-baked Sandbox Docker build (Python 3.12 + LibreOffice + RapidOCR)
+│   ├── build_submission_pack.py          # Reproducible submission_pack/ packager
+│   └── build_release_zip.py              # Clean < 25 MiB release archive builder (AU_Nirnay_Release_v1.0.zip)
+├── Dockerfile                            # Non-root appuser pre-baked Sandbox build (Python 3.12 + LibreOffice + RapidOCR)
 └── requirements.txt
 ```
 
@@ -342,12 +362,12 @@ AU-Nirnay/
 </details>
 
 <details>
-<summary><strong>Automated Test Suite Coverage (<code>tests/test_au_nirnay.py</code> — 15/15 Passing)</strong> (click to expand)</summary>
+<summary><strong>Automated Test Suite Coverage (<code>tests/test_au_nirnay.py</code> — 25/25 Passing)</strong> (click to expand)</summary>
 
-- **Data Integrity & Extraction:** Dual-page citation coverage, `0.000 Cr` Balance Sheet & Cash Flow tie-outs, automatic `₹ Lakhs` / `₹ Mn` / `₹ Cr` unit normalization.
-- **Mathematical & Formula Parity:** `25/25` Headless LibreOffice Calc verification, negative-denominator `NM` masking, non-comparable period/basis blocking.
-- **AU Treasury & Policy-as-Code (`TC-12`–`TC-15`):** Lot-aligned bid snapping (`shares % lot == 0`), TREPS vs. 7-day FD 3-day ASBA funding cost, `25x–200x` pro-rata return matrix, `19` Mainboard + `6` SME rules, `#REF!`-free `09_AU_Treasury_Working`, and deterministic cross-document conflict detection.
-- **Governance & Security:** Maker self-approval rejection (`HTTP 409`), `AUDITOR_READONLY` write lock (`HTTP 403`) & `[REDACTED]` CME/document masking, immutable override preservation, additive versioning (`v1.0 → v1.1`), and SHA-256 tamper-detection verification.
+- **Data Integrity & Extraction (`TC-01`–`TC-04`, `TC-11`, `TC-16`–`TC-19`):** Dual-page citation coverage, `0.000 Cr` Balance Sheet & Cash Flow tie-outs, automatic `₹ Lakhs` / `₹ Mn` / `₹ Cr` unit normalization, 3-state fail-closed arithmetic (`MISSING_INPUT` / `VERIFIED_ZERO` / `VERIFIED_VALUE`), and zero Tonbo fallback leakage.
+- **Mathematical & Formula Parity (`TC-05`, `TC-12`–`TC-15`):** `29/29` Headless LibreOffice Calc verification, negative-denominator `NM` masking, lot-aligned bid snapping, TREPS/FD 3-day funding math, `25x–200x` pro-rata matrix, `19` Mainboard + `6` SME rules, and `#REF!`-free `09_AU_Treasury_Working`.
+- **Governance, Security & Auth (`TC-06`–`TC-10`, `TC-20`–`TC-23`):** Signed HS256 JWT auth + revocation, spoofed header rejection (`HTTP 403`), protected `/crops` & `/download` (`401`), 50 MB magic-byte upload guard (`400`/`413`), Maker self-approval rejection (`409`), `AUDITOR_READONLY` `[REDACTED]` masking, structured rating outlook + mixed-basis profitability + cross-deal bank desk headroom, WACA/Board extraction, and 6-hop Evidence Graph + lifecycle RBAC.
+- **AI Guards & Hybrid Copilot (`TC-24`–`TC-25`):** Entity-bound claim verifier rejecting swapped metric values & directional contradictions, plus section-aware BM25 + semantic cosine + RRF Copilot with `ABSTENTION_LOW_RELEVANCE` on out-of-scope queries.
 
 </details>
 
@@ -366,10 +386,10 @@ AU-Nirnay/
 - **Third-Party & Open-Source Disclosures:**
   - Backend: `FastAPI`, `PyMuPDF`, `pdfplumber`, `RapidOCR` (ONNX Runtime), `openpyxl`, `python-docx`, `matplotlib`, `PyYAML`, `Headless LibreOffice Calc`.
   - Frontend: `React`, `TypeScript`, `Vite`, `Tailwind CSS`, `PDF.js` (`pdfjs-dist`), `Recharts`, `Lucide Icons`.
-- **Productionisation Roadmap:**
-  - Integrate bank SSO/SAML (`OAuth2`/`AD`) and HSM-backed KMS signing for the SHA-256 audit ledger.
-  - Connect live `NSE`/`BSE` ASBA order-book webhooks and AU Treasury core `TREPS`/`CME` feeds over internal mTLS.
-  - Deploy Postgres + S3 WORM object storage for multi-desk concurrent deal pipelines.
+- **Productionisation Roadmap (Next Enterprise Stage):**
+  - Migrate SQLite to **PostgreSQL** with connection pooling and multi-desk row-level concurrency.
+  - Anchor SHA-256 audit ledger checkpoints to immutable **S3 Object Lock (WORM)** storage and integrate **Azure AD / OIDC SSO** for bank identity federation.
+  - Add server-side **malware/AV scanning** on uploads and conduct a live multi-analyst DCM time-motion study to validate the modelled `93.24%` first-draft time reduction.
 
 ---
 

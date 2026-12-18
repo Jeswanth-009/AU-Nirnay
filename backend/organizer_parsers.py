@@ -600,6 +600,15 @@ def resolve_smart_filing_date(file_path: Path, first_pages_text: str, detected_t
             d = max(1, int(m.group(1)) - 1)
             return f"{mon_map.get(m.group(2).lower(), m.group(2))} {d}, {m.group(3)}"
 
+    # 3b. NSE Issue Information hyphenated date (e.g., '15-Oct-2026' on p.1)
+    if m := re.search(r"\b(\d{1,2})-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-(20\d{2})\b", cleaned, re.I):
+        mon_map = {
+            "jan": "January", "feb": "February", "mar": "March", "apr": "April",
+            "may": "May", "jun": "June", "jul": "July", "aug": "August",
+            "sep": "September", "oct": "October", "nov": "November", "dec": "December",
+        }
+        return f"{mon_map[m.group(2).lower()]} {int(m.group(1))}, {m.group(3)}"
+
     return "UNKNOWN"
 
 
