@@ -873,3 +873,93 @@ def test_tc21_protected_downloads_crops_and_upload_magic_bytes():
         assert r_big.status_code == 413
     finally:
         sec_mod.MAX_UPLOAD_BYTES = orig_max
+
+
+def test_tc22_phase3_single_policy_outlook_basis_and_cross_deal_desk_headroom(isolated_workspace: Dict[str, Any]):
+    """
+    TC-22 (Phase 3 P1 Gate):
+      1. Structured credit rating rejects BBB+/Negative and Watch Developing (grade alone cannot pass).
+      2. Mixed reporting basis (FY24 Standalone vs FY25-26 Consolidated) explicitly flags basis comparability on POL-03.
+      3. Committing a bid on Deal A on the shared Treasury Desk immediately reduces available
+         15% Mainboard and 20% Direct CME headroom evaluated for Deal B.
+      4. Checker verification transitions policy_verified_by_human from False -> True (Maker rejected with 403).
+    """
+    from decimal import Decimal
+    from fastapi.testclient import TestClient
+    from backend.api_server import app
+    from backend.au_treasury_engine import (
+        compute_treasury_working,
+        evaluate_au_policy_suite,
+        parse_structured_credit_rating,
+    )
+    from backend.bank_desk import get_bank_desk_snapshot, upsert_deal_desk_exposure
+
+    # 1. Structured rating outlook validation
+    neg = parse_structured_credit_rating("CRISIL BBB+/Negative")
+    assert neg["rating_grade"] == "BBB+" and neg["rating_outlook"] == "NEGATIVE"
+
+    tr = compute_treasury_working(Decimal("100.00"), Decimal("500"), 20, 0, Decimal("10"))
+    pol_neg = evaluate_au_policy_suite(
+        profile="MAINBOARD",
+        bank_mode="AU_SFB",
+        deal_inputs={
+            "deal_id": "UNSEEN-B",
+            "mcap_cap_cr": "3500",
+            "post_issue_shares": "70000000",
+            "post_issue_public_float_pct": "25.00",
+            "ex_anchor_float_pct": "15.00",
+            "profitable_years": 3,
+            "accounting_basis_note": "FY24 Standalone; FY25-Q1 FY27 Consolidated",
+            "credit_rating": "CRISIL BBB+/Negative",
+            "track_record_years": 12,
+            "cap_price": "500",
+        },
+        treasury=tr,
+    )
+    pol01 = next(r for r in pol_neg["rules"] if r["rule_id"] == "POL-01")
+    assert pol01["status"] == "FAIL"
+    assert "NEGATIVE" in pol01["headroom_value"].upper()
+
+    # 2. Mixed basis flag on POL-03
+    pol03 = next(r for r in pol_neg["rules"] if r["rule_id"] == "POL-03")
+    assert "STANDALONE" in (pol03["actual_value"] + " " + pol03["headroom_value"]).upper()
+
+    # 3. Cross-deal bank desk headroom: committing Rs 500 Cr on DEAL-A reduces DEAL-B headroom by Rs 500 Cr
+    snap_before = get_bank_desk_snapshot(exclude_deal_id="DEAL-B")
+    mb_before = Decimal(snap_before["available_headroom_cr"]["mainboard_15"])
+    cme_before = Decimal(snap_before["available_headroom_cr"]["direct_cme_20"])
+
+    upsert_deal_desk_exposure(
+        deal_id="DEAL-A",
+        issuer_name="Alpha Defence Ltd",
+        profile="MAINBOARD",
+        committed_bid_cr=Decimal("500.00"),
+        expected_allotment_cr=Decimal("20.00"),
+        actor_id="maker_dcm_01",
+    )
+    snap_after = get_bank_desk_snapshot(exclude_deal_id="DEAL-B")
+    mb_after = Decimal(snap_after["available_headroom_cr"]["mainboard_15"])
+    cme_after = Decimal(snap_after["available_headroom_cr"]["direct_cme_20"])
+    assert (mb_before - mb_after) == Decimal("500.00")
+    assert (cme_before - cme_after) == Decimal("500.00")
+
+    # 4. Checker-only policy verification endpoint
+    client = TestClient(app)
+    maker_hdrs = _auth_headers(client, "maker_dcm_01", "AU-Maker#2026")
+    checker_hdrs = _auth_headers(client, "checker_dcm_02", "AU-Checker#2026")
+
+    r_maker = client.post(
+        "/api/v1/desk/policy/verify",
+        json={"policy_version": "AU_INVESTMENT_POLICY_2026_REV1", "policy_source_ref": "Board Approved Sec vi-vii"},
+        headers=maker_hdrs,
+    )
+    assert r_maker.status_code == 403
+
+    r_checker = client.post(
+        "/api/v1/desk/policy/verify",
+        json={"policy_version": "AU_INVESTMENT_POLICY_2026_REV1", "policy_source_ref": "Board Approved Sec vi-vii"},
+        headers=checker_hdrs,
+    )
+    assert r_checker.status_code == 200
+    assert r_checker.json()["policy_governance"]["policy_verified_by_human"] is True
+    assert r_checker.json()["policy_governance"]["policy_verified_by"] == "checker_dcm_02"

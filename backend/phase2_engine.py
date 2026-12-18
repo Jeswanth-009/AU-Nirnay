@@ -558,11 +558,16 @@ def run_phase2(
         metrics_ctx={
             "cap_price": cap_price,
             "mcap_cr": mcap_cr,
+            "post_issue_shares": post_shares,
+            "public_ff": (offer_total_shares / post_shares) if (offer_total_shares and post_shares) else None,
             "ex_anchor_ff": ex_anchor_ff,
             "offer_total_shares": offer_total_shares,
             "pat_24": pat_24,
             "pat_25": pat_25,
             "pat_26": pat_26,
+            "accounting_basis_note": (
+                f"FY24 {rev_24_b}; FY25-FY26 {rev_26_b}" if (rev_24_b and rev_26_b and rev_24_b != rev_26_b) else ""
+            ),
             "rating_s": rating_s,
             "rating_cit": rating_cit,
         },

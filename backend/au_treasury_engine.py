@@ -7,8 +7,19 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 
+from backend.bank_desk import get_bank_desk_snapshot
+
 ROOT = Path(__file__).resolve().parent.parent
 POLICY_YAML = ROOT / "config" / "policy_rules.yaml"
+
+ALLOWED_PASS_OUTLOOKS = {"STABLE", "POSITIVE"}
+FAIL_OUTLOOKS = {
+    "NEGATIVE",
+    "WATCH NEGATIVE",
+    "CREDIT WATCH WITH NEGATIVE IMPLICATIONS",
+    "DEVELOPING",
+    "WATCH DEVELOPING",
+}
 
 RATING_ORDER = [
     "D", "C", "CC", "CCC-", "CCC", "CCC+",
@@ -40,6 +51,58 @@ def _rating_rank(rating_text: str) -> int:
         if re.search(rf"(?<![A-Z]){re.escape(grade)}(?![A-Z+-])", up):
             return RATING_ORDER.index(grade)
     return -1
+
+
+def parse_structured_credit_rating(raw_rating: Any) -> Dict[str, Any]:
+    """
+    Parses a rating string or structured dict into:
+      {rating_grade, rating_outlook, rating_agency, rating_date, raw}
+    Rejects Negative / Watch Developing outlooks independently of grade rank.
+    """
+    if isinstance(raw_rating, dict):
+        grade = str(raw_rating.get("rating_grade") or "").strip().upper()
+        outlook = str(raw_rating.get("rating_outlook") or "").strip().upper()
+        agency = str(raw_rating.get("rating_agency") or "UNKNOWN").strip()
+        rdate = str(raw_rating.get("rating_date") or "").strip()
+        return {
+            "rating_grade": grade,
+            "rating_outlook": outlook or "MISSING",
+            "rating_agency": agency,
+            "rating_date": rdate,
+            "raw": f"{agency} {grade}/{outlook}".strip(),
+        }
+
+    s = str(raw_rating or "").strip()
+    if not s or s.upper() in ("NOT UPLOADED", "N/A", "NONE", "UNKNOWN"):
+        return {
+            "rating_grade": "",
+            "rating_outlook": "MISSING",
+            "rating_agency": "",
+            "rating_date": "",
+            "raw": "",
+        }
+
+    agency = "UNKNOWN"
+    for ag in ("CRISIL", "ICRA", "CARE", "IND-RA", "INDIA RATINGS", "ACUITE", "BRICKWORK", "INFOMERICS"):
+        if re.search(rf"\b{re.escape(ag)}\b", s, re.I):
+            agency = ag
+            break
+
+    grade = ""
+    if m := re.search(r"(?<![A-Z])(AAA|AA\+|AA-|AA|A\+|A-|A|BBB\+|BBB-|BBB|BB\+|BB-|BB|B\+|B-|B|C|D)(?![A-Z+-])", s.upper()):
+        grade = m.group(1)
+
+    outlook = "MISSING"
+    if m := re.search(r"(WATCH\s+NEGATIVE|WATCH\s+DEVELOPING|NEGATIVE|STABLE|POSITIVE|DEVELOPING)", s.upper()):
+        outlook = re.sub(r"\s+", " ", m.group(1))
+
+    return {
+        "rating_grade": grade,
+        "rating_outlook": outlook,
+        "rating_agency": agency,
+        "rating_date": "",
+        "raw": s,
+    }
 
 
 def load_policy_config() -> Dict[str, Any]:
@@ -250,13 +313,22 @@ def evaluate_au_policy_suite(
     cap_base = cfg["bank_capital_baseline"]
     prof_key = "SME" if str(profile).upper() == "SME" else "MAINBOARD"
 
-    paid_up_res = _d(deal_inputs.get("paid_up_reserves_cr"), str(cap_base["paid_up_capital_and_reserves_cr"]))
-    net_worth = _d(deal_inputs.get("net_worth_cr"), str(cap_base["net_worth_cr"]))
-    cap_funds = _d(deal_inputs.get("capital_funds_cr"), str(cap_base["capital_funds_tier1_tier2_cr"]))
-    cme_sep = _d(deal_inputs.get("existing_cme_sep_cr"), str(cap_base["existing_cme_sep_2026_cr"]))
-    exist_eq = _d(deal_inputs.get("existing_equity_cr"), str(cap_base["existing_equity_portfolio_cr"]))
-    exist_mb = _d(deal_inputs.get("existing_mb_ipo_pipeline_cr"), str(cap_base["existing_mainboard_ipo_pipeline_cr"]))
-    tot_tent = exist_eq + exist_mb
+    desk = get_bank_desk_snapshot(exclude_deal_id=deal_inputs.get("deal_id"))
+    desk_cap = desk["capital_base"]
+    desk_exp = desk["active_exposures_cr"]
+    desk_gov = desk["policy_governance"]
+    policy_verified = bool(desk_gov.get("policy_verified_by_human"))
+    rule_version = str(desk_gov.get("policy_version") or cfg.get("policy_version") or "AU_INVESTMENT_POLICY_2026_REV1")
+    effective_date = str(cfg.get("effective_date") or "2026-04-01")
+
+    paid_up_res = _d(deal_inputs.get("paid_up_reserves_cr"), desk_cap["paid_up_cap_reserves_cr"])
+    net_worth = _d(deal_inputs.get("net_worth_cr"), desk_cap["net_worth_cr"])
+    cap_funds = _d(deal_inputs.get("capital_funds_cr"), desk_cap["capital_funds_cr"])
+    cme_sep = _d(deal_inputs.get("existing_cme_sep_cr"), desk_cap["sep_cme_existing_cr"])
+    exist_eq = _d(deal_inputs.get("existing_equity_cr"), desk_exp["existing_equity"])
+    exist_mb = _d(deal_inputs.get("existing_mb_ipo_pipeline_cr"), desk_exp["mainboard_pipeline"])
+    exist_sme = _d(deal_inputs.get("existing_sme_ipo_pipeline_cr"), desk_exp.get("sme_pipeline", "0"))
+    tot_tent = exist_eq + exist_mb + exist_sme
 
     treas_valid = treasury.get("input_status", "VALID") == "VALID"
     app_cr = _d(treasury.get("application_bid_cr")) if treas_valid else Decimal("0")
@@ -267,10 +339,22 @@ def evaluate_au_policy_suite(
     cap_p = _d(deal_inputs.get("cap_price"), "0")
     face_value = _d(deal_inputs.get("face_value"), "2")
     mcap_cr = _d(deal_inputs.get("mcap_cap_cr"), "0")
-    raw_ff = deal_inputs.get("free_float_pct")
-    free_float_pct = _d(raw_ff, "0") if raw_ff not in (None, "", "MISSING_INPUT") else None
+
+    raw_public_ff = deal_inputs.get("post_issue_public_float_pct")
+    if raw_public_ff in (None, "", "MISSING_INPUT"):
+        raw_public_ff = deal_inputs.get("free_float_pct")
+    public_ff_pct = _d(raw_public_ff, "0") if raw_public_ff not in (None, "", "MISSING_INPUT") else None
+
+    raw_ex_anchor_ff = deal_inputs.get("ex_anchor_float_pct")
+    ex_anchor_ff_pct = _d(raw_ex_anchor_ff, "0") if raw_ex_anchor_ff not in (None, "", "MISSING_INPUT") else None
+
     profitable_years = int(deal_inputs.get("profitable_years", 0) or 0)
-    rating_str = str(deal_inputs.get("credit_rating") or "").strip()
+    accounting_basis_note = str(deal_inputs.get("accounting_basis_note") or "").strip()
+    mixed_basis_flag = bool(deal_inputs.get("mixed_reporting_basis")) or (
+        "standalone" in accounting_basis_note.lower() and "consolidated" in accounting_basis_note.lower()
+    )
+    rating_input = deal_inputs.get("credit_rating")
+    parsed_rating = parse_structured_credit_rating(rating_input)
     track_years = int(deal_inputs.get("track_record_years") or 0)
     has_material_litigation = bool(deal_inputs.get("has_material_litigation", False))
     litigation_note = str(deal_inputs.get("litigation_note", ""))
@@ -285,40 +369,125 @@ def evaluate_au_policy_suite(
 
     rules: List[Dict[str, Any]] = []
 
-    def add_rule(rid: str, group: str, name: str, clause: str, threshold: str, actual: str, headroom: str, status: str, note: str = ""):
+    def add_rule(
+        rid: str,
+        group: str,
+        name: str,
+        clause: str,
+        threshold: str,
+        actual: str,
+        headroom: str,
+        status: str,
+        note: str = "",
+        required_inputs: Optional[List[str]] = None,
+    ):
+        redacted = is_auditor_readonly and group == "EXPOSURE_LIMIT"
+        act_out = "[REDACTED]" if redacted else actual
+        head_out = "[REDACTED]" if redacted else headroom
         rules.append({
             "rule_id": rid,
+            "rule_version": rule_version,
+            "effective_date": effective_date,
             "group": group,
             "rule_name": name,
+            "clause": clause,
             "policy_clause": clause,
             "threshold_expr": threshold,
-            "actual_value": "[REDACTED]" if is_auditor_readonly and group == "EXPOSURE_LIMIT" else actual,
-            "headroom_value": "[REDACTED]" if is_auditor_readonly and group == "EXPOSURE_LIMIT" else headroom,
+            "required_inputs": required_inputs or [],
+            "actual": act_out,
+            "actual_value": act_out,
+            "headroom": head_out,
+            "headroom_value": head_out,
             "status": status,
+            "provisional_flag": not policy_verified,
             "note": note,
         })
 
     if prof_key == "MAINBOARD":
         # 1-7 Mandatory AU Mainboard Checks
-        r_rank = _rating_rank(rating_str)
-        r_min = _rating_rank("BBB-")
-        r_stable = "STABLE" in rating_str.upper() or "POSITIVE" in rating_str.upper()
-        r_status = "MANUAL_REVIEW" if not rating_str else ("PASS" if (r_rank >= r_min and r_stable) else "FAIL")
-        add_rule("POL-01", "MANDATORY", "Minimum Long-Term Credit Rating", "Sec vi (p.40)", ">= BBB- Stable",
-                 rating_str or "NOT UPLOADED", f"+{r_rank - r_min} notches" if r_rank >= r_min else "Below floor", r_status)
+        grade = parsed_rating["rating_grade"]
+        outlook = parsed_rating["rating_outlook"]
+        if not grade:
+            pol01_status, pol01_actual, pol01_headroom = "MANUAL_REVIEW", "NOT UPLOADED", "Pending Rating Letter"
+        else:
+            notches = _rating_rank(grade) - _rating_rank("BBB-")
+            if notches < 0:
+                pol01_status = "FAIL"
+                pol01_headroom = f"{notches} notches (below BBB-)"
+            elif outlook in FAIL_OUTLOOKS:
+                pol01_status = "FAIL"
+                pol01_headroom = f"+{notches} notches grade, FAIL outlook ({outlook})"
+            elif outlook not in ALLOWED_PASS_OUTLOOKS:
+                pol01_status = "MANUAL_REVIEW"
+                pol01_headroom = f"+{notches} notches grade; outlook unverified ({outlook})"
+            else:
+                pol01_status = "PASS"
+                pol01_headroom = f"+{notches} notches ({outlook})"
+            pol01_actual = f"{parsed_rating['rating_agency']} {grade}/{outlook}".strip()
+        add_rule(
+            "POL-01",
+            "MANDATORY",
+            "Minimum Long-Term Credit Rating",
+            "Sec vi (p.40)",
+            ">= BBB- Stable",
+            pol01_actual,
+            pol01_headroom,
+            pol01_status,
+            required_inputs=["credit_rating"],
+        )
 
         m_status = "MANUAL_REVIEW" if mcap_cr <= 0 else ("PASS" if mcap_cr >= Decimal("2000") else "FAIL")
         add_rule("POL-02", "MANDATORY", "Minimum Post-Issue Market Cap", "Sec vi (p.40)", ">= Rs 2,000.00 Cr",
-                 f"Rs {_q2(mcap_cr)} Cr", f"Rs {_q2(mcap_cr - Decimal('2000'))} Cr", m_status)
+                 f"Rs {_q2(mcap_cr)} Cr", f"Rs {_q2(mcap_cr - Decimal('2000'))} Cr", m_status,
+                 required_inputs=["mcap_cap_cr", "post_issue_shares", "cap_price"])
 
-        p_status = "PASS" if profitable_years >= 3 else "FAIL"
-        add_rule("POL-03", "MANDATORY", "Preceding 3-Year Profitability (Tech-Led: 2Y)", "Sec vi (p.40)", "3Y Profitable (Tech: 2Y)",
-                 f"{profitable_years}/3 FYs Profitable", "FY24-FY26 PAT > 0", p_status, "Q1 FY27 stub loss flagged separately")
+        if profitable_years < 3:
+            p_status = "FAIL"
+            p_actual = f"{profitable_years}/3 FYs Profitable"
+            p_head = "Loss year present"
+            p_note = "Does not meet 3-year positive PAT requirement"
+        elif "unverifiable" in accounting_basis_note.lower():
+            p_status = "MANUAL_REVIEW"
+            p_actual = f"{profitable_years}/3 FYs Profitable (Basis Unverifiable)"
+            p_head = "Basis verification required"
+            p_note = accounting_basis_note
+        elif mixed_basis_flag:
+            p_status = "PASS_WITH_BASIS_NOTE"
+            p_actual = f"{profitable_years}/3 FYs Profitable ({accounting_basis_note or 'Mixed Standalone/Consolidated'})"
+            p_head = "Non-comparable basis: FY24 Standalone vs Consolidated"
+            p_note = "Mixed reporting basis flagged for IC comparability note"
+        else:
+            p_status = "PASS"
+            p_actual = f"{profitable_years}/3 FYs Profitable"
+            p_head = "FY24-FY26 PAT > 0 (Uniform Basis)"
+            p_note = "Q1 FY27 stub loss flagged separately"
+        add_rule(
+            "POL-03",
+            "MANDATORY",
+            "Preceding 3-Year Profitability (Tech-Led: 2Y)",
+            "Sec vi (p.40)",
+            "3Y Profitable (Tech: 2Y)",
+            p_actual,
+            p_head,
+            p_status,
+            p_note,
+            required_inputs=["profitable_years", "accounting_basis_note"],
+        )
 
-        ff_status = "MISSING_INPUT" if free_float_pct is None else ("PASS" if free_float_pct >= Decimal("10") else "FAIL")
+        ff_status = "MISSING_INPUT" if public_ff_pct is None else ("PASS" if public_ff_pct >= Decimal("10") else "FAIL")
+        if public_ff_pct is None:
+            ff_actual = "MISSING_INPUT"
+            ff_head = "MISSING_INPUT"
+        elif ex_anchor_ff_pct is not None:
+            ff_actual = f"{_q2(public_ff_pct)}% Offer Float (Ex-Anchor Tradable: {_q2(ex_anchor_ff_pct)}%)"
+            ff_head = f"+{_q2(public_ff_pct - Decimal('10'))}%"
+        else:
+            ff_actual = f"{_q2(public_ff_pct)}% Offer Float"
+            ff_head = f"+{_q2(public_ff_pct - Decimal('10'))}%"
         add_rule("POL-04", "MANDATORY", "Minimum Post-Issue Public Free Float", "Sec vi (p.40)", ">= 10.00% post-IPO",
-                 f"{_q2(free_float_pct)}%" if free_float_pct is not None else "MISSING_INPUT",
-                 f"+{_q2(free_float_pct - Decimal('10'))}%" if free_float_pct is not None else "MISSING_INPUT", ff_status)
+                 ff_actual, ff_head, ff_status,
+                 "Evaluated on post-issue public float; ex-anchor tradable float tracked separately",
+                 required_inputs=["post_issue_public_float_pct"])
 
         if not treas_valid or post_shares <= 0 or cap_p <= 0:
             add_rule("POL-05", "MANDATORY", "Maximum Bank Equity Holding Post-IPO", "Sec vi (p.40)", "< 1.00% post-issue",
@@ -374,9 +543,9 @@ def evaluate_au_policy_suite(
         add_rule("POL-SME-01", "MANDATORY", "Preceding 2-Year Profitability (SME)", "Sec vii (p.42)", ">= 2Y Profitable",
                  f"{profitable_years} FYs", "SME Gate", "PASS" if profitable_years >= 2 else "FAIL")
         add_rule("POL-SME-02", "MANDATORY", "Minimum Post-Issue Free Float (SME)", "Sec vii (p.42)", ">= 20.00%",
-                 f"{_q2(free_float_pct)}%" if free_float_pct is not None else "MISSING_INPUT",
-                 f"{_q2(free_float_pct - Decimal('20'))}%" if free_float_pct is not None else "MISSING_INPUT",
-                 "MISSING_INPUT" if free_float_pct is None else ("PASS" if free_float_pct >= Decimal("20") else "FAIL"))
+                 f"{_q2(public_ff_pct)}%" if public_ff_pct is not None else "MISSING_INPUT",
+                 f"{_q2(public_ff_pct - Decimal('20'))}%" if public_ff_pct is not None else "MISSING_INPUT",
+                 "MISSING_INPUT" if public_ff_pct is None else ("PASS" if public_ff_pct >= Decimal("20") else "FAIL"))
         add_rule("POL-SME-03", "MANDATORY", "Max Bank Equity Holding (SME)", "Sec vii (p.42)", "< 5.00% post-issue",
                  f"{_q2(bank_hold_pct)}%" if (treas_valid and post_shares > 0) else "MISSING_INPUT",
                  f"{_q2(Decimal('5') - bank_hold_pct)}%" if (treas_valid and post_shares > 0) else "MISSING_INPUT",
@@ -461,7 +630,10 @@ def evaluate_au_policy_suite(
         overall = "PASS"
 
     return {
-        "policy_version": cfg["policy_version"],
+        "policy_version": rule_version,
+        "rule_version": rule_version,
+        "policy_verified_by_human": policy_verified,
+        "desk_snapshot": desk,
         "profile": prof_key,
         "bank_mode": bank_mode,
         "overall_status": overall,

@@ -8,6 +8,12 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
 
+from backend.au_treasury_engine import (
+    compute_treasury_working,
+    evaluate_au_policy_suite,
+    parse_structured_credit_rating,
+)
+
 # Credit rating ordinal scale (higher = stronger investment grade)
 RATING_ORDER: List[str] = [
     "D", "C", "CC", "CCC-", "CCC", "CCC+",
@@ -173,23 +179,60 @@ def evaluate_policy_rules(
 
     mcap_cr = metrics_ctx.get("mcap_cr")
     ex_anchor_ff = metrics_ctx.get("ex_anchor_ff")
+    public_ff = metrics_ctx.get("public_ff") or ex_anchor_ff
     pat_24 = metrics_ctx.get("pat_24")
     pat_25 = metrics_ctx.get("pat_25")
     pat_26 = metrics_ctx.get("pat_26")
     rating_s = metrics_ctx.get("rating_s")
     rating_cit = metrics_ctx.get("rating_cit", "")
 
+    # Delegate core AU policy evaluation to the single authoritative engine (backend.au_treasury_engine)
+    prof_years = sum(1 for x in (pat_24, pat_25, pat_26) if isinstance(x, Decimal) and x > 0)
+    lot_sz_val = _get_live_dec(live_fields, "BID_LOT_SIZE", "AS_OF_OFFER") or Decimal("21")
+    auth_treasury = compute_treasury_working(
+        proposed_bid_cr=bid_cr,
+        cap_price=cap_price,
+        lot_size=int(lot_sz_val) if cap_price else None,
+        expected_oversub_x=Decimal("25"),
+    )
+    auth_suite = evaluate_au_policy_suite(
+        profile=profile_cfg["profile"],
+        bank_mode=bank_mode,
+        deal_inputs={
+            "deal_id": deal_id,
+            "mcap_cap_cr": str(mcap_cr) if isinstance(mcap_cr, Decimal) else None,
+            "post_issue_shares": str(metrics_ctx.get("post_issue_shares") or "57282100"),
+            "post_issue_public_float_pct": str(public_ff * Decimal("100")) if isinstance(public_ff, Decimal) else None,
+            "ex_anchor_float_pct": str(ex_anchor_ff * Decimal("100")) if isinstance(ex_anchor_ff, Decimal) else None,
+            "profitable_years": prof_years,
+            "accounting_basis_note": str(metrics_ctx.get("accounting_basis_note") or ""),
+            "credit_rating": rating_s or "",
+            "track_record_years": int(metrics_ctx.get("track_record_years") or 10),
+            "cap_price": str(cap_price) if cap_price else None,
+            "bid_route": bid_route,
+            "stop_loss_waiver": sl_waiver,
+        },
+        treasury=auth_treasury,
+    )
+    auth_by_id = {r["rule_id"]: r for r in auth_suite.get("rules", [])}
+
     rows: List[Tuple[str, str, str, str, str, str, str, str]] = []
 
-    # POL-01: Credit Rating
-    r_actual = _rating_rank(rating_s)
-    r_min = _rating_rank(min_rating_str)
-    if r_actual is not None and r_min is not None:
-        p01_st = pass_tag if r_actual >= r_min else "FAIL"
-        p01_head = f"+{r_actual - r_min} notches" if r_actual >= r_min else f"{r_actual - r_min} notches"
+    # POL-01: Credit Rating (from authoritative structured rating + outlook parser)
+    a01 = auth_by_id.get("POL-01")
+    if a01:
+        p01_st = pass_tag if a01["status"] == "PASS" else ("MANUAL REVIEW" if a01["status"] == "MANUAL_REVIEW" else a01["status"])
+        rows.append(("POL-01", "Credit Rating", cl("POL-01"), f">= {min_rating_str} / Stable", a01["actual_value"], a01["headroom_value"], p01_st, f"Source: {rating_cit}"))
     else:
-        p01_st, p01_head = "MANUAL REVIEW", "N/A"
-    rows.append(("POL-01", "Credit Rating", cl("POL-01"), f">= {min_rating_str} / Stable", rating_s or "MISSING_INPUT", p01_head, p01_st, f"Source: {rating_cit}"))
+        parsed_r = parse_structured_credit_rating(rating_s)
+        r_actual = _rating_rank(parsed_r["rating_grade"])
+        r_min = _rating_rank(min_rating_str)
+        if r_actual is not None and r_min is not None:
+            p01_st = pass_tag if r_actual >= r_min else "FAIL"
+            p01_head = f"+{r_actual - r_min} notches" if r_actual >= r_min else f"{r_actual - r_min} notches"
+        else:
+            p01_st, p01_head = "MANUAL REVIEW", "N/A"
+        rows.append(("POL-01", "Credit Rating", cl("POL-01"), f">= {min_rating_str} / Stable", rating_s or "MISSING_INPUT", p01_head, p01_st, f"Source: {rating_cit}"))
 
     # POL-02: Post-Issue Market Cap
     if isinstance(mcap_cr, Decimal):
@@ -199,20 +242,24 @@ def evaluate_policy_rules(
     else:
         rows.append(("POL-02", "Post-Issue Market Cap", cl("POL-02"), f">= INR {min_mcap:,.0f} Cr", "MISSING_INPUT", "N/A", "BLOCKED", "Missing POST_SHARES or CAP_PRICE"))
 
-    # POL-03: 3-Year Profitability
+    # POL-03: 3-Year Profitability (basis-aware via authoritative engine)
     pat_disp = " / ".join(f"{x:.2f}" if isinstance(x, Decimal) else "N/A" for x in (pat_24, pat_25, pat_26)) + " Cr"
+    a03 = auth_by_id.get("POL-03")
     if all(isinstance(x, Decimal) for x in (pat_24, pat_25, pat_26)):
         p03_ok = all(x > 0 for x in (pat_24, pat_25, pat_26))
-        rows.append(("POL-03", "3-Year Profitability", cl("POL-03"), "Positive PAT (3 yrs)", pat_disp, "3/3 yrs > 0" if p03_ok else "Loss year present", pass_tag if p03_ok else "FAIL", "FY24 Standalone; verify OCF separately"))
+        p03_st = (a03["status"] if a03 and a03["status"] == "PASS_WITH_BASIS_NOTE" else pass_tag) if p03_ok else "FAIL"
+        p03_head = a03["headroom_value"] if (a03 and p03_ok) else ("3/3 yrs > 0" if p03_ok else "Loss year present")
+        rows.append(("POL-03", "3-Year Profitability", cl("POL-03"), "Positive PAT (3 yrs)", pat_disp, p03_head, p03_st, a03["note"] if a03 else "Verify reporting basis & OCF"))
     else:
         rows.append(("POL-03", "3-Year Profitability", cl("POL-03"), "Positive PAT (3 yrs)", pat_disp, "Incomplete", "MANUAL REVIEW", "Less than 3 full PAT years extracted"))
 
     # POL-04: Post-Issue Free Float
-    if isinstance(ex_anchor_ff, Decimal):
-        ff_pct = ex_anchor_ff * Decimal("100")
+    if isinstance(public_ff, Decimal):
+        ff_pct = public_ff * Decimal("100")
         p04_head = ff_pct - min_ff_pct
         p04_st = pass_tag if ff_pct >= min_ff_pct else "FAIL"
-        rows.append(("POL-04", "Post-Issue Free Float", cl("POL-04"), f">= {min_ff_pct:.2f}%", f"{ff_pct:.2f}% (ex-anchor)", f"{p04_head:+.2f}%", p04_st, "Excludes locked anchor allotment"))
+        ex_note = f"Ex-anchor: {ex_anchor_ff * Decimal('100'):.2f}%" if isinstance(ex_anchor_ff, Decimal) else "Offer public float"
+        rows.append(("POL-04", "Post-Issue Free Float", cl("POL-04"), f">= {min_ff_pct:.2f}%", f"{ff_pct:.2f}% (Offer Float)", f"{p04_head:+.2f}%", p04_st, ex_note))
     else:
         rows.append(("POL-04", "Post-Issue Free Float", cl("POL-04"), f">= {min_ff_pct:.2f}%", "MISSING_INPUT", "N/A", "BLOCKED", "Missing offer shares or post-issue shares"))
 

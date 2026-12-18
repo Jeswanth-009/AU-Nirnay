@@ -70,6 +70,47 @@ export const AuPolicyMatrixPanel: React.FC<AuPolicyMatrixPanelProps> = ({
               <span className={`px-2 py-0.5 rounded border text-[10px] font-mono font-bold ${statusTone}`}>
                 VERDICT: {suite.overall_status}
               </span>
+              {suite.policy_verified_by_human ? (
+                <span className="px-2 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/15 text-emerald-300 text-[10px] font-mono font-bold">
+                  CHECKER VERIFIED
+                  {suite.desk_snapshot?.policy_governance?.policy_verified_by
+                    ? ` (${suite.desk_snapshot.policy_governance.policy_verified_by})`
+                    : ""}
+                </span>
+              ) : (
+                <>
+                  <span className="px-2 py-0.5 rounded border border-amber-500/40 bg-amber-500/15 text-amber-300 text-[10px] font-mono font-bold">
+                    PROVISIONAL CONFIG
+                  </span>
+                  {role === "CHECKER" && !isReadOnly && (
+                    <button
+                      disabled={switching}
+                      onClick={async () => {
+                        setSwitching(true);
+                        try {
+                          await postJson(
+                            "/api/v1/desk/policy/verify",
+                            {
+                              policy_version: suite.policy_version || "AU_INVESTMENT_POLICY_2026_REV1",
+                              policy_source_ref: "Board Approved AU Investment Policy (Checker Verified)",
+                            },
+                            actorId,
+                            role
+                          );
+                          await onBankModeChanged("Policy Verified");
+                        } catch (e: any) {
+                          onError(e.message || "Policy verification failed");
+                        } finally {
+                          setSwitching(false);
+                        }
+                      }}
+                      className="px-2.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-mono font-bold transition-colors disabled:opacity-50"
+                    >
+                      Verify Policy Mapping
+                    </button>
+                  )}
+                </>
+              )}
             </div>
             <div className="text-[11px] font-mono text-zinc-400 mt-0.5">
               {suite.policy_version} · Active Bid: ₹{bidCr || "595.00"} Cr ({bidRoute || "QIB_NON_ANCHOR"}) · {suite.rules.length} Rules Evaluated

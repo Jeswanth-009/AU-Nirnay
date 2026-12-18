@@ -348,8 +348,58 @@ export interface AuCapitalGauges {
   bank_1pct_used_pct: number;
 }
 
+export interface BankDeskExposure {
+  exposure_id: string;
+  deal_id: string | null;
+  issuer_name: string;
+  category: string;
+  committed_bid_cr: string;
+  expected_allotment_cr: string;
+  status: string;
+  updated_by: string;
+  updated_at: string;
+}
+
+export interface BankDeskSnapshot {
+  capital_base: {
+    paid_up_cap_reserves_cr: string;
+    net_worth_cr: string;
+    capital_funds_cr: string;
+    sep_cme_existing_cr: string;
+  };
+  limits_cr: {
+    agg_cme_40_cap: string;
+    direct_cme_20_cap: string;
+    mainboard_15_cap: string;
+    single_scrip_10_cap: string;
+    sme_1_5_cap: string;
+  };
+  active_exposures_cr: {
+    existing_equity: string;
+    mainboard_pipeline: string;
+    sme_pipeline: string;
+    total_direct_pipeline: string;
+  };
+  available_headroom_cr: {
+    direct_cme_20: string;
+    mainboard_15: string;
+    sme_1_5: string;
+  };
+  policy_governance: {
+    policy_version: string;
+    policy_verified_by_human: boolean;
+    policy_verified_by: string | null;
+    policy_verified_at: string | null;
+    policy_source_ref: string | null;
+  };
+  exposures: BankDeskExposure[];
+}
+
 export interface AuPolicySuite {
   policy_version: string;
+  rule_version?: string;
+  policy_verified_by_human?: boolean;
+  desk_snapshot?: BankDeskSnapshot;
   profile: string;
   bank_mode?: string;
   rules: AuPolicyRule[];

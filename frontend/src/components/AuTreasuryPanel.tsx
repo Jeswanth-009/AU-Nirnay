@@ -193,36 +193,84 @@ export const AuTreasuryPanel: React.FC<AuTreasuryPanelProps> = ({
             IC Stop-Loss Waiver logged (required for Anchor route)
           </label>
 
-          <button
-            disabled={isReadOnly || busy}
-            onClick={async () => {
-              setBusy(true);
-              try {
-                const res = await postJson(
-                  `/api/v1/deals/${dealId}/simulate-bid`,
-                  {
-                    proposed_bid_cr: parseFloat(bidCr) || 595,
-                    bid_route: bidRoute,
-                    stop_loss_waiver: slWaiver,
-                    expected_qib_oversub_x: parseFloat(oversubX) || 25,
-                    treps_rate_pct: parseFloat(trepsPct) || 6.5,
-                    fd_7d_rate_pct: parseFloat(fdPct) || 5.5,
-                    gmp_inr: gmpInr.trim() ? parseFloat(gmpInr) : null,
-                  },
-                  actorId,
-                  role
-                );
-                await onSimulated(`Simulated ₹${bidCr} Cr @ ${oversubX}x → Policy: ${res.overall_policy}`);
-              } catch (e: any) {
-                onError(e.message || "Bid simulation failed");
-              } finally {
-                setBusy(false);
-              }
-            }}
-            className="w-full py-2 rounded-xl bg-[#EC691F] hover:bg-[#F97B35] disabled:opacity-40 text-white text-xs font-bold transition-colors"
-          >
-            {busy ? "Recalculating Limits..." : "Run Dual-Track Simulation"}
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <button
+              disabled={isReadOnly || busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  const res = await postJson(
+                    `/api/v1/deals/${dealId}/simulate-bid`,
+                    {
+                      proposed_bid_cr: parseFloat(bidCr) || 595,
+                      bid_route: bidRoute,
+                      stop_loss_waiver: slWaiver,
+                      expected_qib_oversub_x: parseFloat(oversubX) || 25,
+                      treps_rate_pct: parseFloat(trepsPct) || 6.5,
+                      fd_7d_rate_pct: parseFloat(fdPct) || 5.5,
+                      gmp_inr: gmpInr.trim() ? parseFloat(gmpInr) : null,
+                    },
+                    actorId,
+                    role
+                  );
+                  await onSimulated(`Simulated ₹${bidCr} Cr @ ${oversubX}x → Policy: ${res.overall_policy}`);
+                } catch (e: any) {
+                  onError(e.message || "Bid simulation failed");
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              className="flex-1 py-2 px-3 rounded-xl bg-[#EC691F] hover:bg-[#F97B35] disabled:opacity-40 text-white text-xs font-bold transition-colors"
+            >
+              {busy ? "Recalculating Limits..." : "Run Dual-Track Simulation"}
+            </button>
+            <button
+              disabled={isReadOnly || busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  const snap = await postJson(
+                    `/api/v1/desk/exposures/commit`,
+                    {
+                      deal_id: dealId,
+                      profile: policySuite.profile,
+                      committed_bid_cr: parseFloat(treasury.application_bid_cr) || parseFloat(bidCr) || 0,
+                      expected_allotment_cr: parseFloat(treasury.expected_allotment_cr) || 0,
+                      status: "ACTIVE",
+                    },
+                    actorId,
+                    role
+                  );
+                  await onSimulated(
+                    `Committed ₹${treasury.application_bid_cr} Cr to Bank Desk · Remaining 15% MB Headroom: ₹${snap.available_headroom_cr?.mainboard_15} Cr`
+                  );
+                } catch (e: any) {
+                  onError(e.message || "Failed to commit bid to Bank Desk");
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              className="py-2 px-3 rounded-xl bg-[#1E192E] hover:bg-[#2A2242] border border-[#A78BFA]/35 disabled:opacity-40 text-zinc-100 text-xs font-semibold transition-colors"
+            >
+              Commit Bid to Bank Desk
+            </button>
+          </div>
+          {policySuite.desk_snapshot && !isReadOnly && (
+            <div className="p-2.5 rounded-lg bg-[#09090D] border border-white/[0.08] text-[10.5px] font-mono text-zinc-300 space-y-1">
+              <div className="flex items-center justify-between text-zinc-400">
+                <span>ACTIVE DESK PIPELINE ({policySuite.desk_snapshot.exposures.length} entries)</span>
+                <span className="text-emerald-300">
+                  15% MB Avail: ₹{policySuite.desk_snapshot.available_headroom_cr.mainboard_15} Cr
+                </span>
+              </div>
+              <div className="truncate text-zinc-400">
+                {policySuite.desk_snapshot.exposures
+                  .filter((e) => e.category !== "EXISTING_EQUITY")
+                  .map((e) => `${e.issuer_name.split(" ")[0]} ₹${e.committed_bid_cr}Cr`)
+                  .join(" · ")}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* 4 Live Capacity Gauges */}

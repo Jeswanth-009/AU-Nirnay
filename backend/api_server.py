@@ -38,6 +38,11 @@ from backend.db import (
     version_tuple,
 )
 from backend.bootstrap_sandbox import bootstrap_if_empty
+from backend.bank_desk import (
+    get_bank_desk_snapshot,
+    upsert_deal_desk_exposure,
+    verify_bank_policy_by_checker,
+)
 from backend.exception_report import build_exception_report
 from backend.forensics import (
     compute_anchor_sebi_audit,
@@ -723,11 +728,27 @@ def get_deal_summary(
     _ff_str = str(_m14["display_value"]).replace("%", "") if (_m14 and _m14.get("display_value") not in (None, "MISSING_INPUT", "N/A")) else None
     _cr_field = field_lookup.get(("CREDIT_RATING", "AS_OF_OFFER"))
     _cr_str = str(_cr_field["raw_value"]) if _cr_field else (dyn["credit_rating"] or "")
+    _ofs_f = field_lookup.get(("OFS_SHARES", "AS_OF_OFFER"))
+    _fresh_f = field_lookup.get(("FRESH_ISSUE_SHARES", "AS_OF_OFFER"))
+    _pub_ff_str = _ff_str
+    try:
+        _tot_off = float(str(_ofs_f["raw_value"]).replace(",", "")) if _ofs_f else 0.0
+        _tot_off += float(str(_fresh_f["raw_value"]).replace(",", "")) if _fresh_f else 0.0
+        if _tot_off > 0 and _post_sh:
+            _pub_ff_str = f"{(_tot_off / float(_post_sh)) * 100.0:.2f}"
+    except Exception:
+        pass
+    _rev24_b = str((field_lookup.get(("REVENUE_FROM_OPS", "FY24")) or {}).get("basis") or "")
+    _rev26_b = str((field_lookup.get(("REVENUE_FROM_OPS", "FY26")) or {}).get("basis") or "")
+    _basis_note = dyn.get("accounting_basis_note") or (
+        f"FY24 {_rev24_b}; FY25-FY26 {_rev26_b}" if (_rev24_b and _rev26_b and _rev24_b != _rev26_b) else ""
+    )
 
     au_policy_suite = evaluate_au_policy_suite(
         profile=str(state.get("profile") or "MAINBOARD"),
         bank_mode=str(state.get("bank_mode") or "AU_SFB"),
         deal_inputs={
+            "deal_id": deal_id,
             "paid_up_reserves_cr": state.get("paid_up_reserves_cr"),
             "net_worth_cr": state.get("net_worth_cr"),
             "capital_funds_cr": state.get("capital_funds_cr"),
@@ -735,8 +756,11 @@ def get_deal_summary(
             "existing_equity_cr": state.get("existing_equity_cr"),
             "existing_mb_ipo_pipeline_cr": state.get("existing_mb_ipo_pipeline_cr"),
             "mcap_cap_cr": str(_mcap_val) if _mcap_val is not None else None,
-            "free_float_pct": _ff_str,
+            "free_float_pct": _pub_ff_str,
+            "post_issue_public_float_pct": _pub_ff_str,
+            "ex_anchor_float_pct": _ff_str,
             "profitable_years": 3,
+            "accounting_basis_note": _basis_note,
             "credit_rating": _cr_str,
             "track_record_years": dyn["track_record_years"],
             "has_material_litigation": dyn["has_material_litigation"],
@@ -1370,6 +1394,85 @@ def download_artifact(
     allowed_artifacts = {"excel", "ic_note", "ic_note_pdf", "exceptions", "exceptions_csv", "audit_json", "audit_csv"}
     if artifact not in allowed_artifacts:
         raise HTTPException(status_code=400, detail="Unknown artifact type")
+
+
+class DeskCommitReq(BaseModel):
+    deal_id: str
+    issuer_name: Optional[str] = None
+    profile: str = "MAINBOARD"
+    committed_bid_cr: float
+    expected_allotment_cr: float = 0.0
+    status: str = "ACTIVE"
+
+
+class PolicyVerifyReq(BaseModel):
+    policy_version: str = "AU_INVESTMENT_POLICY_2026_REV1"
+    policy_source_ref: str = "Board Approved AU Investment Policy"
+
+
+@app.get("/api/v1/desk/portfolio")
+def get_desk_portfolio(user: AuthUser = Depends(get_current_user)) -> Dict[str, Any]:
+    return get_bank_desk_snapshot()
+
+
+@app.post("/api/v1/desk/exposures/commit")
+def commit_desk_exposure(
+    req: DeskCommitReq,
+    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
+) -> Dict[str, Any]:
+    assert_deal_access(user, req.deal_id)
+    conn = get_conn()
+    st = conn.execute("SELECT issuer_name, current_version, profile FROM deal_state WHERE deal_id=?", (req.deal_id,)).fetchone()
+    issuer = req.issuer_name or (st["issuer_name"] if st else req.deal_id)
+    prof = req.profile or (st["profile"] if st else "MAINBOARD")
+    ver = st["current_version"] if st else "v1.0"
+    from decimal import Decimal
+    snap = upsert_deal_desk_exposure(
+        deal_id=req.deal_id,
+        issuer_name=issuer,
+        profile=prof,
+        committed_bid_cr=Decimal(str(req.committed_bid_cr)),
+        expected_allotment_cr=Decimal(str(req.expected_allotment_cr)),
+        actor_id=user.actor_id,
+        status=req.status,
+    )
+    append_audit(
+        conn,
+        req.deal_id,
+        ver,
+        user.actor_id,
+        "DESK_EXPOSURE_COMMITTED",
+        req.deal_id,
+        f"INR {req.committed_bid_cr:.2f} Cr ({req.status})",
+        f"Updated shared AU Treasury Desk pipeline ({prof})",
+    )
+    conn.close()
+    return snap
+
+
+@app.post("/api/v1/desk/policy/verify")
+def verify_desk_policy(
+    req: PolicyVerifyReq,
+    user: AuthUser = Depends(require_roles("CHECKER")),
+) -> Dict[str, Any]:
+    snap = verify_bank_policy_by_checker(
+        checker_id=user.actor_id,
+        policy_version=req.policy_version,
+        policy_source_ref=req.policy_source_ref,
+    )
+    conn = get_conn()
+    append_audit(
+        conn,
+        "DESK-POLICY",
+        "v1.0",
+        user.actor_id,
+        "POLICY_CONFIG_VERIFIED",
+        req.policy_version,
+        "HUMAN_VERIFIED",
+        req.policy_source_ref,
+    )
+    conn.close()
+    return snap
     conn = get_conn()
     st = conn.execute("SELECT current_version FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
     ver = version or (st["current_version"] if st else "v1.0")
@@ -1459,3 +1562,82 @@ def download_artifact(
             headers={"Content-Disposition": f"attachment; filename=AU_Nirnay_Audit_{deal_id}_{ver}.csv"},
         )
     raise HTTPException(status_code=400, detail="Unknown artifact type")
+
+
+class DeskCommitReq(BaseModel):
+    deal_id: str
+    issuer_name: Optional[str] = None
+    profile: str = "MAINBOARD"
+    committed_bid_cr: float
+    expected_allotment_cr: float = 0.0
+    status: str = "ACTIVE"
+
+
+class PolicyVerifyReq(BaseModel):
+    policy_version: str = "AU_INVESTMENT_POLICY_2026_REV1"
+    policy_source_ref: str = "Board Approved AU Investment Policy"
+
+
+@app.get("/api/v1/desk/portfolio")
+def get_desk_portfolio(user: AuthUser = Depends(get_current_user)) -> Dict[str, Any]:
+    return get_bank_desk_snapshot()
+
+
+@app.post("/api/v1/desk/exposures/commit")
+def commit_desk_exposure(
+    req: DeskCommitReq,
+    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
+) -> Dict[str, Any]:
+    assert_deal_access(user, req.deal_id)
+    conn = get_conn()
+    st = conn.execute("SELECT issuer_name, current_version, profile FROM deal_state WHERE deal_id=?", (req.deal_id,)).fetchone()
+    issuer = req.issuer_name or (st["issuer_name"] if st else req.deal_id)
+    prof = req.profile or (st["profile"] if st else "MAINBOARD")
+    ver = st["current_version"] if st else "v1.0"
+    from decimal import Decimal
+    snap = upsert_deal_desk_exposure(
+        deal_id=req.deal_id,
+        issuer_name=issuer,
+        profile=prof,
+        committed_bid_cr=Decimal(str(req.committed_bid_cr)),
+        expected_allotment_cr=Decimal(str(req.expected_allotment_cr)),
+        actor_id=user.actor_id,
+        status=req.status,
+    )
+    append_audit(
+        conn,
+        req.deal_id,
+        ver,
+        user.actor_id,
+        "DESK_EXPOSURE_COMMITTED",
+        req.deal_id,
+        f"INR {req.committed_bid_cr:.2f} Cr ({req.status})",
+        f"Updated shared AU Treasury Desk pipeline ({prof})",
+    )
+    conn.close()
+    return snap
+
+
+@app.post("/api/v1/desk/policy/verify")
+def verify_desk_policy(
+    req: PolicyVerifyReq,
+    user: AuthUser = Depends(require_roles("CHECKER")),
+) -> Dict[str, Any]:
+    snap = verify_bank_policy_by_checker(
+        checker_id=user.actor_id,
+        policy_version=req.policy_version,
+        policy_source_ref=req.policy_source_ref,
+    )
+    conn = get_conn()
+    append_audit(
+        conn,
+        "DESK-POLICY",
+        "v1.0",
+        user.actor_id,
+        "POLICY_CONFIG_VERIFIED",
+        req.policy_version,
+        "HUMAN_VERIFIED",
+        req.policy_source_ref,
+    )
+    conn.close()
+    return snap
