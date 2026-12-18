@@ -1,16 +1,19 @@
 {
-  "evaluated_at_utc": "2026-12-17T12:50:57.390053+00:00",
+  "evaluated_at_utc": "2026-12-18T05:00:18.113798+00:00",
   "unseen_ipo_test": {
-    "source_mode": "USER_DROPPED_SEBI_RHP",
+    "fixture_label": "Synthetic Multi-Issuer Regression Fixture (ZeroTonboLeak)",
+    "fixture_note": "23-page programmatically generated aerospace RHP fixture used for deterministic zero-leak regression testing; genuine public SEBI RHPs are evaluated separately in eval/real_sebi_rhp_report.json.",
+    "source_mode": "SYNTHETIC_MULTI_ISSUER_REGRESSION_FIXTURE",
     "source_file": "Apex_Precision_Aero_RHP.pdf",
     "deal_id": "APEX-AERO-2026",
     "fields_extracted": 102,
     "peers_extracted": 3,
-    "parity": "25/25",
+    "parity": "29/29",
     "parity_100_pct": true,
     "cf_tie_out": "Delta = 0.000 Cr (PASS)",
     "charts_embedded": [
-      "financial_trajectory"
+      "financial_trajectory",
+      "peer_valuation"
     ],
     "pdf_generated": true,
     "tonbo_leakage_tokens": [],
@@ -27,26 +30,29 @@
       "M-21": "0.89x"
     },
     "runtime_sec": {
-      "phase1": 0.95,
-      "phase2": 10.78,
-      "phase3": 34.44,
-      "total": 46.16
+      "phase1": 1.41,
+      "phase2": 11.25,
+      "phase3": 25.61,
+      "total": 38.28
     }
   },
   "productivity_benchmark": {
     "tonbo_docs_ingested": 6,
     "tonbo_fields_extracted": 274,
-    "tonbo_parity": "25/25",
+    "tonbo_parity": "29/29",
     "automation_runtime_sec": {
-      "phase1_ingest_extract": 7.27,
-      "phase2_decimal_excel_libreoffice": 3.38,
-      "phase3_ocr_narratives_word_pdf": 9.45,
-      "total_automation_sec": 20.1
+      "phase1_ingest_extract": 56.25,
+      "phase2_decimal_excel_libreoffice": 5.23,
+      "phase3_ocr_narratives_word_pdf": 19.56,
+      "total_automation_sec": 81.03
     },
     "manual_analyst_baseline_min": 390.0,
     "human_maker_checker_review_min": 25.0,
-    "au_nirnay_end_to_end_min": 25.34,
-    "productivity_savings_pct": 93.5,
+    "au_nirnay_end_to_end_min": 26.35,
+    "projected_first_draft_time_reduction_pct": 93.24,
+    "productivity_savings_pct": 93.24,
+    "live_llm_runtime_sec": null,
+    "live_llm_calls": 0,
     "rubric_target_60pct_passed": true
   }
 }

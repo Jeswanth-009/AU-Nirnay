@@ -28,3 +28,5 @@ Thumbs.db
 # Generated Judge Pack & Sandbox Demo
 submission_pack/
 data/sandbox_demo/
+
+eval/real_sebi_rhps/*.pdf

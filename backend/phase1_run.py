@@ -144,7 +144,7 @@ def find_statement_pages(doc: pymupdf.Document, start_pdf: int, end_pdf: int) ->
     matched: List[int] = []
     for pno in range(max(1, start_pdf), min(len(doc), end_pdf) + 1):
         txt = doc[pno - 1].get_text("text").lower()
-        is_bs = "total equity" in txt and "total assets" in txt
+        is_bs = ("total equity" in txt or "shareholders" in txt) and "total assets" in txt
         is_bs_cont = "total current liabilities" in txt and "total equity and liabilities" in txt
         is_pl = "revenue from operations" in txt and ("profit" in txt or "loss" in txt)
         is_pl_cont = ("earnings per" in txt and "diluted" in txt) or ("other comprehensive income" in txt and "total comprehensive income" in txt)
@@ -1335,6 +1335,8 @@ def ingest_single_document(
         printed_start = toc.get("RESTATED_FINANCIALS") or toc.get("SUMMARY_FINANCIALS") or 312
         pdf_start = locate_pdf_page_by_printed(doc, printed_start) or (printed_start + 4)
         stmt_pages = find_statement_pages(doc, pdf_start, pdf_start + 15)
+        if not stmt_pages:
+            stmt_pages = find_statement_pages(doc, 1, len(doc))
 
         fin_fields = extract_financial_rows(pdf_path, doc, stmt_pages)
         meta_fields = extract_offer_and_kpi_fields(doc, toc, fdate)

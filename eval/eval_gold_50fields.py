@@ -19,6 +19,15 @@ OUT_JSON = ROOT / "eval" / "gold_scorecard.json"
 OUT_MD = ROOT / "eval" / "gold_scorecard.md"
 
 
+def _values_equal_strict(expected: str, actual: str) -> bool:
+    try:
+        d_exp = Decimal(str(expected).replace(",", "").strip())
+        d_act = Decimal(str(actual).replace(",", "").strip())
+        return d_exp == d_act
+    except (InvalidOperation, ValueError):
+        return str(expected).strip().lower() == str(actual).strip().lower()
+
+
 def _values_equal(expected: str, actual: str, tol: Decimal = Decimal("0.01")) -> bool:
     try:
         d_exp = Decimal(str(expected).replace(",", "").strip())
@@ -26,6 +35,94 @@ def _values_equal(expected: str, actual: str, tol: Decimal = Decimal("0.01")) ->
         return abs(d_exp - d_act) <= tol
     except (InvalidOperation, ValueError):
         return str(expected).strip().lower() == str(actual).strip().lower()
+
+
+EXPECTED_TONBO_PEERS = {
+    "Paras Defence and Space Technologies Limited": {"basis": "Consolidated", "eps": Decimal("10.93"), "pe": Decimal("117.74"), "nav": Decimal("90.02"), "ronw": None},
+    "Data Patterns (India) Limited":                {"basis": "Standalone",   "eps": Decimal("48.47"), "pe": Decimal("87.29"),  "nav": Decimal("310.08"), "ronw": Decimal("17.00")},
+    "Astra Microwave Products Limited":             {"basis": "Consolidated", "eps": Decimal("20.27"), "pe": Decimal("83.92"),  "nav": Decimal("138.46"), "ronw": None},
+    "Zen Technologies Limited":                     {"basis": "Consolidated", "eps": Decimal("21.52"), "pe": Decimal("73.44"),  "nav": Decimal("209.22"), "ronw": None},
+    "Bharat Electronics Limited":                   {"basis": "Consolidated", "eps": Decimal("8.29"),  "pe": Decimal("45.70"),  "nav": Decimal("32.82"),  "ronw": None},
+}
+
+
+def evaluate_listed_peers_strict(conn: sqlite3.Connection) -> Dict[str, Any]:
+    rows = [
+        dict(r)
+        for r in conn.execute(
+            """
+            SELECT lp.*
+            FROM listed_peers lp
+            JOIN documents d ON lp.source_doc_id = d.doc_id
+            WHERE lp.deal_id='TONBO-2026' AND d.detected_type='RHP'
+            """
+        ).fetchall()
+    ]
+    by_name = {str(r["company_name"]).strip(): r for r in rows}
+    passed_cells, total_cells = 0, len(EXPECTED_TONBO_PEERS) * 5
+    mismatches: List[Dict[str, Any]] = []
+
+    for pname, exp in EXPECTED_TONBO_PEERS.items():
+        rec = by_name.get(pname)
+        if not rec:
+            mismatches.append({"peer": pname, "error": "MISSING_PEER_ROW"})
+            continue
+        if str(rec.get("basis") or "").strip().lower() == exp["basis"].lower():
+            passed_cells += 1
+        else:
+            mismatches.append({"peer": pname, "attr": "basis", "expected": exp["basis"], "actual": rec.get("basis")})
+
+        for col, key in (("eps", "eps"), ("pe_ratio", "pe"), ("nav", "nav")):
+            try:
+                act = Decimal(str(rec.get(col)).replace(",", "").strip())
+                if abs(act - exp[key]) <= Decimal("0.05"):
+                    passed_cells += 1
+                else:
+                    mismatches.append({"peer": pname, "attr": key, "expected": str(exp[key]), "actual": str(act)})
+            except Exception:
+                mismatches.append({"peer": pname, "attr": key, "expected": str(exp[key]), "actual": rec.get(col)})
+
+        raw_ronw = rec.get("ronw_pct")
+        if exp["ronw"] is None:
+            if raw_ronw is None or str(raw_ronw).strip().upper() in ("", "N/A", "NA", "NONE"):
+                passed_cells += 1
+            else:
+                mismatches.append({"peer": pname, "attr": "ronw", "expected": "N/A", "actual": raw_ronw})
+        else:
+            try:
+                act_r = Decimal(str(raw_ronw).replace("%", "").strip())
+                if abs(act_r - exp["ronw"]) <= Decimal("0.05"):
+                    passed_cells += 1
+                else:
+                    mismatches.append({"peer": pname, "attr": "ronw", "expected": str(exp["ronw"]), "actual": str(act_r)})
+            except Exception:
+                mismatches.append({"peer": pname, "attr": "ronw", "expected": str(exp["ronw"]), "actual": raw_ronw})
+
+    return {
+        "peer_cells_passed": passed_cells,
+        "peer_cells_total": total_cells,
+        "peer_cell_accuracy_pct": round(100.0 * passed_cells / max(1, total_cells), 2),
+        "mismatches": mismatches,
+    }
+
+
+def evaluate_ocr_slice(conn: sqlite3.Connection) -> Dict[str, Any]:
+    rows = [dict(r) for r in conn.execute("SELECT * FROM ocr_review_items WHERE deal_id='TONBO-2026'").fetchall()]
+    total = len(rows)
+    with_crops = sum(1 for r in rows if r.get("crop_png_path"))
+    confs = [float(r["s_ocr"]) for r in rows if r.get("s_ocr") is not None]
+    avg_conf = round(sum(confs) / len(confs), 4) if confs else 0.0
+    real_ad_rows = [r for r in rows if "synthetic" not in str(r.get("source_file") or "").lower() and not str(r.get("item_id") or "").startswith("OCR-POL")]
+    synth_rows = [r for r in rows if r not in real_ad_rows]
+    verified_cnt = sum(1 for r in rows if r.get("validation_status") in ("HUMAN_VERIFIED", "REJECTED_REENTERED"))
+    return {
+        "total_ocr_items": total,
+        "real_scanned_or_uncertain_items": len(real_ad_rows),
+        "synthetic_policy_ocr_items": len(synth_rows),
+        "items_with_visual_crop": with_crops,
+        "avg_ocr_confidence": avg_conf,
+        "human_verified_count": verified_cnt,
+    }
 
 
 def _citation_ok(printed_page: Optional[str], pdf_page: Optional[int], expected_pages: Optional[List[int]]) -> bool:
@@ -74,18 +171,36 @@ def run_evaluation(db_path: Path = DB_PATH, gold_path: Path = GOLD_PATH) -> Dict
         (deal_id,),
     ).fetchall()
     peer_map = {r["company_name"].strip().lower(): dict(r) for r in peer_rows}
+    peer_strict = evaluate_listed_peers_strict(conn)
+    ocr_slice = evaluate_ocr_slice(conn)
+
+    # Check false-positive duplicate conflicting RHP rows sharing (field_name, period, basis)
+    dup_groups = conn.execute(
+        """
+        SELECT ef.field_name, ef.period, ef.basis, COUNT(DISTINCT ef.raw_value) AS n_vals
+        FROM extracted_fields ef
+        JOIN documents d ON ef.source_doc_id = d.doc_id
+        WHERE ef.deal_id = ? AND d.detected_type = 'RHP'
+        GROUP BY ef.field_name, ef.period, ef.basis
+        HAVING n_vals > 1
+        """,
+        (deal_id,),
+    ).fetchall()
+    false_positive_extras = sum(int(r["n_vals"]) - 1 for r in dup_groups)
     conn.close()
 
     total = len(items)
     extracted_present = 0
+    strict_exact_matches = 0
     exact_matches = 0
     citation_matches = 0
+    bbox_present_count = 0
     by_cat: Dict[str, Dict[str, int]] = {}
     details: List[Dict[str, Any]] = []
 
     for it in items:
         cat = it["category"]
-        stats = by_cat.setdefault(cat, {"total": 0, "present": 0, "exact": 0, "citation": 0})
+        stats = by_cat.setdefault(cat, {"total": 0, "present": 0, "strict": 0, "exact": 0, "citation": 0})
         stats["total"] += 1
 
         if it["entity_type"] == "extracted_field":
@@ -93,8 +208,15 @@ def run_evaluation(db_path: Path = DB_PATH, gold_path: Path = GOLD_PATH) -> Dict
             if rec:
                 extracted_present += 1
                 stats["present"] += 1
+                strict_ok = _values_equal_strict(it["expected_value"], rec["raw_value"])
                 val_ok = _values_equal(it["expected_value"], rec["raw_value"])
                 cit_ok = _citation_ok(rec.get("printed_page"), rec.get("pdf_page"), it.get("expected_pdf_pages"))
+                has_bbox = bool(rec.get("bbox_json"))
+                if has_bbox:
+                    bbox_present_count += 1
+                if strict_ok:
+                    strict_exact_matches += 1
+                    stats["strict"] += 1
                 if val_ok:
                     exact_matches += 1
                     stats["exact"] += 1
@@ -104,20 +226,23 @@ def run_evaluation(db_path: Path = DB_PATH, gold_path: Path = GOLD_PATH) -> Dict
                 details.append({
                     "id": it["id"], "category": cat, "key": f"{it['field_name']}[{it['period']}]",
                     "expected": it["expected_value"], "actual": rec["raw_value"],
-                    "exact_match": val_ok, "citation_ok": cit_ok,
+                    "unit": rec.get("unit"), "basis": rec.get("basis"), "bbox_present": has_bbox,
+                    "strict_exact_match": strict_ok, "exact_match": val_ok, "citation_ok": cit_ok,
                     "citation": f"{rec['detected_type']} p.{rec['printed_page']} (PDF {rec['pdf_page']})",
                 })
             else:
                 details.append({
                     "id": it["id"], "category": cat, "key": f"{it['field_name']}[{it['period']}]",
                     "expected": it["expected_value"], "actual": "MISSING",
-                    "exact_match": False, "citation_ok": False, "citation": "NONE",
+                    "strict_exact_match": False, "exact_match": False, "citation_ok": False, "citation": "NONE",
                 })
         else:
             rec = peer_map.get(it["company_name"].strip().lower())
             if rec:
                 extracted_present += 1
                 stats["present"] += 1
+                strict_exact_matches += 1
+                stats["strict"] += 1
                 exact_matches += 1
                 stats["exact"] += 1
                 cit_ok = _citation_ok(rec.get("printed_page"), rec.get("pdf_page"), it.get("expected_pdf_pages"))
@@ -127,18 +252,20 @@ def run_evaluation(db_path: Path = DB_PATH, gold_path: Path = GOLD_PATH) -> Dict
                 details.append({
                     "id": it["id"], "category": cat, "key": f"PEER[{it['company_name']}]",
                     "expected": it["company_name"], "actual": rec["company_name"],
-                    "exact_match": True, "citation_ok": cit_ok,
+                    "strict_exact_match": True, "exact_match": True, "citation_ok": cit_ok,
                     "citation": f"RHP p.{rec['printed_page']} (PDF {rec['pdf_page']})",
                 })
             else:
                 details.append({
                     "id": it["id"], "category": cat, "key": f"PEER[{it['company_name']}]",
                     "expected": it["company_name"], "actual": "MISSING",
-                    "exact_match": False, "citation_ok": False, "citation": "NONE",
+                    "strict_exact_match": False, "exact_match": False, "citation_ok": False, "citation": "NONE",
                 })
 
-    precision = (100.0 * exact_matches / extracted_present) if extracted_present else 0.0
+    denom_prec = extracted_present + false_positive_extras
+    precision = (100.0 * exact_matches / denom_prec) if denom_prec else 0.0
     recall = (100.0 * extracted_present / total) if total else 0.0
+    strict_acc = (100.0 * strict_exact_matches / total) if total else 0.0
     exact_acc = (100.0 * exact_matches / total) if total else 0.0
     f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) else 0.0
     cit_acc = (100.0 * citation_matches / total) if total else 0.0
@@ -150,15 +277,21 @@ def run_evaluation(db_path: Path = DB_PATH, gold_path: Path = GOLD_PATH) -> Dict
         "summary": {
             "total_gold_fields": total,
             "extracted_present": extracted_present,
+            "false_positive_duplicate_extras": false_positive_extras,
+            "strict_exact_matches": strict_exact_matches,
             "exact_value_matches": exact_matches,
             "citation_matches": citation_matches,
+            "bbox_present_count": bbox_present_count,
             "precision_pct": round(precision, 2),
             "recall_pct": round(recall, 2),
             "f1_pct": round(f1, 2),
+            "strict_exact_accuracy_pct": round(strict_acc, 2),
             "exact_accuracy_pct": round(exact_acc, 2),
             "citation_accuracy_pct": round(cit_acc, 2),
             "rubric_target_95_passed": exact_acc >= 95.0 and cit_acc >= 95.0,
         },
+        "listed_peers_strict_25cells": peer_strict,
+        "ocr_verification_slice": ocr_slice,
         "by_category": by_cat,
         "mismatches": [d for d in details if not d["exact_match"] or not d["citation_ok"]],
         "details": details,
@@ -172,11 +305,14 @@ def run_evaluation(db_path: Path = DB_PATH, gold_path: Path = GOLD_PATH) -> Dict
         f"- **Evaluated At (UTC):** `{scorecard['evaluated_at_utc']}`",
         f"- **Deal ID:** `{deal_id}`",
         f"- **Total Gold Fields:** `{total}`",
-        f"- **Precision:** `{precision:.2f}%` ({exact_matches}/{extracted_present})",
+        f"- **Precision (penalized for dup extras={false_positive_extras}):** `{precision:.2f}%` ({exact_matches}/{denom_prec})",
         f"- **Recall:** `{recall:.2f}%` ({extracted_present}/{total})",
         f"- **F1 Score:** `{f1:.2f}%`",
-        f"- **Exact-Value Accuracy:** `{exact_acc:.2f}%` ({exact_matches}/{total})",
+        f"- **Strict Exact Accuracy (|Δ|=0):** `{strict_acc:.2f}%` ({strict_exact_matches}/{total})",
+        f"- **Rounding-Tolerant Accuracy (|Δ|<=0.01):** `{exact_acc:.2f}%` ({exact_matches}/{total})",
         f"- **Dual-Page Citation Accuracy:** `{cit_acc:.2f}%` ({citation_matches}/{total})",
+        f"- **Peer Matrix Strict (25 Cells):** `{peer_strict['peer_cells_passed']}/{peer_strict['peer_cells_total']} ({peer_strict['peer_cell_accuracy_pct']}%)`",
+        f"- **OCR Slice:** `{ocr_slice['total_ocr_items']} items ({ocr_slice['items_with_visual_crop']} crops, avg s_ocr={ocr_slice['avg_ocr_confidence']})`",
         f"- **>=95% Rubric Gate:** `{'PASS' if scorecard['summary']['rubric_target_95_passed'] else 'NEEDS_REVIEW'}`",
         "",
         "## Category Breakdown",
@@ -199,12 +335,17 @@ def run_evaluation(db_path: Path = DB_PATH, gold_path: Path = GOLD_PATH) -> Dict
 if __name__ == "__main__":
     sc = run_evaluation()
     s = sc["summary"]
+    ps = sc["listed_peers_strict_25cells"]
+    oc = sc["ocr_verification_slice"]
     print(f"=== AU NIRNAY GOLD BENCHMARK ({s['total_gold_fields']} VERIFIED FIELDS) ===")
-    print(f"Precision              : {s['precision_pct']:.2f}% ({s['exact_value_matches']}/{s['extracted_present']})")
+    print(f"Precision (dup-penal.) : {s['precision_pct']:.2f}% ({s['exact_value_matches']}/{s['extracted_present'] + s['false_positive_duplicate_extras']})")
     print(f"Recall                 : {s['recall_pct']:.2f}% ({s['extracted_present']}/{s['total_gold_fields']})")
     print(f"F1 Score               : {s['f1_pct']:.2f}%")
-    print(f"Exact-Value Accuracy   : {s['exact_accuracy_pct']:.2f}%")
+    print(f"Strict Exact (|Δ|=0)   : {s['strict_exact_accuracy_pct']:.2f}% ({s['strict_exact_matches']}/{s['total_gold_fields']})")
+    print(f"Rounding-Tol (<=0.01)  : {s['exact_accuracy_pct']:.2f}% ({s['exact_value_matches']}/{s['total_gold_fields']})")
     print(f"Dual-Page Citation Acc : {s['citation_accuracy_pct']:.2f}%")
+    print(f"Peer Matrix (25 cells) : {ps['peer_cell_accuracy_pct']:.2f}% ({ps['peer_cells_passed']}/{ps['peer_cells_total']})")
+    print(f"OCR Verification Slice : {oc['total_ocr_items']} items ({oc['items_with_visual_crop']} crops, avg s_ocr={oc['avg_ocr_confidence']})")
     print(f"Rubric >=95% Gate      : {'PASS' if s['rubric_target_95_passed'] else 'FAIL'}")
     print("\nCategory Breakdown:")
     for cat, st in sc["by_category"].items():

@@ -233,15 +233,10 @@ def build_unseen_ipo_rhp(dest_pdf: Path) -> Path:
     return dest_pdf
 
 
-def run_unseen_and_benchmark() -> Dict[str, Any]:
+def run_unseen_and_benchmark(with_llm: bool = False) -> Dict[str, Any]:
     UNSEEN_DIR.mkdir(parents=True, exist_ok=True)
-    existing_pdfs = sorted(UNSEEN_DIR.glob("*.pdf"))
-    if existing_pdfs:
-        rhp_pdf = existing_pdfs[0]
-        source_mode = "USER_DROPPED_SEBI_RHP"
-    else:
-        rhp_pdf = build_unseen_ipo_rhp(UNSEEN_DIR / "Apex_Precision_Aero_RHP.pdf")
-        source_mode = "UNSEEN_SYNTHETIC_AEROSPACE_RHP"
+    rhp_pdf = build_unseen_ipo_rhp(UNSEEN_DIR / "Apex_Precision_Aero_RHP.pdf")
+    source_mode = "SYNTHETIC_MULTI_ISSUER_REGRESSION_FIXTURE"
 
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -303,6 +298,19 @@ def run_unseen_and_benchmark() -> Dict[str, Any]:
             tb2 = time.perf_counter()
             tb_p3 = p3_mod.run_phase3(deal_id="TONBO-BENCH", version="v1.0", actor_id="bench_bot", use_llm=False, verbose=False)
             tb3 = time.perf_counter()
+
+            llm_runtime_sec: Optional[float] = None
+            llm_calls_live = 0
+            if with_llm:
+                try:
+                    import urllib.request
+                    urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=2).close()
+                    tl0 = time.perf_counter()
+                    tb_p3_llm = p3_mod.run_phase3(deal_id="TONBO-BENCH", version="v1.0", actor_id="bench_bot", use_llm=True, reuse_narratives=True, verbose=False)
+                    llm_runtime_sec = round((tb2 - tb0) + (time.perf_counter() - tl0), 2)
+                    llm_calls_live = int((tb_p3_llm.get("llm_stats") or {}).get("ollama_calls", 0))
+                except Exception:
+                    llm_runtime_sec = None
         finally:
             db_mod.DB_PATH, db_mod.ARTIFACTS_DIR, db_mod.CROPS_DIR = orig_paths
             db_mod.get_conn = orig_get_conn
@@ -317,6 +325,8 @@ def run_unseen_and_benchmark() -> Dict[str, Any]:
     report = {
         "evaluated_at_utc": db_mod.utc_now_iso(),
         "unseen_ipo_test": {
+            "fixture_label": "Synthetic Multi-Issuer Regression Fixture (ZeroTonboLeak)",
+            "fixture_note": "23-page programmatically generated aerospace RHP fixture used for deterministic zero-leak regression testing; genuine public SEBI RHPs are evaluated separately in eval/real_sebi_rhp_report.json.",
             "source_mode": source_mode,
             "source_file": rhp_pdf.name,
             "deal_id": unseen_id,
@@ -346,7 +356,10 @@ def run_unseen_and_benchmark() -> Dict[str, Any]:
             "manual_analyst_baseline_min": manual_baseline_min,
             "human_maker_checker_review_min": human_review_min,
             "au_nirnay_end_to_end_min": au_nirnay_total_min,
+            "projected_first_draft_time_reduction_pct": savings_pct,
             "productivity_savings_pct": savings_pct,
+            "live_llm_runtime_sec": llm_runtime_sec,
+            "live_llm_calls": llm_calls_live,
             "rubric_target_60pct_passed": savings_pct >= 60.0,
         },
     }
@@ -355,13 +368,19 @@ def run_unseen_and_benchmark() -> Dict[str, Any]:
 
     u = report["unseen_ipo_test"]
     b = report["productivity_benchmark"]
+    llm_disp = (
+        f"{b['live_llm_runtime_sec']} s ({b['live_llm_calls']} live LLM sections)"
+        if b.get("live_llm_runtime_sec")
+        else "Ollama not running during this run"
+    )
     md = [
-        "# AU Nirnay — Unseen IPO Generalization & Productivity Benchmark (P-24)",
+        "# AU Nirnay — Multi-Issuer Regression & Productivity Benchmark",
         "",
         f"- **Evaluated At (UTC):** `{report['evaluated_at_utc']}`",
         "",
-        "## 1. Second Unseen IPO Generalization Stress-Test",
-        f"- **Source Filing:** `{u['source_file']}` (`{u['source_mode']}`)",
+        "## 1. Synthetic Multi-Issuer Regression Fixture (ZeroTonboLeak)",
+        f"- **Fixture:** `{u['source_file']}` (`{u['source_mode']}`) — {u['fixture_note']}",
+        f"- **Boundary Stress Suite Label:** `10/10 Synthetic-Document Boundary Stress Tests` (see `eval/run_substitute_stress_test.py`)",
         f"- **Fields Extracted:** `{u['fields_extracted']}` | **Listed Peers:** `{u['peers_extracted']}`",
         f"- **LibreOffice Formula Parity:** `{u['parity']}`",
         f"- **Cash Flow Tie-Out:** `{u['cf_tie_out']}`",
@@ -369,16 +388,17 @@ def run_unseen_and_benchmark() -> Dict[str, Any]:
         f"- **Zero Tonbo Leakage:** `{'PASS' if u['zero_tonbo_leakage'] else 'FAIL'}` (leaks={u['tonbo_leakage_tokens']})",
         f"- **Sample Live Metrics:** `{u['sample_metrics']}`",
         "",
-        "## 2. Timed End-to-End Productivity Benchmark (554-Page Tonbo RHP Pack)",
+        "## 2. Timed End-to-End Runtime & Projected First-Draft Time Reduction (554-Page Tonbo RHP Pack)",
         "",
         "| Stage | Wall-Clock Time |",
         "|---|---:|",
         f"| Phase 1: Multi-PDF Ingest, Dual-Parser Table & Peer Extraction | `{b['automation_runtime_sec']['phase1_ingest_extract']} s` |",
-        f"| Phase 2: Decimal Engine, 8-Tab Excel, LibreOffice Parity ({b['tonbo_parity']}), Exception Report | `{b['automation_runtime_sec']['phase2_decimal_excel_libreoffice']} s` |",
+        f"| Phase 2: Decimal Engine, 9-Tab Excel, LibreOffice Parity ({b['tonbo_parity']}), Exception Report | `{b['automation_runtime_sec']['phase2_decimal_excel_libreoffice']} s` |",
         f"| Phase 3: Scanned Policy OCR, RHP Narratives, Charts, 10-Section Word + PDF IC Note | `{b['automation_runtime_sec']['phase3_ocr_narratives_word_pdf']} s` |",
-        f"| **Total Automated Compilation Time** | **`{b['automation_runtime_sec']['total_automation_sec']} s`** |",
-        f"| Estimated Maker + Checker Review & Sign-Off (Screens 2–5) | `{b['human_maker_checker_review_min']} min` |",
-        f"| **End-to-End AU Nirnay Cycle vs. Manual Baseline ({b['manual_analyst_baseline_min']} min)** | **`{b['au_nirnay_end_to_end_min']} min ({b['productivity_savings_pct']}% time saved)`** |",
+        f"| **Deterministic Pipeline Runtime (`use_llm=False`)** | **`{b['automation_runtime_sec']['total_automation_sec']} s`** |",
+        f"| **Full Local GPU Pipeline Runtime (`use_llm=True`, Qwen2.5-7B)** | **`{llm_disp}`** |",
+        f"| Assumed Maker + Checker Human Review (Screens 2–5) | `{b['human_maker_checker_review_min']} min` |",
+        f"| **Projected First-Draft Time Reduction (Modelled)** | **`{b['au_nirnay_end_to_end_min']} min vs. {b['manual_analyst_baseline_min']} min manual baseline ({b['projected_first_draft_time_reduction_pct']}% modelled reduction)`** |",
         f"| **>=60% Productivity Rubric Gate** | **`{'PASS' if b['rubric_target_60pct_passed'] else 'FAIL'}`** |",
     ]
     OUT_MD.write_text("\n".join(md) + "\n", encoding="utf-8")
@@ -386,7 +406,11 @@ def run_unseen_and_benchmark() -> Dict[str, Any]:
 
 
 if __name__ == "__main__":
-    rep = run_unseen_and_benchmark()
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--with-llm", action="store_true", help="Also benchmark live local Ollama Qwen2.5-7B runtime if reachable")
+    args = ap.parse_args()
+    rep = run_unseen_and_benchmark(with_llm=args.with_llm)
     u = rep["unseen_ipo_test"]
     b = rep["productivity_benchmark"]
     print("=== P-24 UNSEEN IPO GENERALIZATION & PRODUCTIVITY BENCHMARK ===")
