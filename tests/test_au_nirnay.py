@@ -1268,3 +1268,131 @@ def test_tc29_auditor_redaction_and_scoped_media_tokens(isolated_workspace: Dict
 
     r_wrong = client.get(f"/api/v1/deals/{deal_id}/download/ic_note_pdf?version=v1.0&media_token={mt}")
     assert r_wrong.status_code == 403
+
+
+def test_tc30_basis_aware_arbitration_and_canonical_resolver_precedence(isolated_workspace: Dict[str, Any]):
+    """Basis-aware arbitration: Standalone vs Consolidated same FY is NOT a conflict; Override > OCR > RHP > DRHP."""
+    from backend.arbitrator import detect_cross_doc_conflicts
+    from backend.canonical_resolver import lookup_fact, resolve_deal_facts
+    from backend.db import get_conn, utc_now_iso
+
+    now = utc_now_iso()
+    conn = get_conn()
+    conn.execute(
+        "INSERT OR REPLACE INTO deal_state (deal_id, issuer_name, as_of_date, profile, current_version, updated_at) VALUES ('TEST-RES', 'Test Corp', '2026-10-15', 'MAINBOARD', 'v1.0', ?)",
+        (now,),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO documents (doc_id, deal_id, file_name, storage_uri, detected_type, filing_date, source_rank, confidentiality, sha256_checksum, is_scanned, page_count, ingestion_ts, primary_evidence_allowed) VALUES ('D-DRHP', 'TEST-RES', 'drhp.pdf', 'drhp.pdf', 'DRHP', '2026-08-01', 5, 'PUBLIC', 'abc1', 0, 10, ?, 1)",
+        (now,),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO documents (doc_id, deal_id, file_name, storage_uri, detected_type, filing_date, source_rank, confidentiality, sha256_checksum, is_scanned, page_count, ingestion_ts, primary_evidence_allowed) VALUES ('D-RHP',  'TEST-RES', 'rhp.pdf',  'rhp.pdf',  'RHP',  '2026-10-10', 1, 'PUBLIC', 'abc2', 0, 10, ?, 1)",
+        (now,),
+    )
+    # Same field/period, DIFFERENT basis (Standalone vs Consolidated) -> both preserved cleanly, 0 conflicts
+    conn.execute(
+        "INSERT INTO extracted_fields (field_id, deal_id, version, field_name, raw_value, unit, period, period_date, basis, source_doc_id, pdf_page, section_ref, confidence, validation_status, created_at) VALUES ('F1', 'TEST-RES', 'v1.0', 'REVENUE', '400.00', 'INR_Cr', 'FY24', '2024-03-31', 'Standalone',   'D-RHP', 10, 'FS', 0.95, 'VERIFIED', ?)",
+        (now,),
+    )
+    conn.execute(
+        "INSERT INTO extracted_fields (field_id, deal_id, version, field_name, raw_value, unit, period, period_date, basis, source_doc_id, pdf_page, section_ref, confidence, validation_status, created_at) VALUES ('F2', 'TEST-RES', 'v1.0', 'REVENUE', '425.00', 'INR_Cr', 'FY24', '2024-03-31', 'Consolidated', 'D-RHP', 11, 'FS', 0.95, 'VERIFIED', ?)",
+        (now,),
+    )
+    # Same field/period/basis, DRHP vs RHP -> RHP (rank 1) must win over DRHP (rank 5) even if DRHP confidence is higher
+    conn.execute(
+        "INSERT INTO extracted_fields (field_id, deal_id, version, field_name, raw_value, unit, period, period_date, basis, source_doc_id, pdf_page, section_ref, confidence, validation_status, created_at) VALUES ('F3', 'TEST-RES', 'v1.0', 'REVENUE', '390.00', 'INR_Cr', 'FY26', '2026-03-31', 'Consolidated', 'D-DRHP', 12, 'FS', 0.99, 'VERIFIED', ?)",
+        (now,),
+    )
+    conn.execute(
+        "INSERT INTO extracted_fields (field_id, deal_id, version, field_name, raw_value, unit, period, period_date, basis, source_doc_id, pdf_page, section_ref, confidence, validation_status, created_at) VALUES ('F4', 'TEST-RES', 'v1.0', 'REVENUE', '362.65', 'INR_Cr', 'FY26', '2026-03-31', 'Consolidated', 'D-RHP',  12, 'FS', 0.92, 'VERIFIED', ?)",
+        (now,),
+    )
+    conn.commit()
+
+    conflicts = detect_cross_doc_conflicts(conn, "TEST-RES")
+    assert not any(c["base_id"].startswith("EX-CONF-REVENUE-FY24") for c in conflicts)
+
+    facts = resolve_deal_facts(conn, "TEST-RES")
+    assert lookup_fact(facts, "REVENUE", "FY24", basis="STANDALONE").raw_value == "400.00"
+    assert lookup_fact(facts, "REVENUE", "FY24", basis="CONSOLIDATED").raw_value == "425.00"
+    assert lookup_fact(facts, "REVENUE", "FY26", basis="CONSOLIDATED").raw_value == "362.65"
+    conn.close()
+
+
+def test_tc31_sector_group_concentration_aggregates_existing_exposure():
+    """Existing Rs 45 Cr sector/group exposure + Rs 10 Cr new allotment = Rs 55 Cr > Rs 50 Cr cap -> FAIL."""
+    from backend.au_treasury_engine import evaluate_au_policy_suite
+
+    res = evaluate_au_policy_suite(
+        issuer_inputs={
+            "rating_grade": "BBB+",
+            "rating_outlook": "Stable",
+            "post_issue_mcap_cr": Decimal("4009.75"),
+            "post_issue_shares": Decimal("57282100"),
+            "cap_price": Decimal("700"),
+            "lot_size": Decimal("21"),
+            "profitable_3yrs": True,
+            "post_issue_public_shareholding_pct": Decimal("25.00"),
+            "existing_sector_group_exposure_cr": Decimal("45.00"),
+        },
+        bid_cr=Decimal("250.00"),
+        oversub_x=Decimal("25.0"),
+    )
+    group_rule = next(r for r in res.get("rules", []) if "GROUP" in r.get("rule_name", "").upper() or "SECTOR" in r.get("rule_name", "").upper())
+    assert group_rule["status"] == "FAIL", f"Expected combined Rs 55 Cr > Rs 50 Cr breach to FAIL, got: {group_rule}"
+
+
+def test_tc32_unified_claim_verifier_blocks_auditor_counterexamples():
+    """Reproduces all 4 exact audit counterexamples (entity-value swap + ungrounded negative assertion)."""
+    from backend.claim_verifier import verify_text_claims
+
+    ev = {
+        "REVENUE": [{"period": "FY26", "value_cr": Decimal("100.00"), "unit": "CR"}],
+        "PAT":     [{"period": "FY26", "value_cr": Decimal("20.00"),  "unit": "CR"}],
+    }
+    flags = {"LITIGATION_STATUS": False}
+
+    # 1. Valid supported claim -> ACCEPT
+    r1 = verify_text_claims("FY26 Revenue was ₹100 crore.", ev, flags)
+    assert r1["passed"] is True and "100" in r1["verified_text"]
+
+    # 2. Swapped single metric -> REJECT
+    r2 = verify_text_claims("FY26 Revenue was ₹20 crore.", ev, flags)
+    assert r2["passed"] is False and r2["violations"][0]["code"] == "ENTITY_VALUE_MISMATCH"
+    assert r2["verified_text"] == ""
+
+    # 3. Double swap in one sentence -> REJECT
+    r3 = verify_text_claims("FY26 Revenue was ₹20 crore and PAT was ₹100 crore.", ev, flags)
+    assert r3["passed"] is False and r3["verified_text"] == ""
+
+    # 4. Non-numeric negative assertion without evidence -> REJECT
+    r4 = verify_text_claims("The issuer has no material litigation.", ev, flags)
+    assert r4["passed"] is False and r4["violations"][0]["code"] == "UNSUPPORTED_NEGATIVE_CLAIM"
+    assert r4["verified_text"] == ""
+
+
+def test_tc33_lifecycle_fsm_blocks_illegal_stage_skip_and_enforces_roles():
+    """Lifecycle FSM blocks DRAFT_INGESTED -> IC_READY_PACKAGE skip & enforces Maker/Checker roles."""
+    from backend.lifecycle_fsm import validate_stage_transition
+
+    ok, msg = validate_stage_transition(
+        "DRAFT_INGESTED", "IC_READY_PACKAGE", "MAKER",
+        rhp_count=1, open_critical_conflicts=0, policy_overall_status="PASS",
+    )
+    assert ok is False and "Illegal lifecycle transition" in msg
+
+    ok2, msg2 = validate_stage_transition(
+        "MAKER_SUBMITTED", "CHECKER_APPROVED_WORKING", "CHECKER",
+        rhp_count=1, open_critical_conflicts=0, policy_overall_status="BLOCKED",
+        maker_username="maker_1", actor_username="checker_1",
+    )
+    assert ok2 is False and "BLOCKED" in msg2
+
+    ok3, msg3 = validate_stage_transition(
+        "MAKER_SUBMITTED", "DEVIATION_REVIEW_REQUIRED", "CHECKER",
+        rhp_count=1, open_critical_conflicts=0, policy_overall_status="BLOCKED",
+        maker_username="maker_1", actor_username="checker_1",
+        rationale="Escalating active overseas litigation to IC for documented deviation review.",
+    )
+    assert ok3 is True and msg3 == "OK"

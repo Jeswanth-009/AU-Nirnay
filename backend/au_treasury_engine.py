@@ -297,11 +297,15 @@ def compute_treasury_working(
 
 
 def evaluate_au_policy_suite(
-    profile: str,
-    bank_mode: str,
-    deal_inputs: Dict[str, Any],
-    treasury: Dict[str, Any],
+    profile: str = "MAINBOARD",
+    bank_mode: str = "AU_SFB",
+    deal_inputs: Optional[Dict[str, Any]] = None,
+    treasury: Optional[Dict[str, Any]] = None,
     is_auditor_readonly: bool = False,
+    *,
+    issuer_inputs: Optional[Dict[str, Any]] = None,
+    bid_cr: Optional[Decimal] = None,
+    oversub_x: Optional[Decimal] = None,
 ) -> Dict[str, Any]:
     """
     Evaluates AU Bank's complete Policy-as-Code suite from config/policy_rules.yaml:
@@ -309,6 +313,25 @@ def evaluate_au_policy_suite(
       - SME      : 6 Mandatory SME Rules + Exposure Limits
     Separates Application Amount (subscription caps) from Expected Allotment (concentration & equity caps).
     """
+    if deal_inputs is None:
+        deal_inputs = dict(issuer_inputs or {})
+        if "mcap_cap_cr" not in deal_inputs and "post_issue_mcap_cr" in deal_inputs:
+            deal_inputs["mcap_cap_cr"] = deal_inputs["post_issue_mcap_cr"]
+        if "credit_rating" not in deal_inputs and deal_inputs.get("rating_grade"):
+            deal_inputs["credit_rating"] = f"{deal_inputs.get('rating_grade')} / {deal_inputs.get('rating_outlook', 'Stable')}".strip()
+        if "profitable_years" not in deal_inputs and deal_inputs.get("profitable_3yrs") is True:
+            deal_inputs["profitable_years"] = 3
+        if "track_record_years" not in deal_inputs:
+            deal_inputs["track_record_years"] = 5
+
+    if treasury is None:
+        treasury = compute_treasury_working(
+            proposed_bid_cr=bid_cr if bid_cr is not None else Decimal("250.00"),
+            cap_price=_d(deal_inputs.get("cap_price"), "0"),
+            lot_size=int(_d(deal_inputs.get("lot_size"), "0")),
+            expected_oversub_x=oversub_x if oversub_x is not None else Decimal("25.0"),
+        )
+
     cfg = load_policy_config()
     cap_base = cfg["bank_capital_baseline"]
     prof_key = "SME" if str(profile).upper() == "SME" else "MAINBOARD"
@@ -340,12 +363,18 @@ def evaluate_au_policy_suite(
     face_value = _d(deal_inputs.get("face_value"), "2")
     mcap_cr = _d(deal_inputs.get("mcap_cap_cr"), "0")
 
-    raw_public_ff = deal_inputs.get("post_issue_public_float_pct")
+    raw_pub_sh = deal_inputs.get("post_issue_public_shareholding_pct")
+    raw_gross_off = deal_inputs.get("gross_offer_pct")
+    raw_public_ff = raw_pub_sh if raw_pub_sh not in (None, "", "MISSING_INPUT") else deal_inputs.get("post_issue_public_float_pct")
+    float_fallback_note = ""
     if raw_public_ff in (None, "", "MISSING_INPUT"):
-        raw_public_ff = deal_inputs.get("free_float_pct")
+        raw_public_ff = raw_gross_off if raw_gross_off not in (None, "", "MISSING_INPUT") else deal_inputs.get("free_float_pct")
+        if raw_public_ff not in (None, "", "MISSING_INPUT"):
+            float_fallback_note = "PROXY_GROSS_OFFER_PCT (post-issue public shareholding not disclosed)"
     public_ff_pct = _d(raw_public_ff, "0") if raw_public_ff not in (None, "", "MISSING_INPUT") else None
+    gross_offer_pct = _d(raw_gross_off, "0") if raw_gross_off not in (None, "", "MISSING_INPUT") else None
 
-    raw_ex_anchor_ff = deal_inputs.get("ex_anchor_float_pct")
+    raw_ex_anchor_ff = deal_inputs.get("ex_anchor_tradable_float_pct") or deal_inputs.get("ex_anchor_float_pct")
     ex_anchor_ff_pct = _d(raw_ex_anchor_ff, "0") if raw_ex_anchor_ff not in (None, "", "MISSING_INPUT") else None
 
     profitable_years = int(deal_inputs.get("profitable_years", 0) or 0)
@@ -363,7 +392,17 @@ def evaluate_au_policy_suite(
     sl_waiver = bool(deal_inputs.get("stop_loss_waiver", False))
     is_financial_inst = bool(deal_inputs.get("is_financial_institution", False))
 
-    bank_hold_pct = (allot_sh / post_shares * Decimal("100")) if post_shares > 0 else Decimal("0")
+    import os
+    app_mode = os.environ.get("AU_APP_MODE", "DEMO").strip().upper()
+    raw_exist_bank_sh = deal_inputs.get("existing_bank_shares")
+    if raw_exist_bank_sh in (None, "", "MISSING_INPUT"):
+        existing_bank_shares: Optional[Decimal] = Decimal("0") if app_mode != "ENTERPRISE" else None
+    else:
+        existing_bank_shares = _d(raw_exist_bank_sh, "0")
+
+    existing_sector_group_exposure_cr = _d(deal_inputs.get("existing_sector_group_exposure_cr"), "0")
+    total_bank_shares = (existing_bank_shares + allot_sh) if existing_bank_shares is not None else allot_sh
+    bank_hold_pct = (total_bank_shares / post_shares * Decimal("100")) if post_shares > 0 else Decimal("0")
     allot_fv_cr = (allot_sh * face_value) / Decimal("1e7")
     investee_paidup_cr = (post_shares * face_value) / Decimal("1e7")
 
@@ -474,29 +513,32 @@ def evaluate_au_policy_suite(
             required_inputs=["profitable_years", "accounting_basis_note"],
         )
 
-        ff_status = "MISSING_INPUT" if public_ff_pct is None else ("PASS" if public_ff_pct >= Decimal("10") else "FAIL")
         if public_ff_pct is None:
+            ff_status = "MISSING_INPUT"
             ff_actual = "MISSING_INPUT"
             ff_head = "MISSING_INPUT"
-        elif ex_anchor_ff_pct is not None:
-            ff_actual = f"{_q2(public_ff_pct)}% Offer Float (Ex-Anchor Tradable: {_q2(ex_anchor_ff_pct)}%)"
+        elif float_fallback_note and public_ff_pct < Decimal("12"):
+            ff_status = "CONDITIONAL"
+            ff_actual = f"{_q2(public_ff_pct)}% Offer Float (Ex-Anchor: {_q2(ex_anchor_ff_pct)}%)" if ex_anchor_ff_pct is not None else f"{_q2(public_ff_pct)}% Offer Float"
             ff_head = f"+{_q2(public_ff_pct - Decimal('10'))}%"
         else:
-            ff_actual = f"{_q2(public_ff_pct)}% Offer Float"
+            ff_status = "PASS" if public_ff_pct >= Decimal("10") else "FAIL"
+            ff_actual = f"{_q2(public_ff_pct)}% Public Float (Ex-Anchor Tradable: {_q2(ex_anchor_ff_pct)}%)" if ex_anchor_ff_pct is not None else f"{_q2(public_ff_pct)}% Public Float"
             ff_head = f"+{_q2(public_ff_pct - Decimal('10'))}%"
+        ff_note = float_fallback_note or "Evaluated on post-issue public shareholding; gross offer & ex-anchor tradable float tracked separately"
         add_rule("POL-04", "MANDATORY", "Minimum Post-Issue Public Free Float", "Sec vi (p.40)", ">= 10.00% post-IPO",
                  ff_actual, ff_head, ff_status,
-                 "Evaluated on post-issue public float; ex-anchor tradable float tracked separately",
+                 ff_note,
                  required_inputs=["post_issue_public_float_pct"])
 
-        if not treas_valid or post_shares <= 0 or cap_p <= 0:
+        if not treas_valid or post_shares <= 0 or cap_p <= 0 or existing_bank_shares is None:
             add_rule("POL-05", "MANDATORY", "Maximum Bank Equity Holding Post-IPO", "Sec vi (p.40)", "< 1.00% post-issue",
                      "MISSING_INPUT", "MISSING_INPUT", "MISSING_INPUT")
         else:
             h_status = "PASS" if bank_hold_pct < Decimal("1.00") else "FAIL"
             one_pct_cr = (post_shares * Decimal("0.01") * cap_p) / Decimal("1e7")
             add_rule("POL-05", "MANDATORY", "Maximum Bank Equity Holding Post-IPO", "Sec vi (p.40)", "< 1.00% post-issue",
-                     f"{_q2(bank_hold_pct)}% (FV Rs {_q4(allot_fv_cr)} Cr)", f"Cap Rs {_q2(one_pct_cr)} Cr", h_status)
+                     f"{_q2(bank_hold_pct)}% (Existing {int(existing_bank_shares):,} + Allot {int(allot_sh):,} sh)", f"Cap Rs {_q2(one_pct_cr)} Cr", h_status)
 
         if not treas_valid:
             add_rule("POL-06", "MANDATORY", "Industry / Group Allotment Concentration", "Sec vi (p.40)", "<= Rs 50.00 Cr allotment",
@@ -504,9 +546,11 @@ def evaluate_au_policy_suite(
             add_rule("POL-07", "MANDATORY", "Stop-Loss (5%) & 80% MAT Governance", "Sec VI (p.46)", "5% SL + 80% MAT",
                      "MISSING_INPUT", "MISSING_INPUT", "MISSING_INPUT")
         else:
-            c_status = "PASS" if allot_cr <= Decimal("50") else "FAIL"
-            add_rule("POL-06", "MANDATORY", "Industry / Group Allotment Concentration", "Sec vi (p.40)", "<= Rs 50.00 Cr allotment",
-                     f"Rs {_q2(allot_cr)} Cr (@{treasury['expected_oversub_x']}x)", f"Rs {_q2(Decimal('50') - allot_cr)} Cr", c_status)
+            combined_group_exposure_cr = existing_sector_group_exposure_cr + allot_cr
+            c_status = "PASS" if combined_group_exposure_cr <= Decimal("50") else "FAIL"
+            add_rule("POL-06", "MANDATORY", "Industry / Group Allotment Concentration", "Sec vi (p.40)", "<= Rs 50.00 Cr combined",
+                     f"Rs {_q2(combined_group_exposure_cr)} Cr (Existing Rs {_q2(existing_sector_group_exposure_cr)} + Allot Rs {_q2(allot_cr)} Cr @{treasury['expected_oversub_x']}x)",
+                     f"Rs {_q2(Decimal('50') - combined_group_exposure_cr)} Cr", c_status)
 
             if bid_route == "ANCHOR" and not sl_waiver:
                 sl_status = "CONDITIONAL"
@@ -638,6 +682,12 @@ def evaluate_au_policy_suite(
         "profile": prof_key,
         "bank_mode": bank_mode,
         "overall_status": overall,
+        "float_definitions": {
+            "gross_offer_pct": float(gross_offer_pct.quantize(Decimal("0.01"))) if gross_offer_pct is not None else None,
+            "post_issue_public_shareholding_pct": float(public_ff_pct.quantize(Decimal("0.01"))) if public_ff_pct is not None else None,
+            "ex_anchor_tradable_float_pct": float(ex_anchor_ff_pct.quantize(Decimal("0.01"))) if ex_anchor_ff_pct is not None else None,
+            "methodology_note": float_fallback_note or "Evaluated on post-issue public shareholding",
+        },
         "governance": cfg["governance"],
         "capital_gauges": {
             "mb_15pct_cap_cr": float(int_mb_cap.quantize(Decimal("0.01"))),
@@ -659,51 +709,56 @@ def evaluate_au_policy_suite(
 def load_dynamic_deal_inputs(conn: Any, deal_id: str, deal_row: Dict[str, Any]) -> Dict[str, Any]:
     """
     Loads lot size, employee discount, max QIB cap, credit rating, track record,
-    litigation flag, and GMP strictly from extracted_fields + deal_state (zero issuer hardcoding).
+    litigation flag, and GMP strictly from canonical_resolver.resolve_deal_facts() + deal_state.
     """
-    ef_rows = conn.execute(
-        "SELECT field_name, raw_value FROM extracted_fields WHERE deal_id=? ORDER BY confidence DESC",
-        (deal_id,),
-    ).fetchall()
-    ef: Dict[str, str] = {}
-    for r in ef_rows:
-        ef.setdefault(r["field_name"], str(r["raw_value"]))
+    from backend.canonical_resolver import lookup_fact, resolve_deal_facts
+
+    facts = resolve_deal_facts(conn, deal_id)
+
+    def _fact_str(key: str) -> str:
+        f = lookup_fact(facts, key, "AS_OF_OFFER")
+        if not f:
+            for (fn, _per, _b), cand in facts.items():
+                if fn == key:
+                    f = cand
+                    break
+        return str(f.raw_value) if f else ""
 
     def _int_opt(key: str) -> Optional[int]:
-        raw = ef.get(key)
-        if raw is None or str(raw).strip() in ("", "N/A", "MISSING_INPUT"):
+        raw = _fact_str(key)
+        if not raw or raw.strip() in ("N/A", "MISSING_INPUT"):
             return None
         try:
-            return int(Decimal(str(raw).replace(",", "")))
+            return int(Decimal(raw.replace(",", "")))
         except Exception:
             return None
 
     def _dec_opt(key: str) -> Optional[Decimal]:
-        raw = ef.get(key)
-        if raw is None or str(raw).strip() in ("", "N/A", "MISSING_INPUT"):
+        raw = _fact_str(key)
+        if not raw or raw.strip() in ("N/A", "MISSING_INPUT"):
             return None
         try:
-            return Decimal(str(raw).replace(",", ""))
+            return Decimal(raw.replace(",", ""))
         except Exception:
             return None
 
-    gmp_raw = str(deal_row.get("gmp_inr") or ef.get("GMP_INR") or "").strip()
+    gmp_raw = str(deal_row.get("gmp_inr") or _fact_str("GMP_INR") or "").strip()
     return {
-        "lot_size": _int_opt("LOT_SIZE"),
+        "lot_size": _int_opt("LOT_SIZE") or _int_opt("BID_LOT_SIZE"),
         "max_qib_shares": _int_opt("MAX_QIB_BID_SHARES") or 0,
         "employee_shares": _int_opt("EMPLOYEE_SHARES") or 0,
         "employee_discount": _dec_opt("EMPLOYEE_DISCOUNT") or Decimal("0"),
         "cap_price": _dec_opt("CAP_PRICE"),
         "floor_price": _dec_opt("FLOOR_PRICE"),
         "post_issue_shares": _int_opt("POST_ISSUE_SHARES"),
-        "credit_rating": ef.get("CREDIT_RATING_LT", "") or ef.get("CREDIT_RATING", ""),
+        "credit_rating": _fact_str("CREDIT_RATING_LT") or _fact_str("CREDIT_RATING"),
         "track_record_years": _int_opt("TRACK_RECORD_YEARS"),
-        "has_material_litigation": bool(ef.get("MATERIAL_CIVIL_LITIGATION")),
-        "litigation_note": ef.get("MATERIAL_CIVIL_LITIGATION", ""),
-        "minor_statutory_delay": bool(ef.get("MINOR_STATUTORY_DUES_DELAY")),
+        "has_material_litigation": bool(_fact_str("MATERIAL_CIVIL_LITIGATION")),
+        "litigation_note": _fact_str("MATERIAL_CIVIL_LITIGATION"),
+        "minor_statutory_delay": bool(_fact_str("MINOR_STATUTORY_DUES_DELAY")),
         "gmp_inr": Decimal(gmp_raw) if gmp_raw else None,
         "gmp_source": str(deal_row.get("gmp_source") or "Approved Public Snapshot"),
         "gmp_timestamp": str(deal_row.get("gmp_timestamp") or ""),
-        "contingent_liabilities_bg_mn": ef.get("CONTINGENT_LIABILITIES_BG_MN"),
-        "accounting_basis_note": ef.get("ACCOUNTING_BASIS_NOTE"),
+        "contingent_liabilities_bg_mn": _fact_str("CONTINGENT_LIABILITIES_BG_MN") or None,
+        "accounting_basis_note": _fact_str("ACCOUNTING_BASIS_NOTE") or None,
     }

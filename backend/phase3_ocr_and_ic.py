@@ -734,13 +734,18 @@ def build_ic_note_docx(
     )
     from backend.evidence_graph import init_phase4_tables, rebuild_deal_evidence_graph
 
-    _ef_all = conn.execute(
-        "SELECT * FROM extracted_fields WHERE deal_id=? ORDER BY confidence DESC",
-        (deal_id,),
-    ).fetchall()
+    from backend.canonical_resolver import lookup_fact, resolve_deal_facts
+    from backend.claim_verifier import build_evidence_index_for_deal, verify_text_claims
+    from backend.policy_engine import load_persisted_policy_evaluation, persist_policy_evaluation
+
+    _facts = resolve_deal_facts(conn, deal_id, version=version)
     _extracted_map: Dict[str, Dict[str, Any]] = {}
-    for _r in _ef_all:
-        _extracted_map.setdefault(_r["field_name"], dict(_r))
+    for (_fn, _per, _b) in _facts:
+        if _fn not in _extracted_map:
+            _f = lookup_fact(_facts, _fn, _per)
+            if _f:
+                _extracted_map[_fn] = {"raw_value": _f.raw_value, "unit": _f.raw_unit, "basis": _f.reporting_basis}
+    _ev_idx, _ev_flags = build_evidence_index_for_deal(conn, deal_id, version=version)
 
     def _safe_dec(val: Any, default: str) -> Decimal:
         try:
@@ -777,31 +782,46 @@ def build_ic_note_docx(
         gmp_timestamp=_dyn["gmp_timestamp"] or ("16 Oct 2026 (Approved Snapshot)" if _dyn["gmp_inr"] else ""),
     )
     _m14_v = str(mv("M-14") or "21.25").replace("%", "")
-    _pol_suite = evaluate_au_policy_suite(
-        profile=str(deal.get("profile") or "MAINBOARD"),
-        bank_mode=str(deal.get("bank_mode") or "AU_SFB"),
-        deal_inputs={
-            "paid_up_reserves_cr": deal.get("paid_up_reserves_cr"),
-            "net_worth_cr": deal.get("net_worth_cr"),
-            "capital_funds_cr": deal.get("capital_funds_cr"),
-            "existing_cme_sep_cr": deal.get("existing_cme_sep_cr"),
-            "existing_equity_cr": deal.get("existing_equity_cr"),
-            "existing_mb_ipo_pipeline_cr": deal.get("existing_mb_ipo_pipeline_cr"),
-            "mcap_cap_cr": str(_mcap_dec_v),
-            "free_float_pct": _m14_v if _m14_v not in ("MISSING_INPUT", "N/A") else "21.25",
-            "profitable_years": 3,
-            "credit_rating": rating_s if rating_s not in ("MISSING_INPUT", "") else (_dyn["credit_rating"] or "UNRATED"),
-            "track_record_years": _dyn["track_record_years"],
-            "has_material_litigation": _dyn["has_material_litigation"],
-            "litigation_note": _dyn["litigation_note"],
-            "minor_statutory_delay": _dyn["minor_statutory_delay"],
-            "cap_price": str(_cap_dec_v),
-            "bid_route": str(deal.get("bid_route") or "QIB_NON_ANCHOR"),
-            "stop_loss_waiver": bool(deal.get("stop_loss_waiver")),
-            "post_issue_shares": str(_post_dec_v),
-        },
-        treasury=_treas,
-    )
+    _bank_mode = str(deal.get("bank_mode") or "AU_SFB").upper()
+    _persisted_pol = load_persisted_policy_evaluation(conn, deal_id, version, _bank_mode)
+    if _persisted_pol and _persisted_pol.get("rules"):
+        _pol_suite = {
+            "overall_status": _persisted_pol["overall_status"],
+            "rules": _persisted_pol["rules"],
+            "bank_desk_provenance": _persisted_pol["bank_desk_provenance"],
+            "profile": str(deal.get("profile") or "MAINBOARD"),
+            "bank_mode": _bank_mode,
+        }
+        if _persisted_pol.get("treasury"):
+            _treas = _persisted_pol["treasury"]
+    else:
+        _pol_suite = evaluate_au_policy_suite(
+            profile=str(deal.get("profile") or "MAINBOARD"),
+            bank_mode=_bank_mode,
+            deal_inputs={
+                "deal_id": deal_id,
+                "paid_up_reserves_cr": deal.get("paid_up_reserves_cr"),
+                "net_worth_cr": deal.get("net_worth_cr"),
+                "capital_funds_cr": deal.get("capital_funds_cr"),
+                "existing_cme_sep_cr": deal.get("existing_cme_sep_cr"),
+                "existing_equity_cr": deal.get("existing_equity_cr"),
+                "existing_mb_ipo_pipeline_cr": deal.get("existing_mb_ipo_pipeline_cr"),
+                "mcap_cap_cr": str(_mcap_dec_v),
+                "free_float_pct": _m14_v if _m14_v not in ("MISSING_INPUT", "N/A") else None,
+                "profitable_years": 3,
+                "credit_rating": rating_s if rating_s not in ("MISSING_INPUT", "") else (_dyn["credit_rating"] or "UNRATED"),
+                "track_record_years": _dyn["track_record_years"],
+                "has_material_litigation": _dyn["has_material_litigation"],
+                "litigation_note": _dyn["litigation_note"],
+                "minor_statutory_delay": _dyn["minor_statutory_delay"],
+                "cap_price": str(_cap_dec_v),
+                "bid_route": str(deal.get("bid_route") or "QIB_NON_ANCHOR"),
+                "stop_loss_waiver": bool(deal.get("stop_loss_waiver")),
+                "post_issue_shares": str(_post_dec_v),
+            },
+            treasury=_treas,
+        )
+        persist_policy_evaluation(conn, deal_id, version, _bank_mode, _pol_suite, _treas)
     add_au_dcm_memo_header(
         doc_word,
         deal["issuer_name"],
@@ -942,6 +962,12 @@ def build_ic_note_docx(
                 if engine_used == "OLLAMA_QWEN2.5_7B":
                     llm_stats["ollama_calls"] += 1
                     ai_text, dropped, verifier_ok = verify_ai_claims(raw_ai, bullets)
+                    if ai_text:
+                        _cv = verify_text_claims(ai_text, _ev_idx, _ev_flags)
+                        ai_text = _cv["verified_text"]
+                        if not _cv["passed"]:
+                            verifier_ok = False
+                            dropped.extend([f"[{v.get('code')}] {v.get('sentence')}" for v in _cv["violations"]])
                     llm_stats["dropped_claims"] += len(dropped)
                 else:
                     llm_stats["fallbacks"] += 1

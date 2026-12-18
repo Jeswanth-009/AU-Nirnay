@@ -50,59 +50,32 @@ def load_field_catalog() -> Dict[str, Dict[str, Any]]:
 
 
 def load_live_fields(conn: sqlite3.Connection, deal_id: str, version: str) -> Dict[Tuple[str, str], Dict[str, Any]]:
-    rows = conn.execute(
-        """
-        SELECT ef.*, d.file_name, d.detected_type, d.source_rank
-        FROM extracted_fields ef
-        JOIN documents d ON ef.source_doc_id = d.doc_id
-        WHERE ef.deal_id = ? AND d.primary_evidence_allowed = 1
-        ORDER BY
-            CASE WHEN ef.version = ? THEN 0 ELSE 1 END,
-            CASE d.detected_type
-                WHEN 'RHP' THEN 1
-                WHEN 'PRICE_BAND_AD' THEN 2
-                WHEN 'EXCHANGE_FILING' THEN 3
-                WHEN 'ANCHOR_LETTER' THEN 4
-                WHEN 'RATING_RATIONALE' THEN 5
-                WHEN 'CME_SUMMARY' THEN 6
-                WHEN 'DRHP' THEN 7
-                ELSE 8
-            END
-        """,
-        (deal_id, version),
-    ).fetchall()
+    """Reads all resolved fields exclusively through canonical_resolver.resolve_deal_facts()."""
+    from backend.canonical_resolver import lookup_fact, resolve_deal_facts
 
+    facts = resolve_deal_facts(conn, deal_id, version=version)
     selected: Dict[Tuple[str, str], Dict[str, Any]] = {}
-    for r in rows:
-        key = (r["field_name"], r["period"])
-        if key not in selected:
-            selected[key] = dict(r)
-
-    target_vt = version_tuple(version)
-    ov_rows = conn.execute(
-        "SELECT * FROM field_overrides WHERE deal_id=? ORDER BY created_at ASC",
-        (deal_id,),
-    ).fetchall()
-    for ov in ov_rows:
-        if version_tuple(ov["version"]) > target_vt:
+    seen_pairs = {(fn, per) for (fn, per, _b) in facts.keys()}
+    for fn, per in seen_pairs:
+        f = lookup_fact(facts, fn, per)
+        if not f:
             continue
-        key = (ov["field_name"], ov["period"])
-        base = dict(selected.get(key, {}))
-        base.update(
-            {
-                "field_name": ov["field_name"],
-                "period": ov["period"],
-                "raw_value": ov["override_value"],
-                "unit": ov["unit"],
-                "detected_type": "HUMAN_OVERRIDE",
-                "printed_page": f"Override by {ov['reviewer_id']}",
-                "pdf_page": base.get("pdf_page", 1),
-                "period_date": base.get("period_date", "2026-03-31"),
-                "basis": base.get("basis", "CONSOLIDATED"),
-            }
-        )
-        selected[key] = base
-
+        selected[(fn, per)] = {
+            "field_name": f.field_name,
+            "period": f.period,
+            "raw_value": f.raw_value,
+            "unit": f.raw_unit,
+            "basis": f.reporting_basis,
+            "source_doc_id": f.doc_id or "",
+            "detected_type": "HUMAN_OVERRIDE" if f.verification_status == "OVERRIDDEN" else f.doc_type,
+            "printed_page": f.printed_page,
+            "pdf_page": f.pdf_page or 1,
+            "period_date": f.period_date or ("2026-06-30" if "Q1" in f.period else "2026-03-31"),
+            "bbox_json": f.bbox_json,
+            "confidence": f.confidence,
+            "verification_status": f.verification_status,
+            "resolution_source": f.resolution_source,
+        }
     return selected
 
 
@@ -524,12 +497,12 @@ def run_phase2(
         ("M-17", "FY26 ROCE (EBIT / Capital Employed)", roce_26, safe_xl([c("EBIT_FY26"), c("EQUITY_FY26"), c("DEBT_FY26")], f"{c('EBIT_FY26')}/({c('EQUITY_FY26')}+{c('DEBT_FY26')})"), "0.00%", "EBIT / (Closing Equity + Debt)", _st(roce_26)),
         ("M-18", "FY26 ROE / RoNW (PAT / Closing Equity)", roe_26, safe_xl([c("PAT_FY26"), c("EQUITY_FY26")], f"{c('PAT_FY26')}/{c('EQUITY_FY26')}"), "0.00%", "Restated PAT / Closing Net Worth", _st(roe_26)),
         ("M-19", "FY26 Net Working Capital Days", wc_days_26, safe_xl([c("NWC_FY26"), c("REV_FY26")], f"({c('NWC_FY26')}/{c('REV_FY26')})*365"), "#,##0.0\" d\"", "((Inv + Rec - Pay) / Rev) x 365", _st(wc_days_26)),
-        ("M-20", "FY26 Gross Margin (Materials & Inventory Proxy)", gross_m_26, safe_xl([c("REV_FY26"), c("COGS_FY26")], f"({c('REV_FY26')}-{c('COGS_FY26')})/{c('REV_FY26')}"), "0.00%", "(Rev - Materials & Inv Chg Proxy) / Rev", _st(gross_m_26)),
+        ("M-20", "FY26 Gross Margin (Materials & Inventory Proxy)", gross_m_26, safe_xl([c("REV_FY26"), c("COGS_FY26")], f"({c('REV_FY26')}-{c('COGS_FY26')})/{c('REV_FY26')}"), "0.00%", "COGS approximated via Cost of Materials Consumed + Changes in Inventory (proxy)", _st(gross_m_26)),
         ("M-21", "FY26 Cash Conversion (OCF / PAT)", ocf_pat_26, safe_xl([c("OCF_FY26"), c("PAT_FY26")], f'IF({c("PAT_FY26")}<=0,"NM",{c("OCF_FY26")}/{c("PAT_FY26")})'), "0.00\"x\"" if isinstance(ocf_pat_26, Decimal) else "@", f"Operating Cash Flow / PAT ({ocf_26_cit})", _st(ocf_pat_26)),
-        ("M-22", "FY26 Inventory Days (DIO — COGS Proxy)", wc_cycle["DIO"]["value"] if wc_cycle["DIO"]["value"] is not None else "MISSING_INPUT", safe_xl([c("INV_FY26"), c("COGS_FY26")], f"({c('INV_FY26')}/{c('COGS_FY26')})*365"), "#,##0.0\" d\"", wc_cycle["DIO"]["formula"], wc_cycle["DIO"]["guard_status"]),
+        ("M-22", "FY26 Inventory Days (DIO — COGS Proxy)", wc_cycle["DIO"]["value"] if wc_cycle["DIO"]["value"] is not None else "MISSING_INPUT", safe_xl([c("INV_FY26"), c("COGS_FY26")], f"({c('INV_FY26')}/{c('COGS_FY26')})*365"), "#,##0.0\" d\"", f"{wc_cycle['DIO']['formula']} | COGS approximated via Cost of Materials Consumed + Changes in Inventory", wc_cycle["DIO"]["guard_status"]),
         ("M-23", "FY26 Receivable Days (DSO)", wc_cycle["DSO"]["value"] if wc_cycle["DSO"]["value"] is not None else "MISSING_INPUT", safe_xl([c("TR_FY26"), c("REV_FY26")], f"({c('TR_FY26')}/{c('REV_FY26')})*365"), "#,##0.0\" d\"", wc_cycle["DSO"]["formula"], wc_cycle["DSO"]["guard_status"]),
-        ("M-24", "FY26 Payable Days (DPO — COGS Proxy)", wc_cycle["DPO"]["value"] if wc_cycle["DPO"]["value"] is not None else "MISSING_INPUT", safe_xl([c("TP_FY26"), c("COGS_FY26")], f"({c('TP_FY26')}/{c('COGS_FY26')})*365"), "#,##0.0\" d\"", wc_cycle["DPO"]["formula"], wc_cycle["DPO"]["guard_status"]),
-        ("M-25", "FY26 Cash Conversion Cycle (CCC)", wc_cycle["CCC"]["value"] if wc_cycle["CCC"]["value"] is not None else "MISSING_INPUT", safe_xl([c("INV_FY26"), c("TR_FY26"), c("TP_FY26"), c("COGS_FY26"), c("REV_FY26")], f"(({c('INV_FY26')}/{c('COGS_FY26')})*365)+(({c('TR_FY26')}/{c('REV_FY26')})*365)-(({c('TP_FY26')}/{c('COGS_FY26')})*365)"), "#,##0.0\" d\"", wc_cycle["CCC"]["formula"], wc_cycle["CCC"]["guard_status"]),
+        ("M-24", "FY26 Payable Days (DPO — COGS Proxy)", wc_cycle["DPO"]["value"] if wc_cycle["DPO"]["value"] is not None else "MISSING_INPUT", safe_xl([c("TP_FY26"), c("COGS_FY26")], f"({c('TP_FY26')}/{c('COGS_FY26')})*365"), "#,##0.0\" d\"", f"{wc_cycle['DPO']['formula']} | COGS approximated via Cost of Materials Consumed + Changes in Inventory", wc_cycle["DPO"]["guard_status"]),
+        ("M-25", "FY26 Cash Conversion Cycle (CCC)", wc_cycle["CCC"]["value"] if wc_cycle["CCC"]["value"] is not None else "MISSING_INPUT", safe_xl([c("INV_FY26"), c("TR_FY26"), c("TP_FY26"), c("COGS_FY26"), c("REV_FY26")], f"(({c('INV_FY26')}/{c('COGS_FY26')})*365)+(({c('TR_FY26')}/{c('REV_FY26')})*365)-(({c('TP_FY26')}/{c('COGS_FY26')})*365)"), "#,##0.0\" d\"", f"{wc_cycle['CCC']['formula']} | COGS approximated via Cost of Materials Consumed + Changes in Inventory", wc_cycle["CCC"]["guard_status"]),
     ]
 
     gt1_exp: Any = "MISSING_INPUT" if (debt_q1 is None or eq_26 is None) else ("PERIOD_MISMATCH_BLOCKED" if debt_q1_dt != eq_26_dt else debt_q1 / eq_26)
@@ -786,10 +759,11 @@ def run_phase2(
         gmp_inr=dyn["gmp_inr"],
         gmp_timestamp=dyn["gmp_timestamp"] or ("16 Oct 2026 (Approved Snapshot)" if dyn["gmp_inr"] else ""),
     )
-    _pol_suite = evaluate_au_policy_suite(
+    _pol_suite = pol_res.get("suite") or evaluate_au_policy_suite(
         profile=str(deal.get("profile") or "MAINBOARD"),
         bank_mode=str(deal.get("bank_mode") or "AU_SFB"),
         deal_inputs={
+            "deal_id": deal_id,
             "mcap_cap_cr": str(mcap_cr) if isinstance(mcap_cr, Decimal) else None,
             "free_float_pct": f"{ex_anchor_ff * Decimal('100'):.2f}" if isinstance(ex_anchor_ff, Decimal) else None,
             "profitable_years": 3,

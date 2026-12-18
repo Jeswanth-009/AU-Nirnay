@@ -217,27 +217,7 @@ def _find_snippet_bbox(pdf_path: Path, pdf_page: int, snippet: str) -> Optional[
     return None
 
 
-def _verify_answer_claims(answer: str, allowed_blobs: List[str]) -> Tuple[str, List[str], bool]:
-    allowed_nums: Set[str] = set()
-    for b in allowed_blobs:
-        allowed_nums.update(_extract_nums(b))
-
-    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", answer.strip()) if s.strip()]
-    kept: List[str] = []
-    stripped: List[str] = []
-    for s in sents:
-        unbound = _extract_nums(s) - allowed_nums
-        if unbound:
-            stripped.append(f"[UNBOUND {sorted(unbound)}] {s}")
-        else:
-            kept.append(s)
-    if not kept:
-        return (
-            "The cited RHP excerpts and verified financial metrics above provide the primary factual record; no additional numeric claims could be verified without ambiguity.",
-            stripped,
-            len(stripped) == 0,
-        )
-    return " ".join(kept), stripped, len(stripped) == 0
+from backend.claim_verifier import build_evidence_index_for_deal, verify_text_claims
 
 
 def _call_ollama_copilot(question: str, evidence_block: str) -> Tuple[Optional[str], str]:
@@ -576,7 +556,14 @@ def answer_rhp_question(
                 parts.append(f"[{cit['detected_type']} p.{cit['printed_page']}] {cit['snippet']}")
         raw_ans = " ".join(parts) if parts else "No matching passages found in the ingested filing for this query."
 
-    verified_ans, stripped, verifier_ok = _verify_answer_claims(raw_ans, evidence_blobs)
+    ev_index, ev_flags = build_evidence_index_for_deal(conn, deal_id, version=ver)
+    # Also allow verified citation excerpt numbers when no entity-bound conflict exists
+    cv_res = verify_text_claims(raw_ans, ev_index, ev_flags)
+    verified_ans = cv_res["verified_text"]
+    stripped = [f"[{v.get('code')}] {v.get('sentence')}" for v in cv_res["violations"]]
+    verifier_ok = bool(cv_res["passed"])
+    if not verified_ans:
+        verified_ans = "The cited RHP excerpts and verified financial metrics above provide the primary factual record; no additional numeric claims could be verified without ambiguity."
 
     return {
         "deal_id": deal_id,

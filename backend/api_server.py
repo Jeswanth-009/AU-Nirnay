@@ -1776,13 +1776,66 @@ def set_deal_lifecycle(
     user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
 ) -> Dict[str, Any]:
     assert_deal_access(user, deal_id)
+    from backend.lifecycle_fsm import STAGES as FSM_STAGES, validate_stage_transition
+
+    conn = get_conn()
+    st_row = conn.execute("SELECT * FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
+    if not st_row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Deal not found")
+    st = dict(st_row)
+    ver = st.get("current_version") or "v1.0"
+    tgt_upper = (req.stage or "").strip().upper()
+    cur_stage = str(st.get("lifecycle_stage") or "DRAFT_INGESTED").strip().upper()
+
+    if tgt_upper in FSM_STAGES:
+        if cur_stage not in FSM_STAGES:
+            cur_stage = "DRAFT_INGESTED"
+        rhp_cnt = conn.execute(
+            "SELECT COUNT(*) FROM documents WHERE deal_id=? AND UPPER(detected_type)='RHP'",
+            (deal_id,),
+        ).fetchone()[0]
+        open_crit = conn.execute(
+            "SELECT COUNT(*) FROM exceptions WHERE deal_id=? AND version=? AND severity IN ('CRITICAL','HIGH') AND adjudication_status IN ('OPEN','NEEDS_REVIEW')",
+            (deal_id, ver),
+        ).fetchone()[0]
+        ok, msg = validate_stage_transition(
+            cur_stage,
+            tgt_upper,
+            user.role,
+            rhp_count=int(rhp_cnt),
+            open_critical_conflicts=int(open_crit),
+            policy_overall_status=str(st.get("overall_policy_status") or "BLOCKED"),
+            maker_username=str(st.get("maker_id") or ""),
+            actor_username=user.actor_id,
+            rationale=req.note or "",
+        )
+        if not ok:
+            conn.close()
+            raise HTTPException(status_code=409, detail=msg)
+        conn.execute(
+            "UPDATE deal_state SET lifecycle_stage=?, updated_at=? WHERE deal_id=?",
+            (tgt_upper, utc_now_iso(), deal_id),
+        )
+        ev_hash = append_audit(
+            conn,
+            deal_id,
+            ver,
+            user.actor_id,
+            "LIFECYCLE_TRANSITION",
+            f"lifecycle:{cur_stage}->{tgt_upper}",
+            tgt_upper,
+            req.note or f"FSM transition {cur_stage} -> {tgt_upper}",
+        )
+        conn.close()
+        return {"deal_id": deal_id, "lifecycle_stage": tgt_upper, "audit_hash": ev_hash}
+
+    conn.close()
     try:
         new_stage = update_lifecycle_stage(deal_id, req.stage)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     conn = get_conn()
-    st = conn.execute("SELECT current_version FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
-    ver = st["current_version"] if st else "v1.0"
     append_audit(
         conn,
         deal_id,

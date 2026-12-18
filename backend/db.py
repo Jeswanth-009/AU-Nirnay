@@ -291,6 +291,19 @@ def init_all_tables(conn: Optional[sqlite3.Connection] = None) -> sqlite3.Connec
             PRIMARY KEY (doc_id, pdf_page)
         );
 
+        CREATE TABLE IF NOT EXISTS policy_evaluations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            deal_id TEXT NOT NULL,
+            version TEXT NOT NULL,
+            regime TEXT NOT NULL DEFAULT 'AU_SFB',
+            overall_status TEXT NOT NULL,
+            rules_json TEXT NOT NULL,
+            treasury_json TEXT NOT NULL,
+            bank_desk_provenance TEXT NOT NULL DEFAULT 'SANDBOX_SEED',
+            evaluated_at_utc TEXT NOT NULL,
+            UNIQUE(deal_id, version, regime)
+        );
+
         CREATE TABLE IF NOT EXISTS audit_events (
             seq_no INTEGER PRIMARY KEY AUTOINCREMENT,
             event_id TEXT UNIQUE NOT NULL,

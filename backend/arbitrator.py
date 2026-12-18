@@ -6,6 +6,8 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional, Tuple
 
+from backend.canonical_resolver import norm_basis
+
 # 6-Tier Source Hierarchy: (tier_rank, tie_breaker_priority) — lower is more authoritative
 DOC_HIERARCHY: Dict[str, Tuple[int, int]] = {
     "RHP": (1, 10),
@@ -56,12 +58,13 @@ def _format_val(dec: Optional[Decimal], raw_s: str, norm_unit: str) -> str:
 
 def detect_cross_doc_conflicts(conn: sqlite3.Connection, deal_id: str) -> List[Dict[str, Any]]:
     """
-    Scans all primary-evidence documents for a deal, groups extracted values by (field_name, period),
-    normalizes units, ranks competing sources via the 6-tier hierarchy, and returns live conflict exceptions.
+    Scans all primary-evidence documents for a deal, groups extracted values by
+    (field_name, period, reporting_basis), normalizes units, ranks competing sources
+    via the 6-tier hierarchy, and distinguishes FILING_REVISION from UNRESOLVED_CONFLICT.
     """
     rows = conn.execute(
         """
-        SELECT ef.field_name, ef.period, ef.raw_value, ef.unit, ef.printed_page, ef.pdf_page,
+        SELECT ef.field_name, ef.period, ef.basis, ef.raw_value, ef.unit, ef.printed_page, ef.pdf_page,
                d.doc_id, d.file_name, d.detected_type, d.filing_date, d.source_rank
         FROM extracted_fields ef
         JOIN documents d ON ef.source_doc_id = d.doc_id
@@ -71,16 +74,16 @@ def detect_cross_doc_conflicts(conn: sqlite3.Connection, deal_id: str) -> List[D
         (deal_id,),
     ).fetchall()
 
-    # Keep latest extraction per (field_name, period, doc_id)
-    grouped: Dict[Tuple[str, str], Dict[str, Dict[str, Any]]] = {}
+    # Keep latest extraction per (field_name, period, reporting_basis, doc_id)
+    grouped: Dict[Tuple[str, str, str], Dict[str, Dict[str, Any]]] = {}
     for r in rows:
-        key = (r["field_name"], r["period"])
+        key = (r["field_name"], r["period"], norm_basis(r["basis"]))
         by_doc = grouped.setdefault(key, {})
         if r["doc_id"] not in by_doc:
             by_doc[r["doc_id"]] = dict(r)
 
     conflicts: List[Dict[str, Any]] = []
-    for (fname, period), doc_map in sorted(grouped.items()):
+    for (fname, period, basis), doc_map in sorted(grouped.items()):
         if len(doc_map) < 2:
             continue
 
@@ -130,48 +133,55 @@ def detect_cross_doc_conflicts(conn: sqlite3.Connection, deal_id: str) -> List[D
         c0, c0_dec, c0_unit = disagreeing[0]
         c_disp = _format_val(c0_dec, c0["raw_value"], c0_unit)
 
+        basis_tag = f"[{basis}] " if basis != "UNSPECIFIED" else ""
         if "PUBLIC_SNAPSHOT" in types_involved:
             category = "PORTAL_CONFLICT"
+            exception_type = "UNRESOLVED_CONFLICT"
             severity = "HIGH"
             status = "OPEN"
             selected_val = None
             cond = (
-                f"{fname} ({period}) conflict: {winner['detected_type']} ({w_disp}) "
+                f"{fname} ({period}) {basis_tag}conflict: {winner['detected_type']} ({w_disp}) "
                 f"vs {c0['detected_type']} '{c0['file_name']}' ({c_disp}). Requires Maker adjudication."
             )
         elif same_prio_clash:
             category = "SAME_RANK_CONFLICT"
+            exception_type = "UNRESOLVED_CONFLICT"
             severity = "BLOCKER"
             status = "OPEN"
             selected_val = None
             cond = (
-                f"Equal-rank conflict on {fname} ({period}): {winner['file_name']} ({w_disp}) "
+                f"Equal-rank conflict on {fname} ({period}) {basis_tag}: {winner['file_name']} ({w_disp}) "
                 f"vs {c0['file_name']} ({c_disp}). Manual verification mandatory."
             )
-        elif types_involved <= {"RHP", "DRHP"}:
+        elif types_involved <= {"RHP", "POST_ANCHOR", "DRHP"} and "DRHP" in types_involved:
             category = "FILING_REVISION"
+            exception_type = "FILING_REVISION"
             severity = "MEDIUM"
             status = "AUTO_RESOLVED_BY_HIERARCHY"
             selected_val = f"{w_disp} ({winner['detected_type']} supersedes DRHP)"
             cond = (
-                f"DRHP-to-RHP revision on {fname} ({period}): DRHP ({c_disp}) -> RHP ({w_disp}). "
+                f"DRHP-to-RHP revision on {fname} ({period}) {basis_tag}: DRHP ({c_disp}) -> RHP ({w_disp}). "
                 f"Auto-selected authoritative RHP (Tier 1)."
             )
         else:
             category = "SOURCE_CONFLICT"
+            exception_type = "UNRESOLVED_CONFLICT"
             severity = "HIGH"
             status = "OPEN"
             selected_val = None
             cond = (
-                f"{fname} ({period}) variance between {winner['detected_type']} ({w_disp}) "
+                f"{fname} ({period}) {basis_tag}variance between {winner['detected_type']} ({w_disp}) "
                 f"and {c0['detected_type']} ({c_disp})."
             )
 
+        base_id = f"EX-CONF-{fname}-{period}-{basis}" if basis != "UNSPECIFIED" else f"EX-CONF-{fname}-{period}"
         conflicts.append(
             {
-                "base_id": f"EX-CONF-{fname}-{period}",
+                "base_id": base_id,
                 "origin": "SOURCE_ARBITRATOR",
                 "category": category,
+                "exception_type": exception_type,
                 "severity": severity,
                 "detected_condition": cond,
                 "competing_values_json": json.dumps(competing_json_list),
