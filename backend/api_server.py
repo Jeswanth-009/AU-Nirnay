@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
@@ -48,42 +48,94 @@ from backend.rhp_copilot import answer_rhp_question
 from backend.phase1_run import ingest_single_document
 from backend.phase2_engine import run_phase2
 from backend.phase3_ocr_and_ic import convert_docx_to_pdf, run_phase3, run_scanned_policy_ocr
+from backend.security import (
+    AuthUser,
+    assert_confidentiality_access,
+    assert_deal_access,
+    authenticate_user,
+    create_access_token,
+    get_current_user,
+    get_current_user_for_media,
+    init_auth_tables,
+    read_validated_upload,
+    require_roles,
+    revoke_token,
+)
 
 APP_MODE = os.getenv("APP_MODE", "LOCAL").upper()
 READONLY_ROLES = {"AUDITOR_READONLY", "AUDITOR", "GUEST"}
 
+init_auth_tables()
+
+DEFAULT_ORIGINS = (
+    "http://localhost:5173,"
+    "http://127.0.0.1:5173,"
+    "http://localhost:3000,"
+    "http://127.0.0.1:3000,"
+    "https://au-nirnay.vercel.app"
+)
+ALLOWED_ORIGINS = [
+    o.strip().rstrip("/")
+    for o in os.environ.get("ALLOWED_ORIGINS", DEFAULT_ORIGINS).split(",")
+    if o.strip()
+]
+
 app = FastAPI(title="AU Nirnay API", version="1.2.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
     expose_headers=["Accept-Ranges", "Content-Length", "Content-Range"],
 )
-
-
-def _resolve_role(role_val: Any, default: str = "MAKER") -> str:
-    """Safely unwraps FastAPI Header defaults when endpoints are called directly in Python/pytest."""
-    if isinstance(role_val, str) and role_val.strip():
-        return role_val.strip().upper()
-    return default
-
-
-def _require_writable(role_val: Any) -> str:
-    role = _resolve_role(role_val, "MAKER")
-    if role in READONLY_ROLES:
-        raise HTTPException(
-            status_code=403,
-            detail=f"RBAC Violation: Role '{role}' is read-only and cannot mutate deal state or artifacts.",
-        )
-    return role
 
 
 def _is_restricted_doc(doc: Dict[str, Any]) -> bool:
     conf = str(doc.get("confidentiality") or "").upper()
     lic = str(doc.get("license_flag") or "").upper()
     return conf == "RESTRICTED" or "RESTRICTED" in lic
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+@app.post("/api/v1/auth/login")
+def auth_login(req: LoginRequest) -> Dict[str, Any]:
+    user_row = authenticate_user(req.username, req.password)
+    if not user_row:
+        raise HTTPException(status_code=401, detail="Invalid credentials.")
+    token, exp, _jti = create_access_token(user_row)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "expires_at": exp,
+        "user": {
+            "actor_id": user_row["actor_id"],
+            "role": user_row["role"],
+            "display_name": user_row["display_name"],
+            "deal_scope": user_row["deal_scope"],
+        },
+    }
+
+
+@app.post("/api/v1/auth/logout")
+def auth_logout(user: AuthUser = Depends(get_current_user)) -> Dict[str, Any]:
+    revoke_token(user.jti, user.exp)
+    return {"status": "REVOKED", "actor_id": user.actor_id}
+
+
+@app.get("/api/v1/auth/me")
+def auth_me(user: AuthUser = Depends(get_current_user)) -> Dict[str, Any]:
+    return {
+        "actor_id": user.actor_id,
+        "role": user.role,
+        "display_name": user.display_name,
+        "deal_scope": user.deal_scope,
+        "exp": user.exp,
+    }
 
 
 @app.on_event("startup")
@@ -220,9 +272,12 @@ def get_profiles() -> Dict[str, Any]:
 
 
 @app.get("/api/v1/deals")
-def list_deals() -> Dict[str, Any]:
+def list_deals(user: AuthUser = Depends(get_current_user)) -> Dict[str, Any]:
     conn = get_conn()
     rows = [dict(r) for r in conn.execute("SELECT * FROM deal_state ORDER BY updated_at DESC")]
+    if user.deal_scope != "*":
+        allowed = {d.strip() for d in user.deal_scope.split(",") if d.strip()}
+        rows = [r for r in rows if r["deal_id"] in allowed]
     for r in rows:
         r["doc_count"] = conn.execute("SELECT COUNT(*) FROM documents WHERE deal_id=?", (r["deal_id"],)).fetchone()[0]
     conn.close()
@@ -232,10 +287,8 @@ def list_deals() -> Dict[str, Any]:
 @app.post("/api/v1/deals")
 def create_deal(
     req: CreateDealReq,
-    x_actor_id: str = Header("maker_dcm_01"),
-    x_actor_role: str = Header("MAKER"),
+    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
 ) -> Dict[str, Any]:
-    _require_writable(x_actor_role)
     clean_id = re.sub(r"[^A-Za-z0-9_-]", "-", req.deal_id.strip().upper())
     if len(clean_id) < 3:
         raise HTTPException(status_code=400, detail="deal_id must be at least 3 characters.")
@@ -250,7 +303,7 @@ def create_deal(
         raise HTTPException(status_code=409, detail=f"Deal '{clean_id}' already exists.")
 
     deal = ensure_deal(conn, clean_id, issuer_name=req.issuer_name.strip(), as_of_date=req.as_of_date.strip(), profile=prof, version="v1.0")
-    ev_hash = append_audit(conn, clean_id, "v1.0", x_actor_id, "CREATE_DEAL", clean_id, f"{req.issuer_name.strip()} ({prof})", "Created new IPO appraisal deal workspace")
+    ev_hash = append_audit(conn, clean_id, "v1.0", user.actor_id, "CREATE_DEAL", clean_id, f"{req.issuer_name.strip()} ({prof})", "Created new IPO appraisal deal workspace")
     conn.close()
     return {"deal": deal, "audit_hash": ev_hash}
 
@@ -259,10 +312,9 @@ def create_deal(
 def update_deal_profile(
     deal_id: str,
     req: ProfileUpdateReq,
-    x_actor_id: str = Header("maker_dcm_01"),
-    x_actor_role: str = Header("MAKER"),
+    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
 ) -> Dict[str, Any]:
-    _require_writable(x_actor_role)
+    assert_deal_access(user, deal_id)
     prof = req.profile.strip().upper()
     if prof not in ("MAINBOARD", "SME"):
         raise HTTPException(status_code=400, detail="profile must be MAINBOARD or SME")
@@ -273,9 +325,9 @@ def update_deal_profile(
         raise HTTPException(status_code=404, detail="Deal not found")
     conn.execute("UPDATE deal_state SET profile=?, updated_at=? WHERE deal_id=?", (prof, utc_now_iso(), deal_id))
     conn.commit()
-    append_audit(conn, deal_id, st["current_version"], x_actor_id, "SET_PROFILE", deal_id, prof, f"Switched IPO profile to {prof}")
+    append_audit(conn, deal_id, st["current_version"], user.actor_id, "SET_PROFILE", deal_id, prof, f"Switched IPO profile to {prof}")
     conn.close()
-    res = run_phase2(deal_id=deal_id, version=st["current_version"], actor_id=x_actor_id, verbose=False)
+    res = run_phase2(deal_id=deal_id, version=st["current_version"], actor_id=user.actor_id, verbose=False)
     return {"deal_id": deal_id, "profile": prof, "overall_policy": res["overall_policy"], "parity": f"{res['parity_passed']}/{res['parity_total']}"}
 
 
@@ -283,10 +335,9 @@ def update_deal_profile(
 def update_bank_mode(
     deal_id: str,
     req: BankModeUpdateReq,
-    x_actor_id: str = Header("maker_dcm_01"),
-    x_actor_role: str = Header("MAKER"),
+    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
 ) -> Dict[str, Any]:
-    _require_writable(x_actor_role)
+    assert_deal_access(user, deal_id)
     mode = req.bank_mode.strip().upper()
     if mode not in ("AU_SFB", "AU_UNIVERSAL_TRANSITION"):
         raise HTTPException(status_code=400, detail="bank_mode must be AU_SFB or AU_UNIVERSAL_TRANSITION")
@@ -298,11 +349,11 @@ def update_bank_mode(
     conn.execute("UPDATE deal_state SET bank_mode=?, updated_at=? WHERE deal_id=?", (mode, utc_now_iso(), deal_id))
     conn.commit()
     append_audit(
-        conn, deal_id, st["current_version"], x_actor_id, "SET_BANK_MODE", deal_id, mode,
+        conn, deal_id, st["current_version"], user.actor_id, "SET_BANK_MODE", deal_id, mode,
         f"Switched RBI CME governance mode to {mode}",
     )
     conn.close()
-    res = run_phase2(deal_id=deal_id, version=st["current_version"], actor_id=x_actor_id, verbose=False)
+    res = run_phase2(deal_id=deal_id, version=st["current_version"], actor_id=user.actor_id, verbose=False)
     return {
         "deal_id": deal_id,
         "bank_mode": mode,
@@ -315,10 +366,10 @@ def update_bank_mode(
 def ask_rhp_copilot(
     deal_id: str,
     req: CopilotAskReq,
-    x_actor_role: str = Header("MAKER"),
+    user: AuthUser = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    role = _resolve_role(x_actor_role, "MAKER")
-    exclude_restricted = (role in READONLY_ROLES) or (APP_MODE == "SANDBOX")
+    assert_deal_access(user, deal_id)
+    exclude_restricted = (user.role in READONLY_ROLES) or (APP_MODE == "SANDBOX")
     conn = get_conn()
     st = conn.execute("SELECT deal_id FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
     if not st:
@@ -343,10 +394,9 @@ def ask_rhp_copilot(
 def run_deal_pipeline(
     deal_id: str,
     req: RunPipelineReq,
-    x_actor_id: str = Header("maker_dcm_01"),
-    x_actor_role: str = Header("MAKER"),
+    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
 ) -> Dict[str, Any]:
-    _require_writable(x_actor_role)
+    assert_deal_access(user, deal_id)
     conn = get_conn()
     st = conn.execute("SELECT * FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
     if not st:
@@ -374,7 +424,7 @@ def run_deal_pipeline(
                     doc_id=drow["doc_id"],
                     doc_type_override=drow["detected_type"],
                     confidentiality=drow["confidentiality"],
-                    actor_id=x_actor_id,
+                    actor_id=user.actor_id,
                     retrieval_ts=drow.get("retrieval_ts"),
                     version_date=drow.get("version_date"),
                     source_owner=drow.get("source_owner") or "FILING",
@@ -386,11 +436,11 @@ def run_deal_pipeline(
     conn.close()
 
     t2 = time.perf_counter()
-    p2 = run_phase2(deal_id=deal_id, version=ver, actor_id=x_actor_id, verbose=False)
+    p2 = run_phase2(deal_id=deal_id, version=ver, actor_id=user.actor_id, verbose=False)
     timings["phase2_sec"] = round(time.perf_counter() - t2, 2)
 
     t3 = time.perf_counter()
-    p3 = run_phase3(deal_id=deal_id, version=ver, actor_id=x_actor_id, use_llm=req.use_llm, skip_ocr=False, reuse_narratives=False, verbose=False)
+    p3 = run_phase3(deal_id=deal_id, version=ver, actor_id=user.actor_id, use_llm=req.use_llm, skip_ocr=False, reuse_narratives=False, verbose=False)
     timings["phase3_sec"] = round(time.perf_counter() - t3, 2)
     timings["total_sec"] = round(time.perf_counter() - t0, 2)
 
@@ -406,8 +456,12 @@ def run_deal_pipeline(
 
 
 @app.get("/api/v1/deals/{deal_id}/summary")
-def get_deal_summary(deal_id: str, x_actor_role: str = Header("MAKER")) -> Dict[str, Any]:
-    role = _resolve_role(x_actor_role, "MAKER")
+def get_deal_summary(
+    deal_id: str,
+    user: AuthUser = Depends(get_current_user),
+) -> Dict[str, Any]:
+    assert_deal_access(user, deal_id)
+    role = user.role
     is_readonly = role in READONLY_ROLES
 
     conn = get_conn()
@@ -731,19 +785,19 @@ def get_deal_summary(deal_id: str, x_actor_role: str = Header("MAKER")) -> Dict[
 @app.get("/api/v1/documents/{doc_id}/stream")
 def stream_document(
     doc_id: str,
-    x_actor_role: str = Header("MAKER"),
-    actor_role: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user_for_media),
 ) -> FileResponse:
-    role = _resolve_role(actor_role or x_actor_role, "MAKER")
     conn = get_conn()
     row = conn.execute(
-        "SELECT storage_uri, file_name, confidentiality, license_flag FROM documents WHERE doc_id=?",
+        "SELECT deal_id, storage_uri, file_name, confidentiality, license_flag FROM documents WHERE doc_id=?",
         (doc_id,),
     ).fetchone()
     conn.close()
     if not row:
         raise HTTPException(status_code=404, detail="Document not found")
-    if (role in READONLY_ROLES or APP_MODE == "SANDBOX") and _is_restricted_doc(dict(row)):
+    assert_deal_access(user, row["deal_id"])
+    assert_confidentiality_access(user, row["confidentiality"])
+    if (user.role in READONLY_ROLES or APP_MODE == "SANDBOX") and _is_restricted_doc(dict(row)):
         raise HTTPException(
             status_code=403,
             detail="Confidentiality Guard: RESTRICTED document stream is blocked for AUDITOR_READONLY or Public SANDBOX mode.",
@@ -755,11 +809,34 @@ def stream_document(
 
 
 @app.get("/api/v1/crops/{filename}")
-def get_crop_image(filename: str) -> FileResponse:
-    path = CROPS_DIR / Path(filename).name
-    if not path.exists():
+def get_crop_image(
+    filename: str,
+    user: AuthUser = Depends(get_current_user_for_media),
+) -> FileResponse:
+    safe_name = Path(filename).name
+    target = (CROPS_DIR / safe_name).resolve()
+    if not target.is_relative_to(CROPS_DIR.resolve()):
+        raise HTTPException(status_code=400, detail="Path traversal blocked.")
+
+    conn = get_conn()
+    row = conn.execute(
+        """
+        SELECT o.deal_id, d.confidentiality
+        FROM ocr_review_items o
+        LEFT JOIN documents d ON o.deal_id = d.deal_id AND o.source_file = d.file_name
+        WHERE o.crop_png_path LIKE ?
+        LIMIT 1
+        """,
+        (f"%{safe_name}",),
+    ).fetchone()
+    conn.close()
+    if row:
+        assert_deal_access(user, row["deal_id"])
+        assert_confidentiality_access(user, row["confidentiality"] or "PUBLIC")
+
+    if not target.exists():
         raise HTTPException(status_code=404, detail="Crop PNG not found")
-    return FileResponse(path, media_type="image/png")
+    return FileResponse(target, media_type="image/png")
 
 
 @app.post("/api/v1/deals/{deal_id}/ingest")
@@ -773,16 +850,16 @@ async def ingest_document(
     source_owner: str = Form("FILING"),
     primary_evidence_allowed: bool = Form(True),
     license_flag: str = Form("STANDARD"),
-    x_actor_id: str = Header("maker_dcm_01"),
-    x_actor_role: str = Header("MAKER"),
+    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
 ) -> Dict[str, Any]:
-    _require_writable(x_actor_role)
+    assert_deal_access(user, deal_id)
     if APP_MODE == "SANDBOX" and confidentiality.upper() == "RESTRICTED":
         raise HTTPException(status_code=403, detail="RESTRICTED uploads blocked in Public Sandbox.")
 
-    content = await file.read()
-    safe_name = Path(file.filename or "upload.bin").name
-    dest = UPLOAD_DIR / f"{uuid.uuid4().hex[:6]}_{safe_name}"
+    safe_name, content = await read_validated_upload(file)
+    dest = (UPLOAD_DIR / f"{uuid.uuid4().hex[:6]}_{safe_name}").resolve()
+    if not dest.is_relative_to(UPLOAD_DIR.resolve()):
+        raise HTTPException(status_code=400, detail="Path traversal blocked.")
     dest.write_bytes(content)
 
     conn = get_conn()
@@ -794,7 +871,7 @@ async def ingest_document(
         version=st["current_version"],
         doc_type_override=doc_type,
         confidentiality=confidentiality,
-        actor_id=x_actor_id,
+        actor_id=user.actor_id,
         retrieval_ts=retrieval_ts,
         version_date=version_date,
         source_owner=source_owner,
@@ -810,10 +887,9 @@ async def ingest_document(
 def simulate_bid(
     deal_id: str,
     req: SimulateBidReq,
-    x_actor_id: str = Header("maker_dcm_01"),
-    x_actor_role: str = Header("MAKER"),
+    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
 ) -> Dict[str, Any]:
-    _require_writable(x_actor_role)
+    assert_deal_access(user, deal_id)
     conn = get_conn()
     st = conn.execute("SELECT * FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
     if not st:
@@ -846,13 +922,13 @@ def simulate_bid(
     )
     conn.commit()
     append_audit(
-        conn, deal_id, st["current_version"], x_actor_id, "SIMULATE_BID", deal_id,
+        conn, deal_id, st["current_version"], user.actor_id, "SIMULATE_BID", deal_id,
         f"Bid={req.proposed_bid_cr:.2f} Cr | Route={route} | Waiver={req.stop_loss_waiver}",
         "Updated proposed bid & route for live Policy/CME evaluation",
     )
     conn.close()
 
-    res = run_phase2(deal_id=deal_id, version=st["current_version"], actor_id=x_actor_id, verbose=False)
+    res = run_phase2(deal_id=deal_id, version=st["current_version"], actor_id=user.actor_id, verbose=False)
     return {
         "deal_id": deal_id,
         "version": st["current_version"],
@@ -866,15 +942,14 @@ def simulate_bid(
 def verify_ocr_item(
     item_id: str,
     req: OcrVerifyReq,
-    x_actor_id: str = Header("maker_dcm_01"),
-    x_actor_role: str = Header("MAKER"),
+    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
 ) -> Dict[str, Any]:
-    _require_writable(x_actor_role)
     conn = get_conn()
     row = conn.execute("SELECT * FROM ocr_review_items WHERE item_id=?", (item_id,)).fetchone()
     if not row:
         conn.close()
         raise HTTPException(status_code=404, detail="OCR item not found")
+    assert_deal_access(user, row["deal_id"])
 
     new_status = "HUMAN_VERIFIED" if req.action.upper() == "CONFIRM" else "REJECTED_REENTERED"
     now_ts = utc_now_iso()
@@ -884,7 +959,7 @@ def verify_ocr_item(
         SET extracted_value=?, clause_anchor=?, validation_status=?, reviewer_id=?, reviewer_reason=?, updated_at=?
         WHERE item_id=?
         """,
-        (req.confirmed_value, req.clause_anchor, new_status, x_actor_id, req.reason, now_ts, item_id),
+        (req.confirmed_value, req.clause_anchor, new_status, user.actor_id, req.reason, now_ts, item_id),
     )
 
     override_recorded = False
@@ -912,13 +987,13 @@ def verify_ocr_item(
                     (
                         f"OVR-{uuid.uuid4().hex[:8].upper()}", row["deal_id"], next_minor_version(row["version"]),
                         field_name, period, orig_val, req.confirmed_value.strip(), unit,
-                        x_actor_id, req.reason, now_ts,
+                        user.actor_id, req.reason, now_ts,
                     ),
                 )
                 override_recorded = True
 
     ev_hash = append_audit(
-        conn, row["deal_id"], row["version"], x_actor_id,
+        conn, row["deal_id"], row["version"], user.actor_id,
         "OCR_VERIFY", item_id, req.confirmed_value,
         f"{req.reason} (override={override_recorded})",
     )
@@ -935,15 +1010,14 @@ def verify_ocr_item(
 def resolve_exception(
     exception_id: str,
     req: ExceptionResolveReq,
-    x_actor_id: str = Header("maker_dcm_01"),
-    x_actor_role: str = Header("MAKER"),
+    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
 ) -> Dict[str, Any]:
-    _require_writable(x_actor_role)
     conn = get_conn()
     row = conn.execute("SELECT * FROM exceptions WHERE exception_id=? ORDER BY version DESC LIMIT 1", (exception_id,)).fetchone()
     if not row:
         conn.close()
         raise HTTPException(status_code=404, detail="Exception not found")
+    assert_deal_access(user, row["deal_id"])
 
     now_ts = utc_now_iso()
     conn.execute(
@@ -952,19 +1026,19 @@ def resolve_exception(
         SET selected_value=?, adjudication_status='RESOLVED', reviewer_id=?, rationale=?, resolved_at=?
         WHERE exception_id=? AND version=?
         """,
-        (f"{req.selected_value} ({req.selected_source})", x_actor_id, req.rationale, now_ts, exception_id, row["version"]),
+        (f"{req.selected_value} ({req.selected_source})", user.actor_id, req.rationale, now_ts, exception_id, row["version"]),
     )
 
     watermark_applied = False
     if row["category"] == "STALE_SNAPSHOT":
         choice = req.selected_value.upper()
         if "WATERMARK" in choice or "PROCEED" in choice:
-            note = f"STALE MARKET DATA WATERMARK — Approved by {x_actor_id} ({now_ts[:10]}): {req.rationale}"
+            note = f"STALE MARKET DATA WATERMARK — Approved by {user.actor_id} ({now_ts[:10]}): {req.rationale}"
             conn.execute(
                 "UPDATE deal_state SET stale_watermark=1, stale_watermark_note=?, updated_at=? WHERE deal_id=?",
                 (note, now_ts, row["deal_id"]),
             )
-            append_audit(conn, row["deal_id"], row["version"], x_actor_id, "STALE_WATERMARK_APPLIED", exception_id, "WATERMARK=ON", req.rationale)
+            append_audit(conn, row["deal_id"], row["version"], user.actor_id, "STALE_WATERMARK_APPLIED", exception_id, "WATERMARK=ON", req.rationale)
             watermark_applied = True
         elif "EXCLUDE" in choice:
             base_id = exception_id.split("@")[0]
@@ -973,9 +1047,9 @@ def resolve_exception(
                 "UPDATE documents SET primary_evidence_allowed=0 WHERE deal_id=? AND doc_id=?",
                 (row["deal_id"], stale_doc_id),
             )
-            append_audit(conn, row["deal_id"], row["version"], x_actor_id, "STALE_DOC_EXCLUDED", stale_doc_id, "primary_evidence_allowed=0", req.rationale)
+            append_audit(conn, row["deal_id"], row["version"], user.actor_id, "STALE_DOC_EXCLUDED", stale_doc_id, "primary_evidence_allowed=0", req.rationale)
 
-    ev_hash = append_audit(conn, row["deal_id"], row["version"], x_actor_id, "RESOLVE_EXCEPTION", exception_id, req.selected_value, req.rationale)
+    ev_hash = append_audit(conn, row["deal_id"], row["version"], user.actor_id, "RESOLVE_EXCEPTION", exception_id, req.selected_value, req.rationale)
     conn.close()
     return {
         "exception_id": exception_id,
@@ -990,19 +1064,18 @@ def resolve_exception(
 def add_comment(
     deal_id: str,
     req: CommentReq,
-    x_actor_id: str = Header("maker_dcm_01"),
-    x_actor_role: str = Header("MAKER"),
+    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
 ) -> Dict[str, Any]:
-    role = _require_writable(x_actor_role)
+    assert_deal_access(user, deal_id)
     conn = get_conn()
     cid = f"CMT-{uuid.uuid4().hex[:8].upper()}"
     now_ts = utc_now_iso()
     conn.execute(
         "INSERT INTO reviewer_comments VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (cid, deal_id, req.target_type, req.target_id, x_actor_id, role, req.body, now_ts),
+        (cid, deal_id, req.target_type, req.target_id, user.actor_id, user.role, req.body, now_ts),
     )
     st = ensure_deal(conn, deal_id)
-    ev_hash = append_audit(conn, deal_id, st["current_version"], x_actor_id, "ADD_COMMENT", f"{req.target_type}:{req.target_id}", req.body[:80], "Threaded reviewer comment")
+    ev_hash = append_audit(conn, deal_id, st["current_version"], user.actor_id, "ADD_COMMENT", f"{req.target_type}:{req.target_id}", req.body[:80], "Threaded reviewer comment")
     conn.close()
     return {"comment_id": cid, "created_at": now_ts, "audit_hash": ev_hash}
 
@@ -1012,10 +1085,9 @@ def review_ic_section(
     deal_id: str,
     section_id: str,
     req: IcSectionReviewReq,
-    x_actor_id: str = Header("maker_dcm_01"),
-    x_actor_role: str = Header("MAKER"),
+    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
 ) -> Dict[str, Any]:
-    role = _require_writable(x_actor_role)
+    assert_deal_access(user, deal_id)
     status = req.reviewer_status.strip().upper()
     if status not in ("APPROVED", "NEEDS_REVISION", "PENDING"):
         raise HTTPException(status_code=400, detail="reviewer_status must be APPROVED, NEEDS_REVISION, or PENDING")
@@ -1037,8 +1109,8 @@ def review_ic_section(
         (status, deal_id, section_id),
     )
     ev_hash = append_audit(
-        conn, deal_id, row["version"], x_actor_id, "REVIEW_IC_SECTION", section_id,
-        f"{status} ({role})", req.note or f"Section {row['section_number']} marked {status}",
+        conn, deal_id, row["version"], user.actor_id, "REVIEW_IC_SECTION", section_id,
+        f"{status} ({user.role})", req.note or f"Section {row['section_number']} marked {status}",
     )
     conn.close()
     return {"section_id": section_id, "reviewer_status": status, "audit_hash": ev_hash}
@@ -1048,10 +1120,9 @@ def review_ic_section(
 def add_field_override(
     deal_id: str,
     req: FieldOverrideReq,
-    x_actor_id: str = Header("maker_dcm_01"),
-    x_actor_role: str = Header("MAKER"),
+    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
 ) -> Dict[str, Any]:
-    _require_writable(x_actor_role)
+    assert_deal_access(user, deal_id)
     if not req.reason.strip():
         raise HTTPException(status_code=400, detail="Mandatory reason required for field override.")
     conn = get_conn()
@@ -1078,10 +1149,10 @@ def add_field_override(
             (override_id, deal_id, version, field_name, period, original_value, override_value, unit, reviewer_id, reason, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (oid, deal_id, target_ver, fname, period, orig_val, req.override_value.strip(), unit, x_actor_id, req.reason.strip(), now_ts),
+        (oid, deal_id, target_ver, fname, period, orig_val, req.override_value.strip(), unit, user.actor_id, req.reason.strip(), now_ts),
     )
     ev_hash = append_audit(
-        conn, deal_id, target_ver, x_actor_id, "FIELD_OVERRIDE", f"{fname}:{period}",
+        conn, deal_id, target_ver, user.actor_id, "FIELD_OVERRIDE", f"{fname}:{period}",
         f"{orig_val or 'MISSING'} -> {req.override_value.strip()} {unit}", req.reason.strip(),
     )
     conn.close()
@@ -1161,10 +1232,9 @@ def compute_version_diff(conn, deal_id: str, from_ver: str, to_ver: str) -> Dict
 def regenerate_version(
     deal_id: str,
     req: RegenerateReq,
-    x_actor_id: str = Header("maker_dcm_01"),
-    x_actor_role: str = Header("MAKER"),
+    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
 ) -> Dict[str, Any]:
-    _require_writable(x_actor_role)
+    assert_deal_access(user, deal_id)
     conn = get_conn()
     st = conn.execute("SELECT * FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
     if not st:
@@ -1174,11 +1244,11 @@ def regenerate_version(
     new_ver = next_minor_version(old_ver)
     conn.close()
 
-    p2 = run_phase2(deal_id=deal_id, version=new_ver, actor_id=x_actor_id, verbose=False)
+    p2 = run_phase2(deal_id=deal_id, version=new_ver, actor_id=user.actor_id, verbose=False)
     p3 = run_phase3(
         deal_id=deal_id,
         version=new_ver,
-        actor_id=x_actor_id,
+        actor_id=user.actor_id,
         use_llm=req.use_llm,
         skip_ocr=True,
         reuse_narratives=True,
@@ -1200,7 +1270,7 @@ def regenerate_version(
         deal_id=deal_id,
         version=new_ver,
         parent_version=old_ver,
-        created_by=x_actor_id,
+        created_by=user.actor_id,
         reason=req.reason,
         parity_summary=parity_str,
         overall_policy=p2["overall_policy"],
@@ -1209,10 +1279,10 @@ def regenerate_version(
     )
     conn.execute(
         "UPDATE deal_state SET current_version=?, overall_policy_status=?, approval_status='MAKER_SUBMITTED', maker_id=?, checker_id=NULL, updated_at=? WHERE deal_id=?",
-        (new_ver, p2["overall_policy"], x_actor_id, utc_now_iso(), deal_id),
+        (new_ver, p2["overall_policy"], user.actor_id, utc_now_iso(), deal_id),
     )
     ev_hash = append_audit(
-        conn, deal_id, new_ver, x_actor_id, "REGENERATE_ADDITIVE", deal_id,
+        conn, deal_id, new_ver, user.actor_id, "REGENERATE_ADDITIVE", deal_id,
         f"{old_ver} -> {new_ver} | Parity {parity_str} | Policy={p2['overall_policy']} | "
         f"MetricsChanged={len(diff['metrics_changed'])}, ExcChanged={len(diff['exceptions_changed'])}",
         req.reason,
@@ -1231,7 +1301,8 @@ def regenerate_version(
 
 
 @app.get("/api/v1/deals/{deal_id}/versions")
-def list_deal_versions(deal_id: str) -> Dict[str, Any]:
+def list_deal_versions(deal_id: str, user: AuthUser = Depends(get_current_user)) -> Dict[str, Any]:
+    assert_deal_access(user, deal_id)
     conn = get_conn()
     rows = [dict(r) for r in conn.execute("SELECT * FROM deal_versions WHERE deal_id=? ORDER BY created_at DESC", (deal_id,))]
     conn.close()
@@ -1242,7 +1313,13 @@ def list_deal_versions(deal_id: str) -> Dict[str, Any]:
 
 
 @app.get("/api/v1/deals/{deal_id}/diff")
-def get_deal_diff(deal_id: str, from_ver: str = "v1.0", to_ver: Optional[str] = None) -> Dict[str, Any]:
+def get_deal_diff(
+    deal_id: str,
+    from_ver: str = "v1.0",
+    to_ver: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+) -> Dict[str, Any]:
+    assert_deal_access(user, deal_id)
     conn = get_conn()
     st = conn.execute("SELECT current_version FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
     if not st:
@@ -1258,36 +1335,41 @@ def get_deal_diff(deal_id: str, from_ver: str = "v1.0", to_ver: Optional[str] = 
 def checker_approve(
     deal_id: str,
     req: ApproveReq,
-    x_actor_id: str = Header("checker_dcm_02"),
-    x_actor_role: str = Header("CHECKER"),
+    user: AuthUser = Depends(require_roles("CHECKER")),
 ) -> Dict[str, Any]:
-    role = _require_writable(x_actor_role)
+    assert_deal_access(user, deal_id)
     conn = get_conn()
     st = conn.execute("SELECT * FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
     if not st:
         conn.close()
         raise HTTPException(status_code=404, detail="Deal not found")
-    if role != "CHECKER":
-        conn.close()
-        raise HTTPException(status_code=403, detail="Only a CHECKER role can lock final approval.")
-    if st["maker_id"] and x_actor_id == st["maker_id"]:
+    if st["maker_id"] and user.actor_id == st["maker_id"]:
         conn.close()
         raise HTTPException(
             status_code=409,
-            detail=f"4-Eyes Governance Violation: checker_id ('{x_actor_id}') cannot equal maker_id ('{st['maker_id']}').",
+            detail=f"4-Eyes Governance Violation: checker_id ('{user.actor_id}') cannot equal maker_id ('{st['maker_id']}').",
         )
 
     conn.execute(
         "UPDATE deal_state SET approval_status='CHECKER_APPROVED', checker_id=?, updated_at=? WHERE deal_id=?",
-        (x_actor_id, utc_now_iso(), deal_id),
+        (user.actor_id, utc_now_iso(), deal_id),
     )
-    ev_hash = append_audit(conn, deal_id, st["current_version"], x_actor_id, "CHECKER_APPROVE", deal_id, "CHECKER_APPROVED", req.approval_note)
+    ev_hash = append_audit(conn, deal_id, st["current_version"], user.actor_id, "CHECKER_APPROVE", deal_id, "CHECKER_APPROVED", req.approval_note)
     conn.close()
-    return {"deal_id": deal_id, "version": st["current_version"], "approval_status": "CHECKER_APPROVED", "checker_id": x_actor_id, "audit_hash": ev_hash}
+    return {"deal_id": deal_id, "version": st["current_version"], "approval_status": "CHECKER_APPROVED", "checker_id": user.actor_id, "audit_hash": ev_hash}
 
 
 @app.get("/api/v1/deals/{deal_id}/download/{artifact}")
-def download_artifact(deal_id: str, artifact: str, version: Optional[str] = None) -> Any:
+def download_artifact(
+    deal_id: str,
+    artifact: str,
+    version: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user_for_media),
+) -> Any:
+    assert_deal_access(user, deal_id)
+    allowed_artifacts = {"excel", "ic_note", "ic_note_pdf", "exceptions", "exceptions_csv", "audit_json", "audit_csv"}
+    if artifact not in allowed_artifacts:
+        raise HTTPException(status_code=400, detail="Unknown artifact type")
     conn = get_conn()
     st = conn.execute("SELECT current_version FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
     ver = version or (st["current_version"] if st else "v1.0")

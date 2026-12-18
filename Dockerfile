@@ -27,11 +27,16 @@ COPY config/ ./config/
 RUN mkdir -p data/tonbo data/substitutes data/uploads data/sandbox_demo artifacts/crops artifacts/charts
 COPY data/tonbo/ ./data/tonbo/
 
-# Pre-bake the 3-document Sandbox deal (APEX-AERO-2026) at build time so Render 512MB runtime
-# boots in ~4 seconds with zero OOM risk and all 3 charts + LibreOffice parity ready on disk
+# Pre-bake the Sandbox DB at build time, then lock down permissions and switch to non-root appuser
 RUN APP_MODE=SANDBOX python -c "from backend.bootstrap_sandbox import bootstrap_if_empty; print(bootstrap_if_empty('SANDBOX'))" \
-    && chmod -R 777 /app/data /app/artifacts /app
+    && useradd -m -u 10001 -s /usr/sbin/nologin appuser \
+    && chown -R root:root /app \
+    && chmod -R a-w /app/backend /app/config \
+    && chown -R appuser:appuser /app/data /app/artifacts \
+    && (chown appuser:appuser /app/au_nirnay.db* 2>/dev/null || true) \
+    && chmod -R 750 /app/data /app/artifacts
 
+USER appuser
 EXPOSE 7860
 
 CMD ["sh", "-c", "uvicorn backend.api_server:app --host 0.0.0.0 --port ${PORT:-7860}"]

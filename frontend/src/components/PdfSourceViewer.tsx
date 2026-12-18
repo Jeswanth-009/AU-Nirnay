@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import * as pdfjsLib from "pdfjs-dist";
-import { API_BASE, type LineageField } from "../api";
+import { API_BASE, withAuthToken, type LineageField } from "../api";
 
 // Served directly from frontend/public/pdf.worker.min.mjs (exact version match)
 pdfjsLib.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
@@ -53,7 +53,7 @@ export const PdfSourceViewer: React.FC<Props> = ({ field }) => {
         const url = `${API_BASE}/api/v1/documents/${field.source_doc_id}/stream`;
         let pdf = pdfCache.current.get(url);
         if (!pdf) {
-          const loadingTask = pdfjsLib.getDocument({ url });
+          const loadingTask = pdfjsLib.getDocument({ url: withAuthToken(url) });
           pdf = await loadingTask.promise;
           pdfCache.current.set(url, pdf);
         }

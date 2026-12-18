@@ -347,24 +347,26 @@ def test_tc07_stop_loss_anchor_lockin_conflict(isolated_workspace: Dict[str, Any
 # ---------------------------------------------------------------------------
 # TC-08 .. TC-10: 4-Eyes Governance, Additive v1.1 Recompile & SHA-256 Tamper
 # ---------------------------------------------------------------------------
+def _auth_headers(client: TestClient, username: str, password: str) -> Dict[str, str]:
+    r = client.post("/api/v1/auth/login", json={"username": username, "password": password})
+    assert r.status_code == 200, r.text
+    return {"Authorization": f"Bearer {r.json()['access_token']}"}
+
+
 def test_tc08_four_eyes_approval_lock(isolated_workspace: Dict[str, Any]) -> None:
     """TC-08: 4-Eyes returns 409 when checker_id == maker_id, 403 for MAKER/AUDITOR, 200 for distinct CHECKER."""
     deal_id = isolated_workspace["deal_id"]
     client = TestClient(api_mod.app)
 
-    # Same actor as maker_id ('maker_dcm_01') attempting Checker sign-off -> 409 Conflict
-    r_same = client.post(
-        f"/api/v1/deals/{deal_id}/approve",
-        json={"approval_note": "Self-approval attempt"},
-        headers={"X-Actor-Id": "maker_dcm_01", "X-Actor-Role": "CHECKER"},
-    )
-    assert r_same.status_code == 409
+    maker_hdrs = _auth_headers(client, "maker_dcm_01", "AU-Maker#2026")
+    aud_hdrs = _auth_headers(client, "auditor_acb_01", "AU-Auditor#2026")
+    chk_hdrs = _auth_headers(client, "checker_dcm_02", "AU-Checker#2026")
 
     # MAKER role attempting approval -> 403 Forbidden
     r_maker = client.post(
         f"/api/v1/deals/{deal_id}/approve",
         json={"approval_note": "Maker approval attempt"},
-        headers={"X-Actor-Id": "maker_dcm_02", "X-Actor-Role": "MAKER"},
+        headers=maker_hdrs,
     )
     assert r_maker.status_code == 403
 
@@ -372,15 +374,31 @@ def test_tc08_four_eyes_approval_lock(isolated_workspace: Dict[str, Any]) -> Non
     r_aud = client.post(
         f"/api/v1/deals/{deal_id}/approve",
         json={"approval_note": "Auditor attempt"},
-        headers={"X-Actor-Id": "auditor_ro_01", "X-Actor-Role": "AUDITOR_READONLY"},
+        headers=aud_hdrs,
     )
     assert r_aud.status_code == 403
 
-    # Distinct CHECKER -> 200 OK
+    # Same actor as maker_id attempting Checker sign-off -> 409 Conflict
+    conn = db_mod.get_conn()
+    conn.execute("UPDATE deal_state SET maker_id='checker_dcm_02' WHERE deal_id=?", (deal_id,))
+    conn.commit()
+    conn.close()
+    r_same = client.post(
+        f"/api/v1/deals/{deal_id}/approve",
+        json={"approval_note": "Self-approval attempt"},
+        headers=chk_hdrs,
+    )
+    assert r_same.status_code == 409
+
+    # Restore distinct maker_id and approve as CHECKER -> 200 OK
+    conn = db_mod.get_conn()
+    conn.execute("UPDATE deal_state SET maker_id='maker_dcm_01' WHERE deal_id=?", (deal_id,))
+    conn.commit()
+    conn.close()
     r_ok = client.post(
         f"/api/v1/deals/{deal_id}/approve",
         json={"approval_note": "Independent Checker verified all gates"},
-        headers={"X-Actor-Id": "checker_dcm_02", "X-Actor-Role": "CHECKER"},
+        headers=chk_hdrs,
     )
     assert r_ok.status_code == 200
     assert r_ok.json()["approval_status"] == "CHECKER_APPROVED"
@@ -401,10 +419,11 @@ def test_tc09_additive_v11_regeneration_preserves_v10_immutability(isolated_work
     docx_hash_before = db_mod.sha256_file(v10_docx)
 
     client = TestClient(api_mod.app)
+    maker_hdrs = _auth_headers(client, "maker_dcm_01", "AU-Maker#2026")
     r_ov = client.post(
         f"/api/v1/deals/{deal_id}/overrides",
         json={"field_name": "FLOOR_PRICE", "period": "AS_OF_OFFER", "override_value": "665", "unit": "INR", "reason": "Price Band Ad"},
-        headers={"X-Actor-Id": "maker_dcm_01", "X-Actor-Role": "MAKER"},
+        headers=maker_hdrs,
     )
     assert r_ov.status_code == 200
     assert r_ov.json()["applies_to_version"] == "v1.1"
@@ -412,7 +431,7 @@ def test_tc09_additive_v11_regeneration_preserves_v10_immutability(isolated_work
     r_reg = client.post(
         f"/api/v1/deals/{deal_id}/regenerate",
         json={"reason": "Apply Floor Price 665 override", "use_llm": False},
-        headers={"X-Actor-Id": "maker_dcm_01", "X-Actor-Role": "MAKER"},
+        headers=maker_hdrs,
     )
     assert r_reg.status_code == 200
     body = r_reg.json()
@@ -481,10 +500,11 @@ def test_tc11_auto_unit_lakhs_and_copilot_governance_guard(isolated_workspace: D
     deal_id = isolated_workspace["deal_id"]
     p2_mod.run_phase2(deal_id=deal_id, version="v1.0", actor_id="pytest_bot", verbose=False)
     client = TestClient(api_mod.app)
+    maker_hdrs = _auth_headers(client, "maker_dcm_01", "AU-Maker#2026")
     r = client.post(
         f"/api/v1/deals/{deal_id}/ask",
         json={"question": "Should AU Bank bid in this IPO?", "use_llm": False},
-        headers={"X-Actor-Role": "MAKER"},
+        headers=maker_hdrs,
     )
     assert r.status_code == 200
     body = r.json()
@@ -759,3 +779,97 @@ def test_tc19_phase1_fail_closed_three_state_and_zero_tonbo_fallbacks():
     wc_missing = compute_working_capital_cycle(inv, rec, pay_missing, rev, cogs)
     assert wc_missing["DPO"]["guard_status"] == "MISSING_INPUT"
     assert wc_missing["CCC"]["guard_status"] == "MISSING_INPUT"
+
+
+def test_tc20_jwt_auth_blocks_spoofed_checker_headers_and_revoked_tokens():
+    """
+    TC-20 (Security Gate):
+      1. Unauthenticated requests to deal summary & approval routes return HTTP 401.
+      2. A Maker JWT attempting to spoof 'X-Actor-Role: CHECKER' & 'X-Actor-Id: fake_checker'
+         is strictly rejected with HTTP 403 (server resolves role solely from verified JWT).
+      3. Logout revokes the token's JTI immediately (subsequent calls return HTTP 401).
+      4. AUDITOR_READONLY JWT is blocked from mutating endpoints (HTTP 403).
+    """
+    from backend.api_server import app
+
+    client = TestClient(app)
+
+    assert client.get("/api/v1/deals/TONBO-2026/summary").status_code == 401
+
+    maker_hdrs = _auth_headers(client, "maker_dcm_01", "AU-Maker#2026")
+    spoof_hdrs = {
+        **maker_hdrs,
+        "X-Actor-Id": "fake_checker",
+        "X-Actor-Role": "CHECKER",
+    }
+    me = client.get("/api/v1/auth/me", headers=spoof_hdrs)
+    assert me.status_code == 200
+    assert me.json()["actor_id"] == "maker_dcm_01"
+    assert me.json()["role"] == "MAKER"
+
+    r_approve = client.post(
+        "/api/v1/deals/TONBO-2026/approve",
+        json={"approval_note": "Spoof attempt"},
+        headers=spoof_hdrs,
+    )
+    assert r_approve.status_code == 403
+
+    assert client.post("/api/v1/auth/logout", headers=maker_hdrs).status_code == 200
+    assert client.get("/api/v1/auth/me", headers=maker_hdrs).status_code == 401
+
+    auditor_hdrs = _auth_headers(client, "auditor_acb_01", "AU-Auditor#2026")
+    r_sim = client.post(
+        "/api/v1/deals/TONBO-2026/simulate-bid",
+        json={"proposed_bid_cr": 100.0},
+        headers=auditor_hdrs,
+    )
+    assert r_sim.status_code == 403
+
+
+def test_tc21_protected_downloads_crops_and_upload_magic_bytes():
+    """
+    TC-21 (Endpoint & Upload Gate):
+      1. Unauthenticated /crops and /download routes return HTTP 401.
+      2. Spoofed non-PDF bytes uploaded as .pdf are rejected with HTTP 400.
+      3. Disallowed file extension (.exe) is rejected with HTTP 400.
+      4. Oversized upload exceeding MAX_UPLOAD_BYTES returns HTTP 413.
+    """
+    import backend.security as sec_mod
+    from backend.api_server import app
+
+    client = TestClient(app)
+
+    assert client.get("/api/v1/crops/any_crop.png").status_code == 401
+    assert client.get("/api/v1/deals/TONBO-2026/download/excel").status_code == 401
+
+    maker_hdrs = _auth_headers(client, "maker_dcm_01", "AU-Maker#2026")
+
+    r_bad_pdf = client.post(
+        "/api/v1/deals/TONBO-2026/ingest",
+        files={"file": ("spoofed.pdf", b"NOT_A_REAL_PDF_HEADER_12345", "application/pdf")},
+        data={"doc_type": "AUTO", "confidentiality": "PUBLIC"},
+        headers=maker_hdrs,
+    )
+    assert r_bad_pdf.status_code == 400
+    assert "PDF signature" in r_bad_pdf.text
+
+    r_bad_ext = client.post(
+        "/api/v1/deals/TONBO-2026/ingest",
+        files={"file": ("malware.exe", b"MZ\x90\x00", "application/octet-stream")},
+        data={"doc_type": "AUTO", "confidentiality": "PUBLIC"},
+        headers=maker_hdrs,
+    )
+    assert r_bad_ext.status_code == 400
+
+    orig_max = sec_mod.MAX_UPLOAD_BYTES
+    sec_mod.MAX_UPLOAD_BYTES = 1024
+    try:
+        r_big = client.post(
+            "/api/v1/deals/TONBO-2026/ingest",
+            files={"file": ("oversized.pdf", b"%PDF-1.7\n" + (b"A" * 2048), "application/pdf")},
+            data={"doc_type": "AUTO", "confidentiality": "PUBLIC"},
+            headers=maker_hdrs,
+        )
+        assert r_big.status_code == 413
+    finally:
+        sec_mod.MAX_UPLOAD_BYTES = orig_max

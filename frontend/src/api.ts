@@ -368,8 +368,57 @@ export interface AuPolicySuite {
   };
 }
 
+let _accessToken: string | null = null;
+
+export const DEMO_PERSONA_CREDENTIALS: Record<ActorRole, { username: string; password: string }> = {
+  MAKER: { username: "maker_dcm_01", password: import.meta.env.VITE_MAKER_PASS || "AU-Maker#2026" },
+  CHECKER: { username: "checker_dcm_02", password: import.meta.env.VITE_CHECKER_PASS || "AU-Checker#2026" },
+  AUDITOR_READONLY: { username: "auditor_acb_01", password: import.meta.env.VITE_AUDITOR_PASS || "AU-Auditor#2026" },
+};
+
+export function getAccessToken(): string | null {
+  return _accessToken;
+}
+
+export function withAuthToken(url: string): string {
+  if (!_accessToken) return url;
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}token=${encodeURIComponent(_accessToken)}`;
+}
+
+export async function loginAsPersona(role: ActorRole): Promise<{ actor_id: string; role: ActorRole; display_name: string }> {
+  const creds = DEMO_PERSONA_CREDENTIALS[role];
+  const res = await fetch(`${API_BASE}/api/v1/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(creds),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: "Authentication failed" }));
+    throw new Error(err.detail || `Login failed (${res.status})`);
+  }
+  const data = await res.json();
+  _accessToken = data.access_token;
+  return data.user;
+}
+
+export async function logoutSession(): Promise<void> {
+  if (!_accessToken) return;
+  await fetch(`${API_BASE}/api/v1/auth/logout`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${_accessToken}` },
+  }).catch(() => {});
+  _accessToken = null;
+}
+
+function _authHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  const headers: Record<string, string> = { ...extra };
+  if (_accessToken) headers["Authorization"] = `Bearer ${_accessToken}`;
+  return headers;
+}
+
 export async function fetchDeals(): Promise<DealListItem[]> {
-  const res = await fetch(`${API_BASE}/api/v1/deals`);
+  const res = await fetch(`${API_BASE}/api/v1/deals`, { headers: _authHeaders() });
   if (!res.ok) throw new Error(await res.text());
   const data = await res.json();
   return data.deals || [];
@@ -377,10 +426,10 @@ export async function fetchDeals(): Promise<DealListItem[]> {
 
 export async function fetchSummary(
   dealId = "TONBO-2026",
-  actorRole: ActorRole = "MAKER"
+  _actorRole: ActorRole = "MAKER"
 ): Promise<DealSummary> {
   const res = await fetch(`${API_BASE}/api/v1/deals/${dealId}/summary`, {
-    headers: { "X-Actor-Role": actorRole },
+    headers: _authHeaders(),
   });
   if (!res.ok) throw new Error(await res.text());
   return res.json();
@@ -392,7 +441,9 @@ export async function fetchVersionDiff(
   toVer: string
 ): Promise<VersionDiffResponse> {
   const q = new URLSearchParams({ from_ver: fromVer, to_ver: toVer });
-  const res = await fetch(`${API_BASE}/api/v1/deals/${dealId}/diff?${q.toString()}`);
+  const res = await fetch(`${API_BASE}/api/v1/deals/${dealId}/diff?${q.toString()}`, {
+    headers: _authHeaders(),
+  });
   if (!res.ok) throw new Error(await res.text());
   return res.json();
 }
@@ -400,16 +451,12 @@ export async function fetchVersionDiff(
 export async function postJson(
   path: string,
   body: Record<string, any>,
-  actorId: string,
-  actorRole: ActorRole
+  _actorId: string,
+  _actorRole: ActorRole
 ): Promise<any> {
   const res = await fetch(`${API_BASE}${path}`, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Actor-Id": actorId,
-      "X-Actor-Role": actorRole,
-    },
+    headers: _authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(body),
   });
   const data = await res.json();
@@ -423,8 +470,8 @@ export async function uploadDocument(
   docType: string,
   confidentiality: string,
   retrievalTs: string,
-  actorId: string,
-  actorRole: ActorRole = "MAKER",
+  _actorId: string,
+  _actorRole: ActorRole = "MAKER",
   sourceOwner = "Issuer / BRLM"
 ): Promise<any> {
   const fd = new FormData();
@@ -435,10 +482,7 @@ export async function uploadDocument(
   if (retrievalTs) fd.append("retrieval_ts", retrievalTs);
   const res = await fetch(`${API_BASE}/api/v1/deals/${dealId}/ingest`, {
     method: "POST",
-    headers: {
-      "X-Actor-Id": actorId,
-      "X-Actor-Role": actorRole,
-    },
+    headers: _authHeaders(),
     body: fd,
   });
   const data = await res.json();
@@ -473,14 +517,11 @@ export async function askCopilot(
   dealId: string,
   question: string,
   useLlm: boolean,
-  actorRole: ActorRole
+  _actorRole: ActorRole
 ): Promise<CopilotResponse> {
   const res = await fetch(`${API_BASE}/api/v1/deals/${dealId}/ask`, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Actor-Role": actorRole,
-    },
+    headers: _authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ question, use_llm: useLlm }),
   });
   const data = await res.json();

@@ -38,8 +38,11 @@ import {
   fetchDeals,
   fetchSummary,
   fetchVersionDiff,
+  getAccessToken,
+  loginAsPersona,
   postJson,
   uploadDocument,
+  withAuthToken,
   type ActorRole,
   type CopilotCitation,
   type DealListItem,
@@ -240,15 +243,16 @@ export default function App() {
   }, [wakeAttempt]);
 
   useEffect(() => {
-    if (role === "MAKER") setActorId("maker_dcm_01");
-    else if (role === "CHECKER") setActorId("checker_dcm_02");
-    else setActorId("auditor_ro_01");
     setOverrideTarget(null);
 
     if (!backendReady) return;
 
     (async () => {
       try {
+        if (!getAccessToken()) {
+          const user = await loginAsPersona(role);
+          setActorId(user.actor_id);
+        }
         const list = await fetchDeals();
         setDeals(list);
         const target = list.some((d) => d.deal_id === dealId) ? dealId : list[0]?.deal_id || dealId;
@@ -600,7 +604,17 @@ export default function App() {
 
           <select
             value={role}
-            onChange={(e) => setRole(e.target.value as ActorRole)}
+            onChange={async (e) => {
+              const nextRole = e.target.value as ActorRole;
+              try {
+                const user = await loginAsPersona(nextRole);
+                setRole(user.role);
+                setActorId(user.actor_id);
+                showToast("ok", `Authenticated as ${user.display_name} (JWT verified)`);
+              } catch (err: any) {
+                showToast("err", err.message || "Persona login failed");
+              }
+            }}
             className="px-2.5 py-1.5 rounded-xl bg-[#16161F] border border-white/15 text-xs font-mono font-medium text-zinc-200 outline-none"
           >
             <option value="MAKER" className="bg-[#111117]">Maker (DCM)</option>
@@ -631,7 +645,7 @@ export default function App() {
                   ].map((item) => (
                     <a
                       key={item.key}
-                      href={`${API_BASE}/api/v1/deals/${dealId}/download/${item.key}`}
+                      href={withAuthToken(`${API_BASE}/api/v1/deals/${dealId}/download/${item.key}`)}
                       onClick={() => setExportOpen(false)}
                       className="block px-3.5 py-2.5 hover:bg-[#222230] transition-colors"
                     >
@@ -1449,7 +1463,7 @@ export default function App() {
                     </div>
                     <div className="au-ocr-grid rounded-xl p-3 border border-white/15 overflow-auto max-h-56">
                       <img
-                        src={`${API_BASE}/api/v1/crops/${it.crop_png_path}`}
+                        src={withAuthToken(`${API_BASE}/api/v1/crops/${it.crop_png_path}`)}
                         alt={it.clause_anchor}
                         style={{ transform: `scale(${ocrZoom})`, transformOrigin: "top left" }}
                         className="bg-white rounded p-1.5 transition-transform"
@@ -1768,10 +1782,10 @@ export default function App() {
                   ))}
                 </div>
                 <div className="pt-2 border-t border-white/[0.08] flex gap-2">
-                  <a href={`${API_BASE}/api/v1/deals/${dealId}/download/ic_note_pdf`} className="flex-1 py-2 rounded-xl bg-[#EC691F] hover:bg-[#F97B35] text-white text-xs font-bold text-center">
+                  <a href={withAuthToken(`${API_BASE}/api/v1/deals/${dealId}/download/ic_note_pdf`)} className="flex-1 py-2 rounded-xl bg-[#EC691F] hover:bg-[#F97B35] text-white text-xs font-bold text-center">
                     PDF Note
                   </a>
-                  <a href={`${API_BASE}/api/v1/deals/${dealId}/download/ic_note`} className="flex-1 py-2 rounded-xl bg-[#16161F] hover:bg-[#222230] border border-white/10 text-zinc-200 text-xs font-semibold text-center">
+                  <a href={withAuthToken(`${API_BASE}/api/v1/deals/${dealId}/download/ic_note`)} className="flex-1 py-2 rounded-xl bg-[#16161F] hover:bg-[#222230] border border-white/10 text-zinc-200 text-xs font-semibold text-center">
                     Word (.docx)
                   </a>
                 </div>
