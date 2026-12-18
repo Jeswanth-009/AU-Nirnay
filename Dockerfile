@@ -4,7 +4,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     HOME=/tmp \
     XDG_CONFIG_HOME=/tmp \
-    APP_MODE=SANDBOX
+    APP_MODE=SANDBOX \
+    AU_DB_PATH=/app/data/au_nirnay.db
 
 # Install Headless LibreOffice (Calc + Writer) and OpenCV/RapidOCR runtime libraries
 RUN apt-get update && apt-get install -y --no-install-recommends \

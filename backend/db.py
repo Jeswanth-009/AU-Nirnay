@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import uuid
 from datetime import datetime, timezone
@@ -9,7 +10,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 ROOT = Path(__file__).resolve().parent.parent
-DB_PATH = ROOT / "au_nirnay.db"
+DB_PATH = Path(os.environ["AU_DB_PATH"]) if os.environ.get("AU_DB_PATH") else (ROOT / "au_nirnay.db")
+DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 DATA_DIR = ROOT / "data" / "tonbo"
 SUB_DIR = ROOT / "data" / "substitutes"
 UPLOAD_DIR = ROOT / "data" / "uploads"
