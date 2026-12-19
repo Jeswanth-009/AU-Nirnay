@@ -30,7 +30,7 @@ def run_single_real_rhp(pdf_path: Path, profile: str = "MAINBOARD") -> dict:
 
     deal_id = "REAL-" + "".join(ch for ch in pdf_path.stem.upper() if ch.isalnum())[:16]
 
-    with tempfile.TemporaryDirectory(prefix="au_real_rhp_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="au_real_rhp_", ignore_cleanup_errors=True) as tmp:
         tmp_path = Path(tmp)
         tmp_db = tmp_path / "eval_real.db"
         tmp_art = tmp_path / "artifacts"
@@ -85,16 +85,30 @@ def run_single_real_rhp(pdf_path: Path, profile: str = "MAINBOARD") -> dict:
             leaks = [tok for tok in TONBO_LEAK_TOKENS if tok in blob]
 
             units_detected = sorted({str(f.get("unit") or "UNKNOWN") for f in fields})
+            detected_fiscal_periods = sorted({str(f.get("period") or "") for f in fields if str(f.get("period") or "").startswith("FY")})
+            # Distinguish RHP-extractable financial metrics vs companion-doc-only metrics (Price Band / Anchor)
+            companion_codes = {"M-01", "M-02", "M-09", "M-10", "M-11", "M-12", "M-13", "M-14", "M-15"}
+            rhp_fin_codes = {"M-03", "M-04", "M-05", "M-06", "M-07", "M-08", "M-16", "M-17", "M-18", "M-19", "M-20", "M-21", "M-22", "M-23", "M-24", "M-25"}
             missing_metrics = [m["metric_code"] for m in metrics if m["exception_status"] in ("MISSING_INPUT", "DIV_ZERO", "NM")]
             ok_metrics = [m["metric_code"] for m in metrics if m["exception_status"] == "OK"]
+            rhp_fin_ok = [c_code for c_code in ok_metrics if c_code in rhp_fin_codes]
+            companion_guarded = [c_code for c_code in missing_metrics if c_code in companion_codes]
+            peer_stat_row = next((f["raw_value"] for f in fields if f["field_name"] == "LISTED_PEERS_STATUS"), None)
+            peers_status = "EXTRACTED" if peers > 0 else (peer_stat_row or "MISSING")
 
             summary.update({
                 "runtime_sec": round(time.perf_counter() - t0, 2),
                 "extracted_fields_count": len(fields),
+                "detected_fiscal_periods": detected_fiscal_periods,
+                "detected_units": units_detected,
                 "units_detected": units_detected,
                 "peers_extracted": peers,
+                "peers_status": peers_status,
                 "waca_rows_extracted": waca,
                 "board_directors_extracted": board,
+                "rhp_financial_metrics_ok": len(rhp_fin_ok),
+                "rhp_financial_metrics_total": len(rhp_fin_codes),
+                "companion_doc_guarded_metrics": companion_guarded,
                 "metrics_calculated_ok": len(ok_metrics),
                 "metrics_fail_closed_guarded": len(missing_metrics),
                 "guarded_metric_codes": missing_metrics,

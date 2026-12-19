@@ -1,5 +1,5 @@
 {
-  "generated_at_utc": "2026-12-18T05:00:03.008274+00:00",
+  "generated_at_utc": "2026-12-19T06:28:33.104379+00:00",
   "total_real_rhps_tested": 2,
   "all_zero_tonbo_leak": true,
   "results": [
@@ -9,8 +9,17 @@
       "profile": "SME",
       "provenance": "GENUINE_PUBLIC_SEBI_RHP",
       "status": "OK",
-      "runtime_sec": 56.22,
+      "runtime_sec": 33.67,
       "extracted_fields_count": 8,
+      "detected_fiscal_periods": [],
+      "detected_units": [
+        "DATE",
+        "INR",
+        "SHARES",
+        "TEXT",
+        "YEAR",
+        "YEARS"
+      ],
       "units_detected": [
         "DATE",
         "INR",
@@ -20,8 +29,21 @@
         "YEARS"
       ],
       "peers_extracted": 4,
+      "peers_status": "EXTRACTED",
       "waca_rows_extracted": 0,
       "board_directors_extracted": 2,
+      "rhp_financial_metrics_ok": 0,
+      "rhp_financial_metrics_total": 16,
+      "companion_doc_guarded_metrics": [
+        "M-01",
+        "M-02",
+        "M-09",
+        "M-10",
+        "M-11",
+        "M-12",
+        "M-13",
+        "M-15"
+      ],
       "metrics_calculated_ok": 1,
       "metrics_fail_closed_guarded": 26,
       "guarded_metric_codes": [
@@ -63,8 +85,21 @@
       "profile": "MAINBOARD",
       "provenance": "GENUINE_PUBLIC_SEBI_RHP",
       "status": "OK",
-      "runtime_sec": 60.61,
+      "runtime_sec": 21.46,
       "extracted_fields_count": 80,
+      "detected_fiscal_periods": [
+        "FY24",
+        "FY25",
+        "FY26"
+      ],
+      "detected_units": [
+        "INR",
+        "INR_Mn",
+        "SHARES",
+        "TEXT",
+        "YEAR",
+        "YEARS"
+      ],
       "units_detected": [
         "INR",
         "INR_Mn",
@@ -73,9 +108,23 @@
         "YEAR",
         "YEARS"
       ],
-      "peers_extracted": 0,
+      "peers_extracted": 4,
+      "peers_status": "EXTRACTED",
       "waca_rows_extracted": 0,
       "board_directors_extracted": 9,
+      "rhp_financial_metrics_ok": 10,
+      "rhp_financial_metrics_total": 16,
+      "companion_doc_guarded_metrics": [
+        "M-01",
+        "M-02",
+        "M-09",
+        "M-10",
+        "M-11",
+        "M-12",
+        "M-13",
+        "M-14",
+        "M-15"
+      ],
       "metrics_calculated_ok": 10,
       "metrics_fail_closed_guarded": 17,
       "guarded_metric_codes": [

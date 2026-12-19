@@ -1,0 +1,309 @@
+from __future__ import annotations
+
+import re
+from decimal import Decimal, InvalidOperation
+from typing import Any, Dict, List, Optional, Tuple
+
+import pdfplumber
+import pymupdf
+
+# 1. Statement-level currency/scale detection (checked on top lines of every statement page)
+UNIT_SCALE_PATTERNS: List[Tuple[str, Decimal, re.Pattern]] = [
+    ("INR_CRORE",    Decimal("1"),      re.compile(r"(?:₹|rs\.?|inr)\s*(?:in\s*)?crores?\b|\(in\s*₹?\s*crores?\)|\(₹\s*in\s*cr\.?\)", re.I)),
+    ("INR_MILLION",  Decimal("0.1"),    re.compile(r"(?:₹|rs\.?|inr)\s*(?:in\s*)?millions?\b|\(in\s*₹?\s*mn\b|\(₹\s*in\s*million\)", re.I)),
+    ("INR_LAKH",     Decimal("0.01"),   re.compile(r"(?:₹|rs\.?|inr)\s*(?:in\s*)?(?:lakhs?|lacs?)\b|\(in\s*₹?\s*(?:lakhs?|lacs?)\)", re.I)),
+    ("INR_THOUSAND", Decimal("0.0001"), re.compile(r"(?:₹|rs\.?|inr)\s*(?:in\s*)?thousands?\b|\(in\s*₹?\s*'000\)", re.I)),
+]
+
+# 2. Dynamic fiscal column header parser (handles FY23..FY27, 31-Mar-2025, March 31, 2025, 6M/9M stubs)
+DATE_COL_RE = re.compile(
+    r"(?:(?:for\s+the\s+year\s+ended|as\s+at|as\s+on)\s*)?"
+    r"(?:(31(?:\.|\/|\s+|-)?(?:03|mar(?:ch)?)(?:\.|\/|\s+|,\s*|-)?(20\d{2}|\d{2}))|"
+    r"(mar(?:ch)?\s*31,?\s*(20\d{2}))|"
+    r"(fy\s*20(\d{2})|fy\s*(\d{2})))",
+    re.I,
+)
+STUB_COL_RE = re.compile(
+    r"\b(three|six|nine|\d+)\s*months?\s*ended\b.*?(20\d{2})|\b(q[1-4]\s*fy\s*\d{2})\b|"
+    r"\b(?:30\s*(?:jun|sep|sept)|31\s*dec)\w*,?\s*(20\d{2})\b",
+    re.I,
+)
+
+# 3. Ind AS + IGAAP row-label synonym dictionary -> canonical AU Nirnay field_name
+CANONICAL_ROW_SYNONYMS: Dict[str, List[re.Pattern]] = {
+    "REVENUE_FROM_OPS": [
+        re.compile(r"^\s*revenue\s+from\s+(?:operations|contracts\s+with\s+customers)\b", re.I),
+        re.compile(r"^\s*(?:net\s+)?sale\s+of\s+(?:products|goods|services)\b", re.I),
+        re.compile(r"^\s*income\s+from\s+operations\b", re.I),
+    ],
+    "TOTAL_INCOME": [
+        re.compile(r"^\s*total\s+(?:income|revenue)\b", re.I),
+    ],
+    "COST_OF_MATERIALS": [
+        re.compile(r"^\s*cost\s+of\s+(?:materials?\s+consumed|raw\s+materials?|goods\s+sold)\b", re.I),
+        re.compile(r"^\s*purchases?\s+of\s+stock[\-\s]in[\-\s]trade\b", re.I),
+    ],
+    "CHANGES_IN_INVENTORY": [
+        re.compile(r"^\s*changes?\s+in\s+inventories?\b", re.I),
+    ],
+    "FINANCE_COSTS": [
+        re.compile(r"^\s*finance\s+costs?\b", re.I),
+        re.compile(r"^\s*interest\s+(?:and\s+finance\s+)?(?:cost|expense)s?\b", re.I),
+    ],
+    "DEPRECIATION": [
+        re.compile(r"^\s*depreciation\s+and\s+amorti[sz]ation\b", re.I),
+    ],
+    "PBT": [
+        re.compile(r"^\s*(?:restated\s+)?profit\s*(?:/\s*\(?loss\)?)?\s+before\s+tax\b", re.I),
+    ],
+    "RESTATED_PAT": [
+        re.compile(r"^\s*(?:restated\s+)?profit\s*(?:/\s*\(?loss\)?)?\s+(?:after\s+tax|for\s+the\s+(?:year|period))\b", re.I),
+        re.compile(r"^\s*net\s+profit\s+(?:after\s+tax|for\s+the\s+(?:year|period))\b", re.I),
+    ],
+    "DILUTED_EPS": [
+        re.compile(r"^\s*diluted\s*(?:\(in\s*₹\)|eps|earnings?\s+per\s+share)?\b", re.I),
+    ],
+    "TOTAL_EQUITY": [
+        re.compile(r"^\s*total\s+(?:equity|shareholders'?\s+funds?)\b", re.I),
+        re.compile(r"^\s*net\s+worth\b", re.I),
+    ],
+    "TOTAL_ASSETS": [
+        re.compile(r"^\s*total\s+assets\b", re.I),
+    ],
+    "LONG_TERM_BORROWINGS": [
+        re.compile(r"^\s*(?:non[\-\s]current\s+)?borrowings?\b", re.I),
+        re.compile(r"^\s*long[\-\s]term\s+borrowings?\b", re.I),
+    ],
+    "SHORT_TERM_BORROWINGS": [
+        re.compile(r"^\s*(?:current|short[\-\s]term)\s+borrowings?\b", re.I),
+    ],
+    "INVENTORIES": [
+        re.compile(r"^\s*inventories?\b", re.I),
+    ],
+    "TRADE_RECEIVABLES": [
+        re.compile(r"^\s*trade\s+receivables?\b", re.I),
+    ],
+    "TRADE_PAYABLES": [
+        re.compile(r"^\s*trade\s+payables?\b", re.I),
+    ],
+    "CASH_AND_EQUIVALENTS": [
+        re.compile(r"^\s*cash\s+and\s+cash\s+equivalents?\b", re.I),
+    ],
+    "OPERATING_CASH_FLOW": [
+        re.compile(r"^\s*net\s+cash\s+(?:generated\s+from|flow\s+from|used\s+in|\(?used\s+in\)?)\s*(?:/\s*\(?used\s+in\)?)?\s*operating\s+activities\b", re.I),
+    ],
+}
+
+
+def detect_page_unit_scale(page_text: str) -> Tuple[str, Decimal]:
+    """Detects currency scale from top header lines of a statement page."""
+    header_slice = "\n".join((page_text or "").splitlines()[:12])
+    for unit_name, mult, pat in UNIT_SCALE_PATTERNS:
+        if pat.search(header_slice):
+            return unit_name, mult
+    for unit_name, mult, pat in UNIT_SCALE_PATTERNS:
+        if pat.search(page_text or ""):
+            return unit_name, mult
+    return "UNKNOWN", Decimal("1")
+
+
+def detect_page_reporting_basis(page_text: str) -> str:
+    head = "\n".join((page_text or "").splitlines()[:15]).upper()
+    if "CONSOLIDATED" in head:
+        return "CONSOLIDATED"
+    if "STANDALONE" in head:
+        return "STANDALONE"
+    return "RESTATED"
+
+
+def parse_column_period(header_cell: str) -> Optional[str]:
+    """Normalizes a column header into 'FY25', 'FY26', or 'STUB_2026'."""
+    h = " ".join((header_cell or "").split()).strip()
+    if not h:
+        return None
+    if STUB_COL_RE.search(h):
+        yr = re.search(r"(20\d{2})", h)
+        if m_q := re.search(r"\b(Q[1-4]\s*FY\s*\d{2})\b", h, re.I):
+            return re.sub(r"\s+", "_", m_q.group(1).upper())
+        return f"STUB_{yr.group(1)}" if yr else "STUB_LATEST"
+    if m := DATE_COL_RE.search(h):
+        yr_str = next((g for g in m.groups()[1:] if g and g.isdigit()), None)
+        if yr_str:
+            return f"FY{yr_str[-2:]}"
+    return None
+
+
+def map_relative_fiscal_slots(periods: List[str]) -> Dict[str, str]:
+    """
+    Maps arbitrary issuer fiscal periods (e.g. ['FY25','FY24','FY23'] or ['FY26','FY25','FY24'])
+    to relative slots: {'FY_LATEST': 'FY25', 'FY_PREV_1': 'FY24', 'FY_PREV_2': 'FY23'}.
+    """
+    fy_nums = sorted(
+        {int(p[2:]) for p in periods if re.fullmatch(r"FY\d{2}", str(p or "").upper())},
+        reverse=True,
+    )
+    slots: Dict[str, str] = {}
+    for idx, num in enumerate(fy_nums[:3]):
+        slots[("FY_LATEST", "FY_PREV_1", "FY_PREV_2")[idx]] = f"FY{num:02d}"
+    stubs = sorted(p for p in set(str(x or "").upper() for x in periods) if p.startswith(("STUB_", "Q")))
+    if stubs:
+        slots["STUB_LATEST"] = stubs[-1]
+    return slots
+
+
+def match_canonical_row(label: str) -> Optional[str]:
+    clean = " ".join((label or "").split()).strip()
+    if not clean or len(clean) > 140:
+        return None
+    for field_name, pats in CANONICAL_ROW_SYNONYMS.items():
+        if any(p.search(clean) for p in pats):
+            return field_name
+    return None
+
+
+def parse_indian_number(cell: str) -> Optional[Decimal]:
+    """Handles '(123.45)' negative accounting brackets, commas, and explicit Nil/'-'."""
+    s = " ".join((cell or "").split()).strip()
+    if not s or s.upper() in ("NA", "N/A", "N.A.", "NM", "N.M."):
+        return None
+    if s in ("-", "—", "–", "Nil", "NIL"):
+        return Decimal("0")
+    neg = s.startswith("(") and s.endswith(")")
+    cleaned = s.strip("()").replace(",", "").replace("₹", "").replace("%", "").strip()
+    try:
+        val = Decimal(cleaned)
+        return -val if neg else val
+    except InvalidOperation:
+        return None
+
+
+def extract_listed_peers_generic(
+    pdf_path: str,
+    max_pages: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Generic peer discovery for any Indian SEBI Mainboard/SME RHP.
+    Returns:
+      {
+        "status": "EXTRACTED" | "VERIFIED_NO_LISTED_PEERS" | "MISSING",
+        "peers": [...],
+      }
+    """
+    no_peer_re = re.compile(
+        r"no\s+listed\s+(?:companies|peers|entities)\s+(?:in\s+india|comparable)|"
+        r"there\s+are\s+no\s+listed\s+(?:companies|peers)",
+        re.I,
+    )
+    section_re = re.compile(
+        r"comparison\s+with\s+listed\s+industry\s+peers|basis\s+for\s+(?:the\s+)?(?:offer|issue)\s+price",
+        re.I,
+    )
+    doc = pymupdf.open(pdf_path)
+    total = min(len(doc), max_pages) if max_pages else len(doc)
+    candidate_pages: List[int] = []
+    no_peer_hit: Optional[int] = None
+
+    for idx in range(total):
+        txt = doc[idx].get_text("text") or ""
+        if section_re.search(txt):
+            if no_peer_re.search(txt) and no_peer_hit is None:
+                no_peer_hit = idx + 1
+            if re.search(r"p\s*/\s*e|ronw|eps|nav", txt, re.I):
+                candidate_pages.append(idx + 1)
+    doc.close()
+
+    peers: List[Dict[str, Any]] = []
+    seen_names: set[str] = set()
+    if candidate_pages:
+        with pdfplumber.open(pdf_path) as pdf:
+            for pno in candidate_pages[:12]:
+                if pno < 1 or pno > len(pdf.pages):
+                    continue
+                tables = pdf.pages[pno - 1].extract_tables() or []
+                for tbl in tables:
+                    if not tbl or len(tbl) < 2:
+                        continue
+                    hdr_rows = [" ".join(str(c or "") for c in row).lower() for row in tbl[:3]]
+                    hdr_blob = " ".join(hdr_rows)
+                    hits = sum(1 for tok in ("p/e", "eps", "ronw", "nav", "face value") if tok in hdr_blob)
+                    if hits < 2:
+                        continue
+                    # Identify column indices from merged header rows
+                    ncols = max(len(r) for r in tbl[:3])
+                    col_hdrs = [
+                        " ".join(str((tbl[r][c] if c < len(tbl[r]) else "") or "") for r in range(min(3, len(tbl)))).lower()
+                        for c in range(ncols)
+                    ]
+                    def _find_col(*kws: str) -> Optional[int]:
+                        for ci, h in enumerate(col_hdrs):
+                            if any(k in h for k in kws):
+                                return ci
+                        return None
+
+                    c_name = _find_col("name", "company") or 0
+                    c_eps = _find_col("eps", "earnings per share")
+                    c_pe = _find_col("p/e", "p / e", "price/earnings")
+                    c_nav = _find_col("nav", "net asset value")
+                    c_ronw = _find_col("ronw", "return on net worth")
+                    c_basis = _find_col("standalone", "consolidated", "basis")
+
+                    for row in tbl[1:]:
+                        if not row or c_name >= len(row):
+                            continue
+                        cname = " ".join(str(row[c_name] or "").split()).strip()
+                        clow = cname.lower()
+                        if len(cname) < 4 or clow in seen_names:
+                            continue
+                        if any(skip in clow for skip in ("name of company", "our company", "source:", "notes:", "particulars", "peer group", "limited company")):
+                            continue
+                        if not re.search(r"limited|ltd\.?|corp|india|industries|jewel|tech|defence|systems", clow):
+                            continue
+                        seen_names.add(clow)
+                        def _clean_num(ci: Optional[int]) -> str:
+                            if ci is None or ci >= len(row):
+                                return ""
+                            return str(row[ci] or "").replace("%", "").replace(",", "").replace("₹", "").strip()
+
+                        peers.append({
+                            "company_name": cname,
+                            "basis": str(row[c_basis] or "CONSOLIDATED").strip().upper() if (c_basis is not None and c_basis < len(row)) else "CONSOLIDATED",
+                            "face_value": "",
+                            "revenue_cr": "",
+                            "eps": _clean_num(c_eps),
+                            "pe_ratio": _clean_num(c_pe),
+                            "nav": _clean_num(c_nav),
+                            "ronw_pct": _clean_num(c_ronw),
+                            "disclosure_date": "",
+                            "pdf_page": pno,
+                            "printed_page": str(pno),
+                        })
+
+    if peers:
+        return {"status": "EXTRACTED", "peers": peers}
+    if no_peer_hit is not None:
+        return {"status": "VERIFIED_NO_LISTED_PEERS", "peers": [], "pdf_page": no_peer_hit}
+    return {"status": "MISSING", "peers": []}
+
+
+def detect_cover_offer_structure(doc: pymupdf.Document) -> Dict[str, Any]:
+    """Extracts FRESH_ISSUE_SHARES, OFS_SHARES, and ISSUE_TYPE from RHP Cover pages."""
+    text = "\n".join((doc[i].get_text("text") or "") for i in range(min(3, len(doc))))
+    fresh_m = re.search(r"fresh\s+issue\s+of\s+(?:up\s+to\s+)?([\d,]{4,14})\s+equity\s+shares", text, re.I)
+    ofs_m = re.search(r"offer\s+for\s+sale\s+of\s+(?:up\s+to\s+)?([\d,]{4,14})\s+equity\s+shares", text, re.I)
+    fresh_val = int(fresh_m.group(1).replace(",", "")) if fresh_m else 0
+    ofs_val = int(ofs_m.group(1).replace(",", "")) if ofs_m else 0
+
+    if fresh_val > 0 and ofs_val > 0:
+        issue_type = "MIXED_FRESH_OFS"
+    elif fresh_val > 0:
+        issue_type = "FRESH_ISSUE"
+    elif ofs_val > 0:
+        issue_type = "100_PCT_OFS"
+    else:
+        issue_type = "UNKNOWN"
+
+    return {
+        "FRESH_ISSUE_SHARES": str(fresh_val) if fresh_m else None,
+        "OFS_SHARES": str(ofs_val) if ofs_m else None,
+        "ISSUE_TYPE": issue_type,
+    }

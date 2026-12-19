@@ -357,3 +357,101 @@ def trace_evidence_node(deal_id: str, node_id: str, version: Optional[str] = Non
         "upstream_lineage": upstream_edges,
         "downstream_impact": downstream_edges,
     }
+
+
+def compute_blast_radius(
+    conn: Any,
+    deal_id: str,
+    field_name: str,
+    period: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Traverses evidence_links downstream (BFS) from a modified extracted field
+    to identify every impacted metric, policy rule, IC Note section, and human approval.
+    """
+    from collections import deque
+
+    init_phase4_tables(conn)
+    fn = field_name.strip().upper()
+    per = (period or "").strip().upper()
+
+    rows = conn.execute(
+        "SELECT src_type, src_id, dst_type, dst_id, relation FROM evidence_links WHERE deal_id=?",
+        (deal_id,),
+    ).fetchall()
+
+    adj: Dict[str, List[Tuple[str, str]]] = {}
+    seed_nodes: List[str] = []
+    seen_seeds: set[str] = set()
+    for r in rows:
+        src_id, dst_id, dst_type = str(r["src_id"]), str(r["dst_id"]), str(r["dst_type"]).upper()
+        adj.setdefault(src_id, []).append((dst_id, dst_type))
+        su = src_id.upper()
+        if fn in su and (not per or per in su or "AS_OF_OFFER" in su):
+            if src_id not in seen_seeds:
+                seen_seeds.add(src_id)
+                seed_nodes.append(src_id)
+
+    visited: set[str] = set(seed_nodes)
+    q = deque(seed_nodes)
+    affected_metrics: set[str] = set()
+    affected_policies: set[str] = set()
+    affected_ic_sections: set[str] = set()
+    affected_approvals: set[str] = set()
+
+    while q:
+        cur = q.popleft()
+        for nxt, ntype in adj.get(cur, []):
+            if nxt in visited:
+                continue
+            visited.add(nxt)
+            q.append(nxt)
+            if "METRIC" in ntype:
+                affected_metrics.add(nxt)
+            elif "POLICY" in ntype:
+                affected_policies.add(nxt)
+            elif "IC_SECTION" in ntype or ntype == "IC":
+                affected_ic_sections.add(nxt)
+            elif "APPROVAL" in ntype or "AUDIT" in ntype:
+                affected_approvals.add(nxt)
+
+    # Static dependency fallback when graph edges haven't been built yet for a deal
+    if not affected_metrics and fn in ("POST_ISSUE_SHARES", "CAP_PRICE"):
+        affected_metrics.update({"M-01", "M-02"})
+        affected_policies.update({"POL-02", "POL-04", "POL-05"})
+        affected_ic_sections.update({"SEC-1", "SEC-7", "SEC-8"})
+    elif not affected_metrics and fn in ("RESTATED_PAT", "REVENUE_FROM_OPS", "OPERATING_CASH_FLOW", "NET_OCF"):
+        affected_metrics.update({"M-06", "M-11", "M-21"})
+        affected_policies.update({"POL-03"})
+        affected_ic_sections.update({"SEC-1", "SEC-5"})
+
+    ds = conn.execute(
+        "SELECT approval_status, lifecycle_stage FROM deal_state WHERE deal_id=?",
+        (deal_id,),
+    ).fetchone()
+    prev_approval = str(ds["approval_status"] or "") if ds else ""
+    prev_stage = str(ds["lifecycle_stage"] or "") if ds else ""
+    revalidation_required = prev_approval.upper() in (
+        "CHECKER_APPROVED",
+        "CHECKER_APPROVED_WORKING",
+        "DEVIATION_REVIEW_REQUIRED",
+    ) or prev_stage.upper() in (
+        "CHECKER_APPROVED_WORKING",
+        "DEVIATION_REVIEW_REQUIRED",
+        "IC_READY_PACKAGE",
+    )
+
+    return {
+        "deal_id": deal_id,
+        "trigger_field": fn,
+        "trigger_period": per or "ALL",
+        "seed_nodes": sorted(seed_nodes),
+        "affected_metrics": sorted(affected_metrics),
+        "affected_policies": sorted(affected_policies),
+        "affected_ic_sections": sorted(affected_ic_sections),
+        "affected_approvals": sorted(affected_approvals),
+        "revalidation_required": revalidation_required,
+        "previous_approval_status": prev_approval,
+        "previous_lifecycle_stage": prev_stage,
+        "computed_at_utc": datetime.now(timezone.utc).isoformat(),
+    }

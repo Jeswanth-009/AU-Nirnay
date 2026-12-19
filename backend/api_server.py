@@ -1220,6 +1220,54 @@ def review_ic_section(
     return {"section_id": section_id, "reviewer_status": status, "audit_hash": ev_hash}
 
 
+@app.get("/api/v1/deals/{deal_id}/impact/{field_name}")
+def preview_field_impact(
+    deal_id: str,
+    field_name: str,
+    period: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+) -> Dict[str, Any]:
+    assert_deal_access(user, deal_id)
+    from backend.evidence_graph import compute_blast_radius
+
+    conn = get_conn()
+    try:
+        return compute_blast_radius(conn, deal_id, field_name, period=period)
+    finally:
+        conn.close()
+
+
+class FieldOverrideAliasReq(BaseModel):
+    field_name: str
+    period: str = "AS_OF_OFFER"
+    override_value: Optional[str] = None
+    new_value: Optional[str] = None
+    unit: Optional[str] = None
+    reason: Optional[str] = None
+    rationale: Optional[str] = None
+
+
+@app.post("/api/v1/deals/{deal_id}/override")
+def add_field_override_alias(
+    deal_id: str,
+    req: FieldOverrideAliasReq,
+    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
+) -> Dict[str, Any]:
+    val = (req.override_value if req.override_value is not None else req.new_value) or ""
+    rsn = (req.reason if req.reason is not None else req.rationale) or ""
+    return add_field_override(
+        deal_id=deal_id,
+        req=FieldOverrideReq(
+            field_name=req.field_name,
+            period=req.period,
+            override_value=str(val),
+            unit=req.unit or "",
+            reason=str(rsn),
+        ),
+        user=user,
+    )
+
+
 @app.post("/api/v1/deals/{deal_id}/overrides")
 def add_field_override(
     deal_id: str,
@@ -1229,6 +1277,8 @@ def add_field_override(
     assert_deal_access(user, deal_id)
     if not req.reason.strip():
         raise HTTPException(status_code=400, detail="Mandatory reason required for field override.")
+    from backend.evidence_graph import compute_blast_radius
+
     conn = get_conn()
     st = conn.execute("SELECT * FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
     if not st:
@@ -1259,6 +1309,22 @@ def add_field_override(
         conn, deal_id, target_ver, user.actor_id, "FIELD_OVERRIDE", f"{fname}:{period}",
         f"{orig_val or 'MISSING'} -> {req.override_value.strip()} {unit}", req.reason.strip(),
     )
+    impact = compute_blast_radius(conn, deal_id, fname, period=period)
+    if impact["revalidation_required"]:
+        conn.execute(
+            "UPDATE deal_state SET approval_status='REVALIDATION_REQUIRED', lifecycle_stage='EXTRACTION_VERIFIED', updated_at=? WHERE deal_id=?",
+            (now_ts, deal_id),
+        )
+        append_audit(
+            conn,
+            deal_id,
+            target_ver,
+            user.actor_id,
+            "APPROVAL_INVALIDATED_BY_OVERRIDE",
+            f"{fname}:{period}",
+            "REVALIDATION_REQUIRED",
+            f"Affected metrics={impact['affected_metrics']}, policies={impact['affected_policies']}, sections={impact['affected_ic_sections']}",
+        )
     conn.close()
     return {
         "override_id": oid,
@@ -1269,6 +1335,7 @@ def add_field_override(
         "original_value": orig_val,
         "override_value": req.override_value.strip(),
         "original_source_preserved": True,
+        "impact_summary": impact,
         "audit_hash": ev_hash,
     }
 

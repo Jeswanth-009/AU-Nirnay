@@ -1341,6 +1341,52 @@ def ingest_single_document(
         fin_fields = extract_financial_rows(pdf_path, doc, stmt_pages)
         meta_fields = extract_offer_and_kpi_fields(doc, toc, fdate)
         peers_list, disc_field = extract_listed_peers(pdf_path, doc, toc)
+        from backend.statement_discovery import detect_cover_offer_structure, extract_listed_peers_generic
+
+        if not peers_list:
+            gen_peers = extract_listed_peers_generic(str(pdf_path))
+            if gen_peers["status"] == "EXTRACTED":
+                peers_list = gen_peers["peers"]
+            elif gen_peers["status"] == "VERIFIED_NO_LISTED_PEERS":
+                meta_fields.append(
+                    {
+                        "field_name": "LISTED_PEERS_STATUS",
+                        "raw_value": "VERIFIED_NO_LISTED_PEERS",
+                        "unit": "TEXT",
+                        "period": "AS_OF_OFFER",
+                        "period_date": fdate or "",
+                        "basis": "STATIC",
+                        "printed_page": str(gen_peers.get("pdf_page") or 1),
+                        "pdf_page": int(gen_peers.get("pdf_page") or 1),
+                        "page_offset": 0,
+                        "section_ref": "BASIS_FOR_OFFER_PRICE",
+                        "bbox": None,
+                        "s_parser_agree": 1.0,
+                        "confidence": 0.95,
+                        "validation_status": "VERIFIED",
+                    }
+                )
+        cov_offer = detect_cover_offer_structure(doc)
+        existing_meta_names = {m["field_name"] for m in meta_fields}
+        if cov_offer.get("ISSUE_TYPE") and cov_offer["ISSUE_TYPE"] != "UNKNOWN" and "ISSUE_TYPE" not in existing_meta_names:
+            meta_fields.append(
+                {
+                    "field_name": "ISSUE_TYPE",
+                    "raw_value": cov_offer["ISSUE_TYPE"],
+                    "unit": "TEXT",
+                    "period": "AS_OF_OFFER",
+                    "period_date": fdate or "",
+                    "basis": "OFFER_BASIS",
+                    "printed_page": "1",
+                    "pdf_page": 1,
+                    "page_offset": 0,
+                    "section_ref": "COVER_PAGE",
+                    "bbox": None,
+                    "s_parser_agree": 1.0,
+                    "confidence": 0.95,
+                    "validation_status": "VERIFIED",
+                }
+            )
         if disc_field:
             meta_fields.append(disc_field)
 

@@ -303,8 +303,11 @@ def test_tc06_policy_fail_closed_and_unlock(isolated_workspace: Dict[str, Any]) 
 
 def test_tc07_stop_loss_anchor_lockin_conflict(isolated_workspace: Dict[str, Any]) -> None:
     """TC-07: ANCHOR route triggers POL-11 LOCKIN_CONFLICT FAIL; QIB_NON_ANCHOR passes."""
+    from backend.evidence_graph import init_phase4_tables
+
     deal_id = isolated_workspace["deal_id"]
     conn = db_mod.get_conn()
+    init_phase4_tables(conn)
     conn.execute("UPDATE ocr_review_items SET validation_status='HUMAN_VERIFIED' WHERE deal_id=?", (deal_id,))
     conn.commit()
 
@@ -1181,8 +1184,11 @@ def test_tc27_policy_engine_has_zero_tonbo_fallbacks_when_shares_and_lot_deleted
     import json
     from backend import policy_engine
 
+    from backend.evidence_graph import init_phase4_tables
+
     deal_id = isolated_workspace["deal_id"]
     conn = db_mod.get_conn()
+    init_phase4_tables(conn)
     conn.execute(
         "DELETE FROM extracted_fields WHERE deal_id=? AND field_name IN ('POST_ISSUE_SHARES', 'BID_LOT_SIZE')",
         (deal_id,),
@@ -1201,8 +1207,11 @@ def test_tc27_policy_engine_has_zero_tonbo_fallbacks_when_shares_and_lot_deleted
 
 def test_tc28_checker_cannot_approve_blocked_deal_as_compliance_cleared(isolated_workspace: Dict[str, Any]):
     """TC-28: BLOCKED deals reject APPROVE_WORKING (HTTP 409) and require explicit MARK_DEVIATION_REVIEW with rationale."""
+    from backend.evidence_graph import init_phase4_tables
+
     deal_id = isolated_workspace["deal_id"]
     conn = db_mod.get_conn()
+    init_phase4_tables(conn)
     conn.execute("UPDATE deal_state SET overall_policy_status='BLOCKED' WHERE deal_id=?", (deal_id,))
     conn.commit()
     conn.close()
@@ -1396,3 +1405,111 @@ def test_tc33_lifecycle_fsm_blocks_illegal_stage_skip_and_enforces_roles():
         rationale="Escalating active overseas litigation to IC for documented deviation review.",
     )
     assert ok3 is True and msg3 == "OK"
+
+
+def test_tc34_dynamic_fy23_fy25_and_lakhs_unit_discovery_computes_metrics(isolated_workspace: Dict[str, Any]):
+    """An unseen FY23-FY25 SME issuer in INR Lakhs normalizes to INR Crores and computes core metrics with zero FY26 hardcoding."""
+    from backend import phase2_engine
+    from backend.db import get_conn, utc_now_iso
+    from backend.statement_discovery import (
+        detect_page_unit_scale,
+        map_relative_fiscal_slots,
+        match_canonical_row,
+        parse_column_period,
+        parse_indian_number,
+    )
+
+    unit, mult = detect_page_unit_scale("RESTATED STATEMENT OF PROFIT AND LOSS\n(₹ in Lakhs except share data)")
+    assert unit == "INR_LAKH" and mult == Decimal("0.01")
+    assert parse_column_period("For the year ended March 31, 2025") == "FY25"
+    assert parse_column_period("31.03.2024") == "FY24"
+    slots = map_relative_fiscal_slots(["FY25", "FY24", "FY23"])
+    assert slots == {"FY_LATEST": "FY25", "FY_PREV_1": "FY24", "FY_PREV_2": "FY23"}
+    assert match_canonical_row("Revenue from contracts with customers") == "REVENUE_FROM_OPS"
+    assert parse_indian_number("(450.50)") == Decimal("-450.50")
+
+    now = utc_now_iso()
+    conn = get_conn()
+    conn.execute(
+        "INSERT OR REPLACE INTO deal_state (deal_id, issuer_name, as_of_date, profile, current_version, updated_at) VALUES ('SME-LAKH-2026', 'Solaris Precision SME Ltd', '2026-05-20', 'SME', 'v1.0', ?)",
+        (now,),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO documents (doc_id, deal_id, file_name, storage_uri, detected_type, filing_date, source_rank, confidentiality, sha256_checksum, is_scanned, page_count, ingestion_ts, primary_evidence_allowed) VALUES ('D-SME', 'SME-LAKH-2026', 'smr.pdf', 'smr.pdf', 'RHP', '2026-05-18', 1, 'PUBLIC', 'sme1', 0, 10, ?, 1)",
+        (now,),
+    )
+    # 12,000 Lakhs = 120.00 Cr FY25 Revenue; 10,000 Lakhs = 100.00 Cr FY24 Revenue (+20.00% YoY)
+    rows = [
+        ("S1", "REVENUE_FROM_OPS", "FY25", "2025-03-31", "Restated", "12000.00", "INR_LAKH"),
+        ("S2", "REVENUE_FROM_OPS", "FY24", "2024-03-31", "Restated", "10000.00", "INR_LAKH"),
+        ("S3", "RESTATED_PAT",     "FY25", "2025-03-31", "Restated", "1800.00",  "INR_LAKH"),
+        ("S4", "RESTATED_PAT",     "FY24", "2024-03-31", "Restated", "1200.00",  "INR_LAKH"),
+        ("S5", "TOTAL_EQUITY",     "FY25", "2025-03-31", "Restated", "9000.00",  "INR_LAKH"),
+        ("S6", "OPERATING_CASH_FLOW", "FY25", "2025-03-31", "Restated", "2160.00", "INR_LAKH"),
+    ]
+    for fid, fn, per, pdt, bas, raw_v, u in rows:
+        conn.execute(
+            "INSERT INTO extracted_fields (field_id, deal_id, version, field_name, raw_value, unit, period, period_date, basis, source_doc_id, pdf_page, section_ref, confidence, validation_status, created_at) VALUES (?, 'SME-LAKH-2026', 'v1.0', ?, ?, ?, ?, ?, ?, 'D-SME', 10, 'FS', 0.95, 'VERIFIED', ?)",
+            (fid, fn, raw_v, u, per, pdt, bas, now),
+        )
+    conn.commit()
+    conn.close()
+
+    phase2_engine.run_phase2("SME-LAKH-2026", version="v1.0", verbose=False)
+    conn = get_conn()
+    mets = {
+        r["metric_code"]: dict(r)
+        for r in conn.execute("SELECT * FROM calculated_metrics WHERE deal_id='SME-LAKH-2026' AND version='v1.0'").fetchall()
+    }
+    conn.close()
+
+    ok_codes = [k for k, v in mets.items() if v.get("exception_status") == "OK"]
+    assert len(ok_codes) >= 3, f"Expected >=3 OK financial metrics on FY24-FY25 Lakhs SME issuer, got: {ok_codes}"
+    assert "57282100" not in str(mets) and "4009.75" not in str(mets)
+
+
+def test_tc35_evidence_graph_override_computes_blast_radius_and_invalidates_approval(isolated_workspace: Dict[str, Any]):
+    """Overriding POST_ISSUE_SHARES computes downstream blast radius and downgrades prior CHECKER_APPROVED_WORKING to REVALIDATION_REQUIRED."""
+    from backend.evidence_graph import init_phase4_tables
+
+    deal_id = isolated_workspace["deal_id"]
+    conn = db_mod.get_conn()
+    init_phase4_tables(conn)
+    conn.execute(
+        "UPDATE deal_state SET approval_status='CHECKER_APPROVED_WORKING', lifecycle_stage='CHECKER_APPROVED_WORKING' WHERE deal_id=?",
+        (deal_id,),
+    )
+    conn.commit()
+    conn.close()
+
+    client = TestClient(api_mod.app)
+    maker_hdrs = _auth_headers(client, "maker_dcm_01", "AU-Maker#2026")
+
+    r = client.post(
+        f"/api/v1/deals/{deal_id}/override",
+        json={
+            "field_name": "POST_ISSUE_SHARES",
+            "period": "AS_OF_OFFER",
+            "new_value": "57282150",
+            "rationale": "Testing active evidence-graph blast radius and automatic approval invalidation.",
+        },
+        headers=maker_hdrs,
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    impact = body.get("impact_summary", {})
+    assert impact.get("revalidation_required") is True
+    assert "M-01" in impact.get("affected_metrics", [])
+    assert len(impact.get("affected_policies", [])) >= 1
+
+    conn = db_mod.get_conn()
+    ds = conn.execute("SELECT approval_status, lifecycle_stage FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
+    inv_evt = conn.execute(
+        "SELECT COUNT(*) FROM audit_events WHERE deal_id=? AND action='APPROVAL_INVALIDATED_BY_OVERRIDE'",
+        (deal_id,),
+    ).fetchone()[0]
+    conn.close()
+
+    assert ds["approval_status"] == "REVALIDATION_REQUIRED"
+    assert ds["lifecycle_stage"] == "EXTRACTION_VERIFIED"
+    assert inv_evt >= 1

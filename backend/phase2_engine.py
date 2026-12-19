@@ -298,21 +298,71 @@ def run_phase2(
         print(f"=== AU NIRNAY PHASE 2: GUARD ENGINE, EXECUTABLE POLICY & 8-TAB EXCEL ({deal_id} | {version}) ===\n")
         print(f"Loaded {len(live)} fields | {anc_data['all_count']} anchor rows | {len(peers_db)} peers | {len(catalog)} catalog rules.\n")
 
-    # Resolve all inputs strictly from SQLite via field_catalog.yaml
+    # Resolve all inputs strictly from SQLite via field_catalog.yaml (with dynamic fiscal-slot discovery for non-FY26 issuers)
+    from backend.statement_discovery import map_relative_fiscal_slots
+
+    _slots = map_relative_fiscal_slots([p for (_fn, p) in live.keys()])
+    _fy_curr = _slots.get("FY_LATEST") or "FY26"
+    _fy_prev = _slots.get("FY_PREV_1") or "FY25"
+    _fy_prev2 = _slots.get("FY_PREV_2") or "FY24"
+
+    def _slot_dec(field_names: List[str], period: str) -> Tuple[Optional[Decimal], str, str, str]:
+        for fn in field_names:
+            rec = live.get((fn, period))
+            if not rec:
+                continue
+            raw = str(rec.get("raw_value") or "").replace(",", "").strip()
+            if not raw or raw.upper() in ("MISSING_INPUT", "N/A", "NONE"):
+                continue
+            try:
+                val = Decimal(raw)
+            except InvalidOperation:
+                continue
+            u = str(rec.get("unit") or "").upper()
+            if u in ("INR_LAKH", "INR_LAKHS", "LAKH", "LAKHS"):
+                val = val / Decimal("100")
+            elif u in ("INR_MN", "INR_MILLION", "MN", "MILLION"):
+                val = val / Decimal("10")
+            elif u in ("INR_THOUSAND", "THOUSAND"):
+                val = val / Decimal("10000")
+            cit = f"{rec.get('detected_type', 'DOC')} p.{rec.get('printed_page') or rec.get('pdf_page', '?')} ({period})"
+            return val, str(rec.get("period_date") or ""), str(rec.get("basis") or "RESTATED"), cit
+        return None, "", "RESTATED", "MISSING_INPUT"
+
     rev_26, rev_26_dt, rev_26_b, rev_26_cit, _ = resolve_catalog_decimal(live, catalog, "REVENUE_FROM_OPS_FY26", missing_log)
+    if rev_26 is None and _fy_curr != "FY26":
+        rev_26, rev_26_dt, rev_26_b, rev_26_cit = _slot_dec(["REVENUE_FROM_OPS", "REVENUE_FROM_OPERATIONS", "REVENUE"], _fy_curr)
     rev_25, rev_25_dt, rev_25_b, rev_25_cit, _ = resolve_catalog_decimal(live, catalog, "REVENUE_FROM_OPS_FY25", missing_log)
+    if rev_25 is None and _fy_prev != "FY25":
+        rev_25, rev_25_dt, rev_25_b, rev_25_cit = _slot_dec(["REVENUE_FROM_OPS", "REVENUE_FROM_OPERATIONS", "REVENUE"], _fy_prev)
     rev_24, rev_24_dt, rev_24_b, rev_24_cit, _ = resolve_catalog_decimal(live, catalog, "REVENUE_FROM_OPS_FY24", missing_log)
+    if rev_24 is None and _fy_prev2 != "FY24":
+        rev_24, rev_24_dt, rev_24_b, rev_24_cit = _slot_dec(["REVENUE_FROM_OPS", "REVENUE_FROM_OPERATIONS", "REVENUE"], _fy_prev2)
     tot_inc_26, _, _, tot_inc_cit, _ = resolve_catalog_decimal(live, catalog, "TOTAL_INCOME_FY26", missing_log)
+    if tot_inc_26 is None and _fy_curr != "FY26":
+        tot_inc_26, _, _, tot_inc_cit = _slot_dec(["TOTAL_INCOME"], _fy_curr)
     pat_26, pat_26_dt, pat_26_b, pat_26_cit, _ = resolve_catalog_decimal(live, catalog, "RESTATED_PAT_FY26", missing_log)
+    if pat_26 is None and _fy_curr != "FY26":
+        pat_26, pat_26_dt, pat_26_b, pat_26_cit = _slot_dec(["RESTATED_PAT", "PAT"], _fy_curr)
     pat_25, _, _, pat_25_cit, _ = resolve_catalog_decimal(live, catalog, "RESTATED_PAT_FY25", missing_log)
+    if pat_25 is None and _fy_prev != "FY25":
+        pat_25, _, _, pat_25_cit = _slot_dec(["RESTATED_PAT", "PAT"], _fy_prev)
     pat_24, _, _, pat_24_cit, _ = resolve_catalog_decimal(live, catalog, "RESTATED_PAT_FY24", missing_log)
+    if pat_24 is None and _fy_prev2 != "FY24":
+        pat_24, _, _, pat_24_cit = _slot_dec(["RESTATED_PAT", "PAT"], _fy_prev2)
     pbt_26, _, _, pbt_26_cit, _ = resolve_catalog_decimal(live, catalog, "RESTATED_PBT_FY26", missing_log)
     fin_26, _, _, fin_26_cit, _ = resolve_catalog_decimal(live, catalog, "FINANCE_COSTS_FY26", missing_log)
     dep_26, _, _, dep_26_cit, _ = resolve_catalog_decimal(live, catalog, "DEPRECIATION_FY26", missing_log)
     oi_26, _, _, oi_26_cit, _ = resolve_catalog_decimal(live, catalog, "OTHER_INCOME_FY26", missing_log)
     eq_26, eq_26_dt, eq_26_b, eq_26_cit, _ = resolve_catalog_decimal(live, catalog, "TOTAL_EQUITY_FY26", missing_log)
+    if eq_26 is None and _fy_curr != "FY26":
+        eq_26, eq_26_dt, eq_26_b, eq_26_cit = _slot_dec(["TOTAL_EQUITY"], _fy_curr)
     st_debt_26, debt_26_dt, debt_26_b, debt_26_cit, _ = resolve_catalog_decimal(live, catalog, "SHORT_TERM_BORROWINGS_FY26", missing_log)
+    if st_debt_26 is None and _fy_curr != "FY26":
+        st_debt_26, debt_26_dt, debt_26_b, debt_26_cit = _slot_dec(["SHORT_TERM_BORROWINGS"], _fy_curr)
     lt_debt_26, _, _, _, _ = resolve_catalog_decimal(live, catalog, "LONG_TERM_BORROWINGS_FY26", missing_log)
+    if lt_debt_26 is None and _fy_curr != "FY26":
+        lt_debt_26, _, _, _ = _slot_dec(["LONG_TERM_BORROWINGS"], _fy_curr)
     debt_q1, debt_q1_dt, debt_q1_b, debt_q1_cit, _ = resolve_catalog_decimal(live, catalog, "SHORT_TERM_BORROWINGS_Q1", missing_log)
     cash_26, _, _, cash_26_cit, _ = resolve_catalog_decimal(live, catalog, "CASH_AND_BANK_FY26", missing_log)
     obank_26, _, _, obank_26_cit, _ = resolve_catalog_decimal(live, catalog, "OTHER_BANK_BALANCES_FY26", missing_log)
@@ -328,6 +378,8 @@ def run_phase2(
     tr_26, _, _, tr_26_cit, _ = resolve_catalog_decimal(live, catalog, "TRADE_RECEIVABLES_FY26", missing_log)
     tp_26, _, _, tp_26_cit, _ = resolve_catalog_decimal(live, catalog, "TRADE_PAYABLES_FY26", missing_log)
     ocf_26, _, _, ocf_26_cit, _ = resolve_catalog_decimal(live, catalog, "NET_OCF_FY26", missing_log)
+    if ocf_26 is None:
+        ocf_26, _, _, ocf_26_cit = _slot_dec(["OPERATING_CASH_FLOW", "NET_OCF"], _fy_curr)
     icf_26, _, _, _, _ = resolve_catalog_decimal(live, catalog, "NET_ICF_FY26", missing_log)
     fcf_26, _, _, _, _ = resolve_catalog_decimal(live, catalog, "NET_FCF_FY26", missing_log)
     net_cash_chg_26, _, _, _, _ = resolve_catalog_decimal(live, catalog, "NET_CASH_CHANGE_FY26", missing_log)
