@@ -1,5 +1,5 @@
 {
-  "generated_at_utc": "2026-12-19T06:28:33.104379+00:00",
+  "generated_at_utc": "2026-12-19T08:30:46.061925+00:00",
   "total_real_rhps_tested": 2,
   "all_zero_tonbo_leak": true,
   "results": [
@@ -9,7 +9,7 @@
       "profile": "SME",
       "provenance": "GENUINE_PUBLIC_SEBI_RHP",
       "status": "OK",
-      "runtime_sec": 33.67,
+      "runtime_sec": 22.21,
       "extracted_fields_count": 8,
       "detected_fiscal_periods": [],
       "detected_units": [
@@ -85,7 +85,7 @@
       "profile": "MAINBOARD",
       "provenance": "GENUINE_PUBLIC_SEBI_RHP",
       "status": "OK",
-      "runtime_sec": 21.46,
+      "runtime_sec": 25.5,
       "extracted_fields_count": 80,
       "detected_fiscal_periods": [
         "FY24",

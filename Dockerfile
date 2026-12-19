@@ -26,7 +26,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY backend/ ./backend/
 COPY config/ ./config/
 RUN mkdir -p data/tonbo data/substitutes data/uploads data/sandbox_demo artifacts/crops artifacts/charts
-COPY data/tonbo/ ./data/tonbo/
 
 # Pre-bake the Sandbox DB at build time, then lock down permissions and switch to non-root appuser
 RUN APP_MODE=SANDBOX python -c "from backend.bootstrap_sandbox import bootstrap_if_empty; print(bootstrap_if_empty('SANDBOX'))" \

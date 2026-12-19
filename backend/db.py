@@ -291,6 +291,14 @@ def init_all_tables(conn: Optional[sqlite3.Connection] = None) -> sqlite3.Connec
             PRIMARY KEY (doc_id, pdf_page)
         );
 
+        CREATE TABLE IF NOT EXISTS chunk_embeddings (
+            deal_id TEXT NOT NULL,
+            chunk_key TEXT NOT NULL,
+            model_name TEXT NOT NULL,
+            vector_json TEXT NOT NULL,
+            PRIMARY KEY (deal_id, chunk_key, model_name)
+        );
+
         CREATE TABLE IF NOT EXISTS policy_evaluations (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             deal_id TEXT NOT NULL,

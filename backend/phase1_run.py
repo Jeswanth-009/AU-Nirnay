@@ -1339,9 +1339,18 @@ def ingest_single_document(
             stmt_pages = find_statement_pages(doc, 1, len(doc))
 
         fin_fields = extract_financial_rows(pdf_path, doc, stmt_pages)
+        from backend.statement_discovery import (
+            detect_cover_offer_structure,
+            extract_generic_financial_statements_fallback,
+            extract_listed_peers_generic,
+        )
+
+        if len(fin_fields) < 6:
+            fb_fields = extract_generic_financial_statements_fallback(pdf_path, deal_id, doc_id)
+            if fb_fields:
+                fin_fields.extend(fb_fields)
         meta_fields = extract_offer_and_kpi_fields(doc, toc, fdate)
         peers_list, disc_field = extract_listed_peers(pdf_path, doc, toc)
-        from backend.statement_discovery import detect_cover_offer_structure, extract_listed_peers_generic
 
         if not peers_list:
             gen_peers = extract_listed_peers_generic(str(pdf_path))

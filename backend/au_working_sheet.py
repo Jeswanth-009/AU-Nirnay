@@ -44,7 +44,7 @@ def append_au_treasury_working_tab(
 
     rows_b1 = [
         ("Bid Shares (Multiple of Lot Size)", int(treasury["snapped_shares"]), "Lot Size", int(treasury["lot_size"])),
-        ("Issue / Bid Price (INR)", float(treasury["application_bid_exact_cr"]) * 1e7 / max(1, int(treasury["snapped_shares"])), "Lots Applied", "=B4/D4"),
+        ("Issue / Bid Price (INR)", float(treasury["application_bid_exact_cr"]) * 1e7 / max(1, int(treasury["snapped_shares"])), "Lots Applied", "=IF(D4=0,0,B4/D4)"),
         ("Application Bid Amount (INR Cr)", "=B4*B5/10000000", "Net Issue Size @ Cap (Cr)", float(net_offer["net_cap_cr"])),
         ("Cost of Borrowing (TREPS %)", float(treasury["treps_rate_pct"]) / 100.0, "Employee Discount Adj (Cr)", float(net_offer["employee_discount_cr"])),
         ("7-Day Bank FD Rate (%)", float(treasury["fd_7d_rate_pct"]) / 100.0, "Time to Listing (Days)", int(treasury["money_blocked_days"])),

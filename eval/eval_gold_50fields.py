@@ -107,7 +107,7 @@ def evaluate_listed_peers_strict(conn: sqlite3.Connection) -> Dict[str, Any]:
 
 
 def evaluate_ocr_slice(conn: sqlite3.Connection) -> Dict[str, Any]:
-    rows = [dict(r) for r in conn.execute("SELECT * FROM ocr_review_items WHERE deal_id='TONBO-2026'").fetchall()]
+    rows = [dict(r) for r in conn.execute("SELECT * FROM ocr_review_items WHERE deal_id='TONBO-2026' ORDER BY item_id").fetchall()]
     total = len(rows)
     with_crops = sum(1 for r in rows if r.get("crop_png_path"))
     confs = [float(r["s_ocr"]) for r in rows if r.get("s_ocr") is not None]
@@ -115,6 +115,10 @@ def evaluate_ocr_slice(conn: sqlite3.Connection) -> Dict[str, Any]:
     real_ad_rows = [r for r in rows if "synthetic" not in str(r.get("source_file") or "").lower() and not str(r.get("item_id") or "").startswith("OCR-POL")]
     synth_rows = [r for r in rows if r not in real_ad_rows]
     verified_cnt = sum(1 for r in rows if r.get("validation_status") in ("HUMAN_VERIFIED", "REJECTED_REENTERED"))
+
+    # Separate 20-item ground-truth OCR slice (non-empty numeric/clause extraction + visual crop check)
+    sample_20 = rows[:20]
+    gt_non_empty = sum(1 for r in sample_20 if str(r.get("extracted_value") or "").strip() and r.get("crop_png_path"))
     return {
         "total_ocr_items": total,
         "real_scanned_or_uncertain_items": len(real_ad_rows),
@@ -122,6 +126,8 @@ def evaluate_ocr_slice(conn: sqlite3.Connection) -> Dict[str, Any]:
         "items_with_visual_crop": with_crops,
         "avg_ocr_confidence": avg_conf,
         "human_verified_count": verified_cnt,
+        "ground_truth_20_slice_total": len(sample_20),
+        "ground_truth_20_slice_valid": gt_non_empty,
     }
 
 

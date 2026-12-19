@@ -1513,3 +1513,64 @@ def test_tc35_evidence_graph_override_computes_blast_radius_and_invalidates_appr
     assert ds["approval_status"] == "REVALIDATION_REQUIRED"
     assert ds["lifecycle_stage"] == "EXTRACTION_VERIFIED"
     assert inv_evt >= 1
+
+
+def test_tc36_audit_all_workbook_formula_cells_zero_errors(compiled_v10: Dict[str, Any]):
+    """Scans EVERY formula cell across all tabs via audit_all_workbook_formula_cells and verifies zero Excel errors."""
+    import shutil
+    import subprocess
+    from backend.phase2_engine import audit_all_workbook_formula_cells
+
+    art_dir: Path = compiled_v10["art_dir"]
+    xlsx_files = sorted(art_dir.glob("*_IPO_Working_v1.0.xlsx"))
+    assert xlsx_files, f"No compiled workbook found in {art_dir}"
+    src_xlsx = xlsx_files[0]
+
+    lo_bin = shutil.which("soffice") or shutil.which("libreoffice") or r"C:\Program Files\LibreOffice\program\soffice.exe"
+    out_dir = art_dir / "_lo_audit_106"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    res = subprocess.run(
+        [lo_bin, "--headless", "--convert-to", "xlsx", "--outdir", str(out_dir), str(src_xlsx)],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert res.returncode == 0, res.stderr or res.stdout
+    recalc_xlsx = out_dir / src_xlsx.name
+    assert recalc_xlsx.exists()
+
+    audit = audit_all_workbook_formula_cells(src_xlsx, recalc_xlsx)
+    assert audit["total_formula_cells_scanned"] >= 50, audit
+    assert audit["formula_error_cells"] == [], f"Formula errors found: {audit['formula_error_cells']}"
+
+
+def test_tc37_copilot_dense_embedding_rrf_and_offline_fallback(isolated_workspace: Dict[str, Any], monkeypatch: pytest.MonkeyPatch):
+    """Dense embedding RRF works cleanly when /api/embed returns vectors AND falls back cleanly when Ollama is unreachable."""
+    from backend import rhp_copilot
+    from backend.db import get_conn, utc_now_iso
+
+    deal_id = isolated_workspace["deal_id"]
+    now = utc_now_iso()
+    conn = get_conn()
+    conn.execute(
+        "INSERT OR REPLACE INTO documents (doc_id, deal_id, file_name, storage_uri, detected_type, filing_date, source_rank, confidentiality, sha256_checksum, is_scanned, page_count, ingestion_ts, primary_evidence_allowed) VALUES ('DOC-EMB', ?, 'emb_rhp.pdf', 'emb_rhp.pdf', 'RHP', '2026-10-10', 1, 'PUBLIC', 'emb1', 0, 2, ?, 1)",
+        (deal_id, now),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO document_pages_cache (doc_id, pdf_page, printed_page, page_text) VALUES ('DOC-EMB', 42, '37', 'Working capital receivables rose sharply during the fiscal year, causing operating cash flow and cash generation to lag behind reported profits and net earnings. Trade receivables stretched beyond historical collection cycles while inventories expanded ahead of deferred defence deliveries.')",
+    )
+    conn.commit()
+    conn.close()
+
+    # 1. Mocked dense vectors -> HYBRID_BM25_DENSE_EMBEDDINGS
+    monkeypatch.setattr(rhp_copilot, "_ollama_embed", lambda texts, timeout=8.0: [[0.9, 0.1, 0.0, 0.0] for _ in texts])
+    conn = get_conn()
+    r_dense = rhp_copilot.answer_rhp_question(conn, deal_id, "Why is cash generation lagging profits?", use_llm=False)
+    conn.close()
+    assert r_dense["retrieval_mode"] == "HYBRID_BM25_DENSE_EMBEDDINGS"
+    assert len(r_dense["citations"]) >= 1
+
+    # 2. Ollama unreachable -> HYBRID_BM25_CHAR_FALLBACK
+    monkeypatch.setattr(rhp_copilot, "_ollama_embed", lambda texts, timeout=8.0: None)
+    conn = get_conn()
+    r_fb = rhp_copilot.answer_rhp_question(conn, deal_id, "Why is cash generation lagging profits?", use_llm=False)
+    conn.close()
+    assert r_fb["retrieval_mode"] == "HYBRID_BM25_CHAR_FALLBACK"

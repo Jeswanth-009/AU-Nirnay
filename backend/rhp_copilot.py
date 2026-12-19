@@ -217,6 +217,113 @@ def _find_snippet_bbox(pdf_path: Path, pdf_page: int, snippet: str) -> Optional[
     return None
 
 
+import os
+import math
+
+EMBED_MODEL = os.getenv("AU_EMBED_MODEL", "nomic-embed-text")
+OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+
+
+def _ollama_embed(texts: List[str], timeout: float = 8.0) -> Optional[List[List[float]]]:
+    """Calls local Ollama /api/embed; returns None cleanly if Ollama is offline."""
+    if not texts:
+        return []
+    try:
+        payload = json.dumps({"model": EMBED_MODEL, "input": texts}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{OLLAMA_HOST}/api/embed",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            embs = data.get("embeddings")
+            if isinstance(embs, list) and len(embs) == len(texts):
+                return embs
+    except Exception:
+        return None
+    return None
+
+
+def _dense_cosine(a: List[float], b: List[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    return (dot / (na * nb)) if (na > 0 and nb > 0) else 0.0
+
+
+def _fuse_dense_embeddings_rrf(
+    conn: sqlite3.Connection,
+    deal_id: str,
+    query: str,
+    chunks: List[Dict[str, Any]],
+    bm25_ranked: List[Any],
+) -> Tuple[Optional[List[Tuple[int, float]]], str]:
+    """
+    Embeds top BM25/section candidates (cached in SQLite chunk_embeddings) + query via local Ollama.
+    Returns (dense_ranked, 'HYBRID_BM25_DENSE_EMBEDDINGS') on success,
+    or (None, 'HYBRID_BM25_CHAR_FALLBACK') if Ollama is unreachable.
+    """
+    cand_indices = [idx for idx, _sc, _, _ in bm25_ranked[:40]]
+    if not cand_indices:
+        return None, "HYBRID_BM25_CHAR_FALLBACK"
+
+    # Load cached vectors
+    cached: Dict[str, List[float]] = {}
+    try:
+        for r in conn.execute(
+            "SELECT chunk_key, vector_json FROM chunk_embeddings WHERE deal_id=? AND model_name=?",
+            (deal_id, EMBED_MODEL),
+        ).fetchall():
+            cached[r["chunk_key"]] = json.loads(r["vector_json"])
+    except Exception:
+        cached = {}
+
+    missing_keys: List[str] = []
+    missing_texts: List[str] = []
+    idx_to_key: Dict[int, str] = {}
+    for ci in cand_indices:
+        ch = chunks[ci]
+        ckey = f"{ch['doc_id']}:p{ch['pdf_page']}:{hash(ch['page_text'][:200])}"
+        idx_to_key[ci] = ckey
+        if ckey not in cached:
+            missing_keys.append(ckey)
+            missing_texts.append((ch["page_text"] or "")[:1200])
+
+    # Embed query + any missing chunks
+    q_embs = _ollama_embed([query], timeout=6.0)
+    if not q_embs:
+        return None, "HYBRID_BM25_CHAR_FALLBACK"
+    q_vec = q_embs[0]
+
+    if missing_texts:
+        new_embs = _ollama_embed(missing_texts, timeout=15.0)
+        if not new_embs:
+            return None, "HYBRID_BM25_CHAR_FALLBACK"
+        for ck, vec in zip(missing_keys, new_embs):
+            cached[ck] = vec
+            try:
+                conn.execute(
+                    "INSERT OR REPLACE INTO chunk_embeddings (deal_id, chunk_key, model_name, vector_json) VALUES (?, ?, ?, ?)",
+                    (deal_id, ck, EMBED_MODEL, json.dumps(vec)),
+                )
+            except Exception:
+                pass
+        try:
+            conn.commit()
+        except Exception:
+            pass
+
+    dense_scored = [
+        (ci, _dense_cosine(q_vec, cached[idx_to_key[ci]]))
+        for ci in cand_indices
+        if idx_to_key[ci] in cached
+    ]
+    dense_scored.sort(key=lambda x: x[1], reverse=True)
+    return dense_scored, "HYBRID_BM25_DENSE_EMBEDDINGS"
+
+
 from backend.claim_verifier import build_evidence_index_for_deal, verify_text_claims
 
 
@@ -413,13 +520,16 @@ def answer_rhp_question(
             bm25_scores.append((idx, bm25, exact_hits, syn_hits))
             sem_scores.append((idx, sem))
 
-    # Reciprocal Rank Fusion (RRF)
+    # Reciprocal Rank Fusion (RRF) — run dense embeddings BEFORE abstention so true semantic matches aren't dropped
     bm25_ranked = sorted(bm25_scores, key=lambda x: x[1], reverse=True)
     sem_ranked = sorted(sem_scores, key=lambda x: x[1], reverse=True)
+    dense_ranked, retrieval_mode = _fuse_dense_embeddings_rrf(conn, deal_id, q_clean, chunks, bm25_ranked)
+    active_sem_ranked = dense_ranked if dense_ranked is not None else sem_ranked
+
     top_bm25 = bm25_ranked[0][1] if bm25_ranked else 0.0
     top_exact = max((x[2] for x in bm25_ranked[:5]), default=0)
     top_syn = max((x[3] for x in bm25_ranked[:5]), default=0)
-    top_sem = sem_ranked[0][1] if sem_ranked else 0.0
+    top_sem = active_sem_ranked[0][1] if active_sem_ranked else 0.0
 
     # Explicit Abstention Gate: require sufficient lexical+semantic grounding across the query
     top_distinct = max((x[2] + x[3] for x in bm25_ranked[:5]), default=0)
@@ -441,6 +551,7 @@ def answer_rhp_question(
             "deal_id": deal_id,
             "version": ver,
             "question": q_clean,
+            "retrieval_mode": retrieval_mode,
             "answer": "Insufficient grounded evidence in ingested filings to answer this question.",
             "engine_used": "ABSTENTION_LOW_RELEVANCE",
             "claim_verifier_passed": True,
@@ -455,9 +566,9 @@ def answer_rhp_question(
     for rank, (idx, sc, _, _) in enumerate(bm25_ranked[:40], start=1):
         if sc > 0:
             rrf_map[idx] = rrf_map.get(idx, 0.0) + 1.0 / (60.0 + rank)
-    for rank, (idx, sc) in enumerate(sem_ranked[:40], start=1):
+    for rank, (idx, sc) in enumerate(active_sem_ranked[:40], start=1):
         if sc > 0.05:
-            rrf_map[idx] = rrf_map.get(idx, 0.0) + 0.85 / (60.0 + rank)
+            rrf_map[idx] = rrf_map.get(idx, 0.0) + (1.0 if dense_ranked is not None else 0.85) / (60.0 + rank)
 
     fused_ids = [idx for idx, _ in sorted(rrf_map.items(), key=lambda x: x[1], reverse=True)]
     seen_pages: Set[Tuple[str, int]] = set()
@@ -571,6 +682,7 @@ def answer_rhp_question(
         "question": q_clean,
         "answer": verified_ans,
         "engine_used": engine_used,
+        "retrieval_mode": retrieval_mode,
         "claim_verifier_passed": verifier_ok,
         "unbound_stripped": stripped,
         "governance_blocked": False,

@@ -203,6 +203,33 @@ def verify_libreoffice_parity(
         return passed, len(expected_cells), details
 
 
+EXCEL_ERROR_TOKENS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "Err:")
+
+
+def audit_all_workbook_formula_cells(xlsx_path: Path, recalculated_xlsx_path: Path) -> Dict[str, Any]:
+    """Scans EVERY formula cell across all tabs after LibreOffice recalculation for Excel error tokens."""
+    wb_f = openpyxl.load_workbook(xlsx_path, data_only=False)
+    wb_v = openpyxl.load_workbook(recalculated_xlsx_path, data_only=True)
+    total_formulas = 0
+    error_cells: List[str] = []
+    for sname in wb_f.sheetnames:
+        ws_f, ws_v = wb_f[sname], wb_v[sname]
+        for row in ws_f.iter_rows():
+            for cell in row:
+                if isinstance(cell.value, str) and cell.value.startswith("="):
+                    total_formulas += 1
+                    cached = ws_v[cell.coordinate].value
+                    if cached is None or any(tok in str(cached) for tok in EXCEL_ERROR_TOKENS):
+                        error_cells.append(f"{sname}!{cell.coordinate}={cached}")
+    wb_f.close()
+    wb_v.close()
+    return {
+        "total_formula_cells_scanned": total_formulas,
+        "formula_cells_error_free": total_formulas - len(error_cells),
+        "formula_error_cells": error_cells,
+    }
+
+
 def load_anchor_summary(conn: sqlite3.Connection, deal_id: str, version: str) -> Dict[str, Any]:
     rows = [
         dict(r)

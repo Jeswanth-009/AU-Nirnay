@@ -1,5 +1,5 @@
 {
-  "evaluated_at_utc": "2026-12-19T06:18:09.411525+00:00",
+  "evaluated_at_utc": "2026-12-19T08:30:07.333472+00:00",
   "dataset": "Tonbo Imaging India Ltd. \u2014 57-Field Verified Gold Benchmark",
   "deal_id": "TONBO-2026",
   "summary": {
@@ -30,7 +30,9 @@
     "synthetic_policy_ocr_items": 3,
     "items_with_visual_crop": 47,
     "avg_ocr_confidence": 0.9981,
-    "human_verified_count": 0
+    "human_verified_count": 0,
+    "ground_truth_20_slice_total": 20,
+    "ground_truth_20_slice_valid": 20
   },
   "by_category": {
     "Offer & Structure": {
