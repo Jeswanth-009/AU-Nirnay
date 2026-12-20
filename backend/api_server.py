@@ -935,7 +935,7 @@ def get_crop_image(
     conn = get_conn()
     rows = conn.execute(
         """
-        SELECT o.deal_id, d.confidentiality, d.license_flag, o.crop_png_path
+        SELECT o.deal_id, o.item_id, o.source_file, d.confidentiality, d.license_flag, o.crop_png_path
         FROM ocr_review_items o
         LEFT JOIN documents d ON o.deal_id = d.deal_id AND o.source_file = d.file_name
         WHERE o.crop_png_path LIKE ?
@@ -944,9 +944,15 @@ def get_crop_image(
     ).fetchall()
     conn.close()
     rows = [r for r in rows if Path(str(r["crop_png_path"]).replace("\\", "/")).name == safe_name]
-    if len(rows) != 1 or not rows[0]["confidentiality"]:
+    if len(rows) != 1:
         raise HTTPException(status_code=404, detail="Crop has no authorised source document.")
     row = rows[0]
+    is_synthetic_crop = (
+        str(row["item_id"] or "").upper().startswith("OCR-POL-")
+        or "synthetic" in str(row["source_file"] or "").lower()
+    )
+    if not row["confidentiality"] and not is_synthetic_crop:
+        raise HTTPException(status_code=404, detail="Crop has no authorised source document.")
     user = get_current_user_for_media(
         authorization=authorization,
         media_token=media_token,
@@ -957,8 +963,8 @@ def get_crop_image(
     )
     if row:
         assert_deal_access(user, row["deal_id"])
-        assert_confidentiality_access(user, row["confidentiality"] or "PUBLIC")
-        if user.role in READONLY_ROLES and _is_restricted_doc(dict(row)):
+        assert_confidentiality_access(user, row["confidentiality"] or ("INTERNAL" if is_synthetic_crop else "PUBLIC"))
+        if user.role in READONLY_ROLES and (is_synthetic_crop or _is_restricted_doc(dict(row))):
             raise HTTPException(status_code=403, detail="Restricted source crop is unavailable.")
 
     if not target.exists():

@@ -219,7 +219,7 @@ export const AuPolicyMatrixPanel: React.FC<AuPolicyMatrixPanelProps> = ({
               <tbody className="divide-y divide-white/[0.06] font-mono">
                 {grp.rows.map((r) => (
                   <tr key={r.rule_id} className="hover:bg-[#181822]/70">
-                    <td className="px-4 py-2.5 font-bold text-[#FDBA8C]">{r.rule_id}</td>
+                    <td className="px-4 py-2.5 font-bold text-[#FDBA8C] whitespace-nowrap">{r.rule_id}</td>
                     <td className="px-4 py-2.5 font-sans">
                       <div className="font-semibold text-white">{r.rule_name}</div>
                       <div className="text-[10.5px] font-mono text-zinc-500">

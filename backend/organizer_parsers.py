@@ -702,7 +702,16 @@ def extract_selling_shareholder_waca(
                     name = cells[name_idx]
                     if re.search(r"^(total|sr\.?\s*no|name\s+of|particulars|note)", name, re.I):
                         continue
-                    if len(name) < 3 or name.lower() in seen_names:
+                    if len(name) < 3 or len(name) > 75 or name.lower() in seen_names:
+                        continue
+                    # Reject prospectus paragraphs, headings & service-provider names
+                    if re.search(
+                        r"(first public offering|investments in equity|reasonable inquiries|proposed to be listed|"
+                        r"book running|lead manager|registrar|kfin technologies|red herring prospectus|"
+                        r"equity shares offered|name and logo|risk factors|offer for sale by)",
+                        name,
+                        re.I,
+                    ):
                         continue
 
                     if re.fullmatch(r"\d+\.?", name) and len(cells) > 1:
