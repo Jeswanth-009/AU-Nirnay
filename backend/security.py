@@ -183,6 +183,8 @@ def decode_and_verify_token(token: str) -> AuthUser:
             raise ValueError("Unsupported algorithm")
 
         payload = json.loads(_b64url_decode(p_b64).decode("utf-8"))
+        if payload.get("scope") == "media":
+            raise ValueError("Media tokens cannot be used as session credentials")
         now = int(time.time())
         if int(payload.get("exp", 0)) < now:
             raise ValueError("Token expired")
@@ -319,11 +321,19 @@ def verify_media_token(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Media token resource_type mismatch.")
     if expected_resource_id != "*" and claims.get("resource_id") != expected_resource_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Media token not valid for this specific resource.")
+    init_auth_tables()
+    conn = get_conn()
+    try:
+        account = conn.execute("SELECT actor_id, role, display_name, deal_scope, is_active FROM auth_users WHERE actor_id=?", (claims.get("sub"),)).fetchone()
+    finally:
+        conn.close()
+    if not account or not account["is_active"]:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Account inactive or unavailable.")
     return AuthUser(
-        actor_id=str(claims["sub"]),
-        role=str(claims["role"]).upper(),
-        display_name=str(claims.get("name") or claims["sub"]),
-        deal_scope=str(claims.get("deal_scope") or "*"),
+        actor_id=account["actor_id"],
+        role=account["role"].upper(),
+        display_name=account["display_name"],
+        deal_scope=account["deal_scope"],
         jti=str(claims["jti"]),
         exp=int(claims["exp"]),
     )
@@ -445,7 +455,7 @@ def assert_deal_access(user: AuthUser, deal_id: str) -> None:
 
 def assert_confidentiality_access(user: AuthUser, confidentiality: str) -> None:
     conf = str(confidentiality or "PUBLIC").upper()
-    if user.role == "AUDITOR_READONLY" and conf in ("RESTRICTED", "CONFIDENTIAL", "INTERNAL_RESTRICTED"):
+    if user.role == "AUDITOR_READONLY" and conf in ("RESTRICTED", "CONFIDENTIAL", "INTERNAL_RESTRICTED", "INTERNAL_BANK"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="AUDITOR_READONLY cannot download raw RESTRICTED/CONFIDENTIAL source files.",

@@ -34,6 +34,8 @@ from backend.db import (
     init_all_tables,
     utc_now_iso,
     verify_audit_chain,
+    version_tuple,
+    assert_version_writable,
 )
 from backend.narrative_extractor import extract_rhp_narratives
 from backend.phase2_engine import find_soffice, load_anchor_summary, load_live_fields, load_peers_rows
@@ -90,13 +92,16 @@ def run_scanned_policy_ocr(
     policy_pdf: Optional[Path] = None,
     skip_if_exists: bool = False,
 ) -> List[Dict[str, Any]]:
+    state = conn.execute("SELECT profile FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
+    is_sme = bool(state and str(state["profile"]).upper() == "SME")
     existing_all = [
         dict(r)
         for r in conn.execute(
-            "SELECT * FROM ocr_review_items WHERE deal_id=? AND item_id LIKE 'OCR-POL-%'",
-            (deal_id,),
+            "SELECT * FROM ocr_review_items WHERE deal_id=? AND version=? AND item_id LIKE 'OCR-POLICY-%'",
+            (deal_id, version),
         ).fetchall()
     ]
+    existing_all = [r for r in existing_all if str(r["clause_anchor"]).startswith("POL-SME-") == is_sme]
     if skip_if_exists and existing_all:
         return existing_all
 
@@ -106,20 +111,30 @@ def run_scanned_policy_ocr(
         if r["validation_status"] in ("HUMAN_VERIFIED", "REJECTED_REENTERED")
     }
 
-    target_pdf = policy_pdf or ensure_scanned_policy_fixture()
+    registered = conn.execute("SELECT storage_uri FROM documents WHERE deal_id=? AND UPPER(detected_type) IN ('INVESTMENT_POLICY','POLICY') ORDER BY ingestion_ts DESC LIMIT 1", (deal_id,)).fetchone()
+    if policy_pdf is None and not registered:
+        return existing_all
+    target_pdf = policy_pdf or Path(registered["storage_uri"])
     doc = pymupdf.open(target_pdf)
     ocr = RapidOCR(det_limit_side_len=1800, det_box_thresh=0.3)
     now_ts = utc_now_iso()
 
     clause_targets = [
-        ("POL-06", "Bank Holding (<1%)", r"holding|1\.00%|below\s*1", "< 1.00%"),
-        ("POL-07", "Sector / Group Cap", r"50\.00|50\s*cr|sector|concentration", "<= INR 50.00 Cr"),
-        ("POL-11", "Stop-Loss Covenant", r"stop.?loss|5\.00%", "5.00% Stop-Loss"),
+        ("POL-05", "Bank Holding", r"post\s*ipo.*?holding.*?bank.*?(?:less|below|<).*?1(?:\.0+)?\s*(?:%|per\s*cent)"),
+        ("POL-06", "Sector / Group Cap", r"concentration\s*(?:to|in).*?(?:industry|group)|(?:industry|group).*?concentration"),
+        ("POL-07", "Stop-Loss Covenant", r"(?:stop[\s-]*loss.*?5(?:\.0+)?\s*(?:%|per\s*cent)|5(?:\.0+)?\s*(?:%|per\s*cent).*?stop[\s-]*loss)"),
     ]
+    if is_sme:
+        clause_targets = [
+            ("POL-SME-01", "SME Profitability", r"profitab.*(?:last|preceding)\s*2\s*years"),
+            ("POL-SME-02", "SME Free Float", r"(?:at\s*least|minimum)\s*20(?:\.0+)?\s*(?:%|per\s*cent).*free\s*float"),
+            ("POL-SME-03", "SME Bank Holding", r"post\s*ipo.*?holding.*?bank.*?(?:less|below|<).*?5(?:\.0+)?\s*(?:%|per\s*cent)"),
+            ("POL-SME-06", "SME Stop Loss", r"(?:stop[\s-]*loss.*?5(?:\.0+)?\s*(?:%|per\s*cent)|5(?:\.0+)?\s*(?:%|per\s*cent).*?stop[\s-]*loss)"),
+        ]
     matched_ids = set()
     review_items: List[Dict[str, Any]] = []
 
-    for p_idx in range(min(3, len(doc))):
+    for p_idx in range(len(doc)):
         page = doc[p_idx]
         raw_text_len = len(page.get_text("text").strip())
         pix = page.get_pixmap(dpi=180)
@@ -152,12 +167,12 @@ def run_scanned_policy_ocr(
             xs = [pt[0] * sx for pt in all_pts]
             ys = [pt[1] * sy for pt in all_pts]
 
-            for rule_id, rule_lbl, pat, def_val in clause_targets:
+            for rule_id, rule_lbl, pat in clause_targets:
                 if rule_id in matched_ids:
                     continue
                 if re.search(pat, full_txt, re.IGNORECASE):
                     matched_ids.add(rule_id)
-                    item_id = f"OCR-{rule_id}" if deal_id == "TONBO-2026" else f"OCR-{deal_id}-{rule_id}"
+                    item_id = f"OCR-POLICY-{deal_id}-{version}-{rule_id}"
                     if item_id in verified_ids:
                         existing_row = next((r for r in existing_all if r["item_id"] == item_id), None)
                         if existing_row:
@@ -181,7 +196,7 @@ def run_scanned_policy_ocr(
                         "pdf_page": p_idx + 1,
                         "clause_anchor": f"{rule_id} ({rule_lbl})",
                         "extracted_text": full_txt,
-                        "extracted_value": def_val,
+                        "extracted_value": "",
                         "s_ocr": avg_ocr,
                         "s_agree": s_agree,
                         "s_tie_out": 0.0,
@@ -747,41 +762,41 @@ def build_ic_note_docx(
                 _extracted_map[_fn] = {"raw_value": _f.raw_value, "unit": _f.raw_unit, "basis": _f.reporting_basis}
     _ev_idx, _ev_flags = build_evidence_index_for_deal(conn, deal_id, version=version)
 
-    def _safe_dec(val: Any, default: str) -> Decimal:
+    def _safe_dec(val: Any) -> Optional[Decimal]:
         try:
             s = str(val or "").replace(",", "").strip()
-            return Decimal(s) if s else Decimal(default)
+            return Decimal(s) if s else None
         except Exception:
-            return Decimal(default)
+            return None
 
-    _dyn = load_dynamic_deal_inputs(conn, deal_id, deal)
-    _cap_dec_v = _safe_dec(cap_s, "700")
-    _floor_dec_v = _safe_dec(floor_s, "665")
-    _ofs_dec_v = _safe_dec(_extracted_map.get("OFS_SHARES", {}).get("raw_value"), "12174046")
-    _fresh_dec_v = _safe_dec(_extracted_map.get("FRESH_ISSUE_SHARES", {}).get("raw_value"), "0")
+    _dyn = load_dynamic_deal_inputs(conn, deal_id, deal, version=version)
+    _cap_dec_v = _safe_dec(cap_s)
+    _floor_dec_v = _safe_dec(floor_s)
+    _ofs_dec_v = _safe_dec(_extracted_map.get("OFS_SHARES", {}).get("raw_value"))
+    _fresh_dec_v = _safe_dec(_extracted_map.get("FRESH_ISSUE_SHARES", {}).get("raw_value"))
     _net_offer_v = compute_net_offer_size(
         ofs_shares=int(_ofs_dec_v),
         fresh_shares=int(_fresh_dec_v),
         cap_price=_cap_dec_v,
         floor_price=_floor_dec_v,
         employee_shares=_dyn["employee_shares"],
-        employee_discount=_dyn["employee_discount"],
-    )
+        employee_discount=_dyn["employee_discount"] if _dyn["employee_discount"] is not None else Decimal("0"),
+    ) if all(v is not None for v in (_ofs_dec_v, _fresh_dec_v, _cap_dec_v, _floor_dec_v, _dyn["employee_shares"])) and _ofs_dec_v >= 0 and _fresh_dec_v >= 0 and _ofs_dec_v + _fresh_dec_v > 0 and _cap_dec_v > 0 and _floor_dec_v > 0 and _dyn["employee_shares"] >= 0 and (_dyn["employee_shares"] == 0 or (_dyn["employee_discount"] is not None and _dyn["employee_discount"] >= 0)) else {key: "MISSING_INPUT" for key in ("gross_cap_cr", "net_cap_cr", "gross_floor_cr", "net_floor_cr", "employee_discount_cr")}
     _post_raw = _extracted_map.get("POST_ISSUE_SHARES", {}).get("raw_value")
     _post_dec_v = Decimal(str(_post_raw).replace(",", "")) if _post_raw not in (None, "", "MISSING_INPUT") else Decimal("0")
-    _mcap_dec_v = (_post_dec_v * _cap_dec_v) / Decimal("10000000")
+    _mcap_dec_v = (_post_dec_v * _cap_dec_v) / Decimal("10000000") if _cap_dec_v is not None and _post_dec_v > 0 else None
     _treas = compute_treasury_working(
-        proposed_bid_cr=Decimal(str(deal.get("proposed_bid_cr") or "595.00")),
+        proposed_bid_cr=_safe_dec(deal.get("proposed_bid_cr")),
         cap_price=_cap_dec_v,
         lot_size=_dyn["lot_size"],
-        max_qib_shares=_dyn["max_qib_shares"] or 8512014,
-        expected_oversub_x=Decimal(str(deal.get("expected_qib_oversub_x") or "25.0")),
+        max_qib_shares=_dyn["max_qib_shares"],
+        expected_oversub_x=_safe_dec(deal.get("expected_qib_oversub_x")),
         treps_rate_pct=Decimal(str(deal.get("treps_rate_pct") or "6.50")),
         fd_7d_rate_pct=Decimal(str(deal.get("fd_7d_rate_pct") or "5.50")),
         gmp_inr=_dyn["gmp_inr"],
-        gmp_timestamp=_dyn["gmp_timestamp"] or ("16 Oct 2026 (Approved Snapshot)" if _dyn["gmp_inr"] else ""),
+        gmp_timestamp=_dyn["gmp_timestamp"] or "",
     )
-    _m14_v = str(mv("M-14") or "21.25").replace("%", "")
+    _m14_v = str(mv("M-14") or "MISSING_INPUT").replace("%", "")
     _bank_mode = str(deal.get("bank_mode") or "AU_SFB").upper()
     _persisted_pol = load_persisted_policy_evaluation(conn, deal_id, version, _bank_mode)
     if _persisted_pol and _persisted_pol.get("rules"):
@@ -808,7 +823,7 @@ def build_ic_note_docx(
                 "existing_mb_ipo_pipeline_cr": deal.get("existing_mb_ipo_pipeline_cr"),
                 "mcap_cap_cr": str(_mcap_dec_v),
                 "free_float_pct": _m14_v if _m14_v not in ("MISSING_INPUT", "N/A") else None,
-                "profitable_years": 3,
+                "profitable_years": None,
                 "credit_rating": rating_s if rating_s not in ("MISSING_INPUT", "") else (_dyn["credit_rating"] or "UNRATED"),
                 "track_record_years": _dyn["track_record_years"],
                 "has_material_litigation": _dyn["has_material_litigation"],
@@ -1039,6 +1054,11 @@ def run_phase3(
     verbose: bool = True,
 ) -> Dict[str, Any]:
     conn = init_all_tables()
+    try:
+        assert_version_writable(conn, deal_id, version)
+    except Exception:
+        conn.close()
+        raise
     ensure_deal(conn, deal_id, version=version)
 
     if verbose:
@@ -1055,9 +1075,10 @@ def run_phase3(
         existing_nar = [
             dict(r)
             for r in conn.execute("SELECT * FROM narrative_facts WHERE deal_id=? ORDER BY created_at DESC", (deal_id,)).fetchall()
+            if version_tuple(r["version"]) <= version_tuple(version)
         ]
         if existing_nar:
-            latest_ver = existing_nar[0]["version"]
+            latest_ver = max((r["version"] for r in existing_nar), key=version_tuple)
             src_rows = [r for r in existing_nar if r["version"] == latest_ver]
             if latest_ver != version:
                 conn.execute("DELETE FROM narrative_facts WHERE deal_id=? AND version=?", (deal_id, version))
@@ -1084,7 +1105,13 @@ def run_phase3(
     else:
         nar_stats = extract_rhp_narratives(conn, deal_id, version, use_llm=use_llm, actor_id=actor_id, verbose=verbose)
 
+    from backend.version_snapshots import bind_artifact_evaluation, policy_evaluation_digest
+    evaluation_digest = policy_evaluation_digest(conn, deal_id, version)
     docx_path, pdf_path, llm_stats, charts = build_ic_note_docx(conn, deal_id, version, use_llm=use_llm)
+    note_paths = {"ic_note": docx_path}
+    if pdf_path:
+        note_paths["ic_note_pdf"] = pdf_path
+    bind_artifact_evaluation(conn, deal_id, version, note_paths, expected_digest=evaluation_digest)
     if verbose:
         print(f"\n[2/3] Automated IC Note   : {docx_path}")
         print(f"      PDF Export          : {pdf_path or 'SKIPPED'} | Embedded Charts: {list(charts.keys())}")

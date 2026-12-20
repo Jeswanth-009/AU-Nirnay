@@ -175,7 +175,7 @@ def compute_treasury_working(
             "snapped_lots": 0,
             "snapped_shares": 0,
             "max_qib_shares": int(max_qib_shares or 0),
-            "within_max_qib_cap": False,
+            "within_max_qib_cap": None,
             "application_bid_cr": "MISSING_INPUT",
             "application_bid_exact_cr": "0.00",
             "money_blocked_days": money_blocked_days,
@@ -266,7 +266,7 @@ def compute_treasury_working(
         "snapped_lots": snapped_lots,
         "snapped_shares": snapped_shares,
         "max_qib_shares": max_qib_shares,
-        "within_max_qib_cap": snapped_shares <= max_qib_shares if max_qib_shares > 0 else True,
+        "within_max_qib_cap": snapped_shares <= max_qib_shares if max_qib_shares > 0 else None,
         "application_bid_cr": _q2(exact_bid_cr),
         "application_bid_exact_cr": _q4(exact_bid_cr),
         "money_blocked_days": money_blocked_days,
@@ -321,15 +321,13 @@ def evaluate_au_policy_suite(
             deal_inputs["credit_rating"] = f"{deal_inputs.get('rating_grade')} / {deal_inputs.get('rating_outlook', 'Stable')}".strip()
         if "profitable_years" not in deal_inputs and deal_inputs.get("profitable_3yrs") is True:
             deal_inputs["profitable_years"] = 3
-        if "track_record_years" not in deal_inputs:
-            deal_inputs["track_record_years"] = 5
 
     if treasury is None:
         treasury = compute_treasury_working(
-            proposed_bid_cr=bid_cr if bid_cr is not None else Decimal("250.00"),
+            proposed_bid_cr=bid_cr,
             cap_price=_d(deal_inputs.get("cap_price"), "0"),
             lot_size=int(_d(deal_inputs.get("lot_size"), "0")),
-            expected_oversub_x=oversub_x if oversub_x is not None else Decimal("25.0"),
+            expected_oversub_x=oversub_x,
         )
 
     cfg = load_policy_config()
@@ -363,21 +361,25 @@ def evaluate_au_policy_suite(
     face_value = _d(deal_inputs.get("face_value"), "2")
     mcap_cr = _d(deal_inputs.get("mcap_cap_cr"), "0")
 
+    raw_verified_float = deal_inputs.get("verified_free_float_pct")
     raw_pub_sh = deal_inputs.get("post_issue_public_shareholding_pct")
     raw_gross_off = deal_inputs.get("gross_offer_pct")
-    raw_public_ff = raw_pub_sh if raw_pub_sh not in (None, "", "MISSING_INPUT") else deal_inputs.get("post_issue_public_float_pct")
+    raw_public_ff = raw_verified_float
     float_fallback_note = ""
     if raw_public_ff in (None, "", "MISSING_INPUT"):
-        raw_public_ff = raw_gross_off if raw_gross_off not in (None, "", "MISSING_INPUT") else deal_inputs.get("free_float_pct")
+        raw_public_ff = raw_pub_sh if raw_pub_sh not in (None, "", "MISSING_INPUT") else deal_inputs.get("post_issue_public_float_pct")
+        if raw_public_ff in (None, "", "MISSING_INPUT"):
+            raw_public_ff = raw_gross_off if raw_gross_off not in (None, "", "MISSING_INPUT") else deal_inputs.get("free_float_pct")
         if raw_public_ff not in (None, "", "MISSING_INPUT"):
-            float_fallback_note = "PROXY_GROSS_OFFER_PCT (post-issue public shareholding not disclosed)"
+            float_fallback_note = "PROXY_ONLY (free float excluding locked shares is not verified)"
     public_ff_pct = _d(raw_public_ff, "0") if raw_public_ff not in (None, "", "MISSING_INPUT") else None
     gross_offer_pct = _d(raw_gross_off, "0") if raw_gross_off not in (None, "", "MISSING_INPUT") else None
 
     raw_ex_anchor_ff = deal_inputs.get("ex_anchor_tradable_float_pct") or deal_inputs.get("ex_anchor_float_pct")
     ex_anchor_ff_pct = _d(raw_ex_anchor_ff, "0") if raw_ex_anchor_ff not in (None, "", "MISSING_INPUT") else None
 
-    profitable_years = int(deal_inputs.get("profitable_years", 0) or 0)
+    profitability_missing = deal_inputs.get("profitable_years") is None
+    profitable_years = int(deal_inputs.get("profitable_years") or 0)
     accounting_basis_note = str(deal_inputs.get("accounting_basis_note") or "").strip()
     mixed_basis_flag = bool(deal_inputs.get("mixed_reporting_basis")) or (
         "standalone" in accounting_basis_note.lower() and "consolidated" in accounting_basis_note.lower()
@@ -392,15 +394,14 @@ def evaluate_au_policy_suite(
     sl_waiver = bool(deal_inputs.get("stop_loss_waiver", False))
     is_financial_inst = bool(deal_inputs.get("is_financial_institution", False))
 
-    import os
-    app_mode = os.environ.get("AU_APP_MODE", "DEMO").strip().upper()
     raw_exist_bank_sh = deal_inputs.get("existing_bank_shares")
     if raw_exist_bank_sh in (None, "", "MISSING_INPUT"):
-        existing_bank_shares: Optional[Decimal] = Decimal("0") if app_mode != "ENTERPRISE" else None
+        existing_bank_shares: Optional[Decimal] = None
     else:
         existing_bank_shares = _d(raw_exist_bank_sh, "0")
 
-    existing_sector_group_exposure_cr = _d(deal_inputs.get("existing_sector_group_exposure_cr"), "0")
+    raw_group_exposure = deal_inputs.get("existing_sector_group_exposure_cr")
+    existing_sector_group_exposure_cr = _d(raw_group_exposure) if raw_group_exposure not in (None, "", "MISSING_INPUT") else None
     total_bank_shares = (existing_bank_shares + allot_sh) if existing_bank_shares is not None else allot_sh
     bank_hold_pct = (total_bank_shares / post_shares * Decimal("100")) if post_shares > 0 else Decimal("0")
     allot_fv_cr = (allot_sh * face_value) / Decimal("1e7")
@@ -480,7 +481,17 @@ def evaluate_au_policy_suite(
                  f"Rs {_q2(mcap_cr)} Cr", f"Rs {_q2(mcap_cr - Decimal('2000'))} Cr", m_status,
                  required_inputs=["mcap_cap_cr", "post_issue_shares", "cap_price"])
 
-        if profitable_years < 3:
+        if profitability_missing:
+            p_status = "MISSING_INPUT"
+            p_actual = "MISSING_INPUT"
+            p_head = "Three comparable years required"
+            p_note = "Profitability cannot be determined from incomplete PAT data"
+        elif profitable_years == 2 and deal_inputs.get("is_tech_led") is not False:
+            p_status = "MANUAL_REVIEW"
+            p_actual = "2/3 FYs profitable"
+            p_head = "Tech-led classification required"
+            p_note = "Two profitable years require confirmation of the policy's tech-led exception"
+        elif profitable_years < 3:
             p_status = "FAIL"
             p_actual = f"{profitable_years}/3 FYs Profitable"
             p_head = "Loss year present"
@@ -517,8 +528,8 @@ def evaluate_au_policy_suite(
             ff_status = "MISSING_INPUT"
             ff_actual = "MISSING_INPUT"
             ff_head = "MISSING_INPUT"
-        elif float_fallback_note and public_ff_pct < Decimal("12"):
-            ff_status = "CONDITIONAL"
+        elif float_fallback_note:
+            ff_status = "MANUAL_REVIEW"
             ff_actual = f"{_q2(public_ff_pct)}% Offer Float (Ex-Anchor: {_q2(ex_anchor_ff_pct)}%)" if ex_anchor_ff_pct is not None else f"{_q2(public_ff_pct)}% Offer Float"
             ff_head = f"+{_q2(public_ff_pct - Decimal('10'))}%"
         else:
@@ -529,7 +540,7 @@ def evaluate_au_policy_suite(
         add_rule("POL-04", "MANDATORY", "Minimum Post-Issue Public Free Float", "Sec vi (p.40)", ">= 10.00% post-IPO",
                  ff_actual, ff_head, ff_status,
                  ff_note,
-                 required_inputs=["post_issue_public_float_pct"])
+                 required_inputs=["verified_free_float_pct"])
 
         if not treas_valid or post_shares <= 0 or cap_p <= 0 or existing_bank_shares is None:
             add_rule("POL-05", "MANDATORY", "Maximum Bank Equity Holding Post-IPO", "Sec vi (p.40)", "< 1.00% post-issue",
@@ -546,11 +557,15 @@ def evaluate_au_policy_suite(
             add_rule("POL-07", "MANDATORY", "Stop-Loss (5%) & 80% MAT Governance", "Sec VI (p.46)", "5% SL + 80% MAT",
                      "MISSING_INPUT", "MISSING_INPUT", "MISSING_INPUT")
         else:
-            combined_group_exposure_cr = existing_sector_group_exposure_cr + allot_cr
-            c_status = "PASS" if combined_group_exposure_cr <= Decimal("50") else "FAIL"
-            add_rule("POL-06", "MANDATORY", "Industry / Group Allotment Concentration", "Sec vi (p.40)", "<= Rs 50.00 Cr combined",
-                     f"Rs {_q2(combined_group_exposure_cr)} Cr (Existing Rs {_q2(existing_sector_group_exposure_cr)} + Allot Rs {_q2(allot_cr)} Cr @{treasury['expected_oversub_x']}x)",
-                     f"Rs {_q2(Decimal('50') - combined_group_exposure_cr)} Cr", c_status)
+            if existing_sector_group_exposure_cr is None:
+                add_rule("POL-06", "MANDATORY", "Industry / Group Allotment Concentration", "Sec vi (p.40)", "<= Rs 50.00 Cr combined",
+                         "MISSING_INPUT", "MISSING_INPUT", "MISSING_INPUT")
+            else:
+                combined_group_exposure_cr = existing_sector_group_exposure_cr + allot_cr
+                c_status = "PASS" if combined_group_exposure_cr <= Decimal("50") else "FAIL"
+                add_rule("POL-06", "MANDATORY", "Industry / Group Allotment Concentration", "Sec vi (p.40)", "<= Rs 50.00 Cr combined",
+                         f"Rs {_q2(combined_group_exposure_cr)} Cr (Existing Rs {_q2(existing_sector_group_exposure_cr)} + Allot Rs {_q2(allot_cr)} Cr @{treasury['expected_oversub_x']}x)",
+                         f"Rs {_q2(Decimal('50') - combined_group_exposure_cr)} Cr", c_status)
 
             if bid_route == "ANCHOR" and not sl_waiver:
                 sl_status = "CONDITIONAL"
@@ -567,17 +582,17 @@ def evaluate_au_policy_suite(
                  "PASS" if track_years >= 5 else "MANUAL_REVIEW")
 
         add_rule("POL-09", "QUALITATIVE", "No Material Legal Cases (Economic / Civil)", "Sec vi Other (p.40)", "Zero material cases",
-                 "Material Civil Suit Flagged" if has_material_litigation else "None Disclosed",
-                 "IC Deviation / Review" if has_material_litigation else "Clean",
-                 "MANUAL_REVIEW" if has_material_litigation else "PASS", litigation_note)
+                 "Material Civil Suit Flagged" if has_material_litigation else "Evidence requires review",
+                 "IC Deviation / Review" if has_material_litigation else "Manual verification required",
+                 "MANUAL_REVIEW", litigation_note)
 
         add_rule("POL-10", "QUALITATIVE", "Zero Obligation Defaults (Last 5 Years)", "Sec vi Other (p.40)", "Zero defaults (5Y)",
-                 "Zero Loan Defaults (Minor PF/TDS Delay)" if minor_stat_delay else "Zero Defaults",
-                 "Monitor Statutory Dues" if minor_stat_delay else "Clean",
-                 "PASS_WITH_NOTE" if minor_stat_delay else "PASS")
+                 "Minor PF/TDS Delay Flagged" if minor_stat_delay else "Default history not independently verified",
+                 "Monitor Statutory Dues" if minor_stat_delay else "Manual verification required",
+                 "MANUAL_REVIEW")
 
-        add_rule("POL-11", "QUALITATIVE", "Registered Indian Stock Exchange Listing", "Sec vi Other (p.40)", "BSE / NSE",
-                 "BSE & NSE Mainboard", "Eligible", "PASS")
+        add_rule("POL-LISTING", "QUALITATIVE", "Registered Indian Stock Exchange Listing", "Sec vi Other (p.40)", "BSE / NSE",
+                 "Listing evidence requires review", "Manual verification required", "MANUAL_REVIEW")
 
         add_rule("POL-12", "QUALITATIVE", "AU Bank Conflict of Interest & RBI Defaulter Check", "Sec vi Other (p.40)", "No Conflict / Not Defaulter",
                  "Pending Internal Sign-Off", "Manual Compliance Attestation", "MANUAL_REVIEW")
@@ -585,25 +600,25 @@ def evaluate_au_policy_suite(
         # SME IPO Rules (Policy Sec vii, p.42)
         sme_cap = net_worth * Decimal("0.015")
         add_rule("POL-SME-01", "MANDATORY", "Preceding 2-Year Profitability (SME)", "Sec vii (p.42)", ">= 2Y Profitable",
-                 f"{profitable_years} FYs", "SME Gate", "PASS" if profitable_years >= 2 else "FAIL")
+                 "MISSING_INPUT" if profitability_missing else f"{profitable_years} FYs", "SME Gate", "MISSING_INPUT" if profitability_missing else ("PASS" if profitable_years >= 2 else "FAIL"))
         add_rule("POL-SME-02", "MANDATORY", "Minimum Post-Issue Free Float (SME)", "Sec vii (p.42)", ">= 20.00%",
                  f"{_q2(public_ff_pct)}%" if public_ff_pct is not None else "MISSING_INPUT",
                  f"{_q2(public_ff_pct - Decimal('20'))}%" if public_ff_pct is not None else "MISSING_INPUT",
-                 "MISSING_INPUT" if public_ff_pct is None else ("PASS" if public_ff_pct >= Decimal("20") else "FAIL"))
+                 "MISSING_INPUT" if public_ff_pct is None else ("MANUAL_REVIEW" if float_fallback_note else ("PASS" if public_ff_pct >= Decimal("20") else "FAIL")))
         add_rule("POL-SME-03", "MANDATORY", "Max Bank Equity Holding (SME)", "Sec vii (p.42)", "< 5.00% post-issue",
-                 f"{_q2(bank_hold_pct)}%" if (treas_valid and post_shares > 0) else "MISSING_INPUT",
-                 f"{_q2(Decimal('5') - bank_hold_pct)}%" if (treas_valid and post_shares > 0) else "MISSING_INPUT",
-                 "MISSING_INPUT" if (not treas_valid or post_shares <= 0) else ("PASS" if bank_hold_pct < Decimal("5") else "FAIL"))
+                 f"{_q2(bank_hold_pct)}%" if (treas_valid and post_shares > 0 and existing_bank_shares is not None) else "MISSING_INPUT",
+                 f"{_q2(Decimal('5') - bank_hold_pct)}%" if (treas_valid and post_shares > 0 and existing_bank_shares is not None) else "MISSING_INPUT",
+                 "MISSING_INPUT" if (not treas_valid or post_shares <= 0 or existing_bank_shares is None) else ("PASS" if bank_hold_pct < Decimal("5") else "FAIL"))
         add_rule("POL-SME-04", "MANDATORY", "Internal SME IPO Limit (1.5% Net Worth)", "Sec vii (p.42)", f"<= Rs {_q2(sme_cap)} Cr",
                  f"Rs {_q2(app_cr)} Cr" if treas_valid else "MISSING_INPUT",
                  f"Rs {_q2(sme_cap - app_cr)} Cr" if treas_valid else "MISSING_INPUT",
                  "MISSING_INPUT" if not treas_valid else ("PASS" if app_cr <= sme_cap else "FAIL"))
         add_rule("POL-SME-05", "QUALITATIVE", "SME 2Y Track Record & Zero Default", "Sec vii (p.42)", ">= 2Y / Zero Default",
-                 f"{track_years} yrs" if track_years else "Verify RHP", "Verify RHP", "PASS" if track_years >= 2 else "MANUAL_REVIEW")
+                 f"{track_years} yrs" if track_years else "Verify RHP", "Verify track record and default history", "MANUAL_REVIEW")
         add_rule("POL-SME-06", "MANDATORY", "SME Stop-Loss (5%) & 80% MAT", "Sec VI (p.46)", "5% SL + 80% MAT",
                  f"Rs {treasury['stop_loss_per_share']}/sh" if treas_valid else "MISSING_INPUT",
                  f"Trigger Rs {treasury['stop_loss_trigger_price']}" if treas_valid else "MISSING_INPUT",
-                 "PASS" if treas_valid else "MISSING_INPUT")
+                 ("CONDITIONAL" if bid_route == "ANCHOR" and not sl_waiver else "PASS") if treas_valid else "MISSING_INPUT")
 
     # Regulatory & Internal Exposure Limits (Dual-Track: Application vs. Allotment)
     if not treas_valid or post_shares <= 0:
@@ -675,6 +690,7 @@ def evaluate_au_policy_suite(
 
     return {
         "policy_version": rule_version,
+        "evaluation_inputs": {"desk": desk, "policy_config": cfg, "deal_inputs": deal_inputs, "treasury": treasury, "profile": prof_key, "bank_mode": bank_mode},
         "rule_version": rule_version,
         "policy_verified_by_human": policy_verified,
         "bank_desk_provenance": desk.get("bank_desk_provenance", "SANDBOX_SEED"),
@@ -706,14 +722,14 @@ def evaluate_au_policy_suite(
     }
 
 
-def load_dynamic_deal_inputs(conn: Any, deal_id: str, deal_row: Dict[str, Any]) -> Dict[str, Any]:
+def load_dynamic_deal_inputs(conn: Any, deal_id: str, deal_row: Dict[str, Any], version: Optional[str] = None) -> Dict[str, Any]:
     """
     Loads lot size, employee discount, max QIB cap, credit rating, track record,
     litigation flag, and GMP strictly from canonical_resolver.resolve_deal_facts() + deal_state.
     """
     from backend.canonical_resolver import lookup_fact, resolve_deal_facts
 
-    facts = resolve_deal_facts(conn, deal_id)
+    facts = resolve_deal_facts(conn, deal_id, version=version)
 
     def _fact_str(key: str) -> str:
         f = lookup_fact(facts, key, "AS_OF_OFFER")
@@ -746,8 +762,8 @@ def load_dynamic_deal_inputs(conn: Any, deal_id: str, deal_row: Dict[str, Any]) 
     return {
         "lot_size": _int_opt("LOT_SIZE") or _int_opt("BID_LOT_SIZE"),
         "max_qib_shares": _int_opt("MAX_QIB_BID_SHARES") or 0,
-        "employee_shares": _int_opt("EMPLOYEE_SHARES") or 0,
-        "employee_discount": _dec_opt("EMPLOYEE_DISCOUNT") or Decimal("0"),
+        "employee_shares": _int_opt("EMPLOYEE_SHARES"),
+        "employee_discount": _dec_opt("EMPLOYEE_DISCOUNT"),
         "cap_price": _dec_opt("CAP_PRICE"),
         "floor_price": _dec_opt("FLOOR_PRICE"),
         "post_issue_shares": _int_opt("POST_ISSUE_SHARES"),

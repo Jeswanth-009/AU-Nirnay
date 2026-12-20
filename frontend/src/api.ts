@@ -347,7 +347,7 @@ export interface AuTreasuryWorking {
   snapped_lots: number;
   snapped_shares: number;
   max_qib_shares: number;
-  within_max_qib_cap: boolean;
+  within_max_qib_cap: boolean | null;
   application_bid_cr: string;
   application_bid_exact_cr: string;
   money_blocked_days: number;

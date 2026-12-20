@@ -110,6 +110,24 @@ def resolve_deal_facts(
     """
     resolved: Dict[Tuple[str, str, str], CanonicalFact] = {}
 
+    if version is not None:
+        try:
+            sealed = conn.execute("SELECT 1 FROM version_snapshots WHERE deal_id=? AND version=?", (deal_id, version)).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                raise
+            sealed = None
+        if sealed:
+            from backend.version_snapshots import read_version_snapshot
+            snapshot = read_version_snapshot(conn, deal_id, version)
+            for row in snapshot["canonical_facts"]:
+                for key in ("normalized_value", "normalized_cr"):
+                    if row[key] is not None:
+                        row[key] = Decimal(row[key])
+                fact = CanonicalFact(**row)
+                resolved[(fact.field_name, fact.period, fact.reporting_basis)] = fact
+            return resolved
+
     rows = conn.execute(
         """
         SELECT ef.*,
@@ -128,6 +146,8 @@ def resolve_deal_facts(
     grouped: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
     for r in rows:
         d = dict(r)
+        if version is not None and version_tuple(str(d.get("version") or "v1.0")) > version_tuple(version):
+            continue
         key = (
             str(d["field_name"]).strip().upper(),
             str(d.get("period") or "AS_OF_OFFER").strip().upper(),
@@ -183,6 +203,8 @@ def resolve_deal_facts(
         ).fetchall()
         for r in ocr_rows:
             d = dict(r)
+            if version is not None and version_tuple(str(d.get("version") or "v1.0")) > version_tuple(version):
+                continue
             anchor = str(d.get("clause_anchor") or "").strip().upper()
             # Only overlay items mapped to an explicit field anchor (e.g. PRICE_BAND_CAP_PRICE or RHP-REVENUE_FROM_OPS-FY26)
             fname = ""

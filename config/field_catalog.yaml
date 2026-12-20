@@ -11,12 +11,12 @@ fields:
   OFS_SHARES:
     period: AS_OF_OFFER
     unit: SHARES
-    severity: OPTIONAL_ZERO
+    severity: NON_CRITICAL
     description: "Offer for Sale equity shares (0 if 100% Fresh Issue)"
   FRESH_ISSUE_SHARES:
     period: AS_OF_OFFER
     unit: SHARES
-    severity: OPTIONAL_ZERO
+    severity: NON_CRITICAL
     description: "Fresh Issue equity shares (0 if 100% OFS)"
   CAP_PRICE:
     period: AS_OF_OFFER
@@ -31,7 +31,7 @@ fields:
   ANCHOR_TOTAL_SHARES:
     period: AS_OF_OFFER
     unit: SHARES
-    severity: OPTIONAL_ZERO
+    severity: NON_CRITICAL
     description: "Total locked Anchor shares (0 if pre-anchor)"
 
   # --- CRITICAL RESTATED FINANCIALS (FY26 & FY25) ---
@@ -99,7 +99,7 @@ fields:
     field_name: OTHER_INCOME
     period: FY26
     unit: INR_Cr
-    severity: OPTIONAL_ZERO
+    severity: NON_CRITICAL
     description: "FY26 Other Income"
   TOTAL_EQUITY_FY26:
     field_name: TOTAL_EQUITY
@@ -111,13 +111,13 @@ fields:
     field_name: SHORT_TERM_BORROWINGS
     period: FY26
     unit: INR_Cr
-    severity: OPTIONAL_ZERO
+    severity: NON_CRITICAL
     description: "FY26 Short-Term Borrowings"
   LONG_TERM_BORROWINGS_FY26:
     field_name: LONG_TERM_BORROWINGS
     period: FY26
     unit: INR_Cr
-    severity: OPTIONAL_ZERO
+    severity: NON_CRITICAL
     description: "FY26 Long-Term Borrowings"
   SHORT_TERM_BORROWINGS_Q1:
     field_name: SHORT_TERM_BORROWINGS
@@ -129,13 +129,13 @@ fields:
     field_name: CASH_AND_BANK
     period: FY26
     unit: INR_Cr
-    severity: OPTIONAL_ZERO
+    severity: NON_CRITICAL
     description: "FY26 Cash and Cash Equivalents"
   OTHER_BANK_BALANCES_FY26:
     field_name: OTHER_BANK_BALANCES
     period: FY26
     unit: INR_Cr
-    severity: OPTIONAL_ZERO
+    severity: NON_CRITICAL
     description: "FY26 Other Bank Balances"
   DILUTED_EPS_FY26:
     field_name: DILUTED_EPS
@@ -185,31 +185,31 @@ fields:
     field_name: COST_OF_MATERIALS
     period: FY26
     unit: INR_Cr
-    severity: OPTIONAL_ZERO
+    severity: NON_CRITICAL
     description: "FY26 Cost of Materials Consumed"
   CHANGES_IN_INVENTORIES_FY26:
     field_name: CHANGES_IN_INVENTORIES
     period: FY26
     unit: INR_Cr
-    severity: OPTIONAL_ZERO
+    severity: NON_CRITICAL
     description: "FY26 Changes in Inventories of Finished Goods / WIP"
   INVENTORIES_FY26:
     field_name: INVENTORIES
     period: FY26
     unit: INR_Cr
-    severity: OPTIONAL_ZERO
+    severity: NON_CRITICAL
     description: "FY26 Closing Inventories"
   TRADE_RECEIVABLES_FY26:
     field_name: TRADE_RECEIVABLES
     period: FY26
     unit: INR_Cr
-    severity: OPTIONAL_ZERO
+    severity: NON_CRITICAL
     description: "FY26 Closing Trade Receivables"
   TRADE_PAYABLES_FY26:
     field_name: TRADE_PAYABLES
     period: FY26
     unit: INR_Cr
-    severity: OPTIONAL_ZERO
+    severity: NON_CRITICAL
     description: "FY26 Closing Trade Payables"
   NET_OCF_FY26:
     field_name: NET_OCF

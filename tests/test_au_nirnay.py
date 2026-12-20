@@ -88,6 +88,7 @@ def _seed_test_deal(conn: sqlite3.Connection, deal_id: str = "TEST-IPO-2026") ->
         ("POST_ISSUE_SHARES", "57282100", "SHARES", "AS_OF_OFFER", "2026-10-10", "OFFER_BASIS", rhp_doc, 111),
         ("OFS_SHARES", "12174046", "SHARES", "AS_OF_OFFER", "2026-10-10", "OFFER_BASIS", rhp_doc, 1),
         ("FRESH_ISSUE_SHARES", "0", "SHARES", "AS_OF_OFFER", "2026-10-10", "OFFER_BASIS", rhp_doc, 1),
+        ("EMPLOYEE_SHARES", "0", "SHARES", "AS_OF_OFFER", "2026-10-10", "OFFER_BASIS", rhp_doc, 1),
         ("FACE_VALUE", "2", "INR", "AS_OF_OFFER", "2026-10-10", "OFFER_BASIS", rhp_doc, 1),
         ("CAP_PRICE", "700.00", "INR", "AS_OF_OFFER", "2026-10-14", "OFFER_BASIS", anc_doc, 1),
         ("CREDIT_RATING", "BBB+/Stable", "RATING", "AS_OF_OFFER", "2026-10-10", "ISSUER_RATING", rhp_doc, 75),
@@ -109,6 +110,7 @@ def _seed_test_deal(conn: sqlite3.Connection, deal_id: str = "TEST-IPO-2026") ->
         ("DILUTED_EPS", "-3.20", "INR", "Q1_FY27", "2026-06-30", "CONSOLIDATED", rhp_doc, 335),
         ("TOTAL_EQUITY", "5531.59", "INR_Mn", "FY26", "2026-03-31", "CONSOLIDATED", rhp_doc, 332),
         ("SHORT_TERM_BORROWINGS", "1160.64", "INR_Mn", "FY26", "2026-03-31", "CONSOLIDATED", rhp_doc, 333),
+        ("LONG_TERM_BORROWINGS", "0", "INR_Mn", "FY26", "2026-03-31", "CONSOLIDATED", rhp_doc, 333),
         ("SHORT_TERM_BORROWINGS", "1297.20", "INR_Mn", "Q1_FY27", "2026-06-30", "CONSOLIDATED", rhp_doc, 333),
         ("CASH_AND_BANK", "161.79", "INR_Mn", "FY26", "2026-03-31", "CONSOLIDATED", rhp_doc, 332),
         ("OTHER_BANK_BALANCES", "224.53", "INR_Mn", "FY26", "2026-03-31", "CONSOLIDATED", rhp_doc, 332),
@@ -152,19 +154,17 @@ def _seed_test_deal(conn: sqlite3.Connection, deal_id: str = "TEST-IPO-2026") ->
             (f"ANC-{uuid.uuid4().hex[:8].upper()}", deal_id, anc_doc, cat, sno, inv, sh, now),
         )
 
-    # Seed 1 policy OCR item (NEEDS_REVIEW) so fast skip_ocr=True works without calling RapidOCR
-    conn.execute(
-        """
-        INSERT INTO ocr_review_items
+    # Synthetic review candidates are explicitly mapped to the canonical rule IDs.
+    for rule, description, value in (("POL-05", "Bank Holding", "< 1%"), ("POL-06", "Group Exposure", "<= 50 Cr"), ("POL-07", "Stop Loss", "5%")):
+        conn.execute(
+            """INSERT INTO ocr_review_items
             (item_id, deal_id, version, source_file, pdf_page, clause_anchor,
              extracted_text, extracted_value, s_ocr, s_agree, s_tie_out, confidence,
              crop_png_path, validation_status, reviewer_id, reviewer_reason, updated_at)
-        VALUES (?, ?, 'v1.0', 'Policy_Scan.pdf', 1, 'POL-06 (Bank Holding)',
-                'Bank holding strictly below 1.00%', '< 1.00%', 0.97, 0.50, 0.0, 0.76,
-                'dummy.png', 'NEEDS_REVIEW', NULL, NULL, ?)
-        """,
-        (f"OCR-POL-06-{deal_id}", deal_id, now),
-    )
+            VALUES (?, ?, 'v1.0', 'Policy_Scan.pdf', 1, ?, ?, ?, 0.97, 0.50, 0.0, 0.76,
+                    'dummy.png', 'NEEDS_REVIEW', NULL, NULL, ?)""",
+            (f"OCR-POLICY-{deal_id}-v1.0-{rule}", deal_id, f"{rule} ({description})", description, value, now),
+        )
     conn.commit()
 
 
@@ -255,6 +255,70 @@ def test_tc05_headless_libreoffice_parity_all_formulas(compiled_v10: Dict[str, A
         assert Decimal(row["parity_delta"]) < Decimal("1e-6")
 
 
+def test_financial_metrics_against_independent_fixture_arithmetic(compiled_v10: Dict[str, Any]):
+    d = Decimal
+    mcap = d("57282100") * d("700") / d("10000000")
+    ebitda = (d("699.59") - d("72.91") + d("106.16") + d("313.35")) / 10
+    expected = {
+        "M-01": mcap, "M-02": d("12174046") * 700 / d("10000000"),
+        "M-03": (d("3626.48") - d("4690.80")) / d("4690.80"),
+        "M-04": d("1160.64") / d("5531.59"),
+        "M-05": ebitda / (d("3626.48") / 10),
+        "M-06": d("508.80") / d("3626.48"), "M-07": d("508.80") / d("3699.39"),
+        "M-08": (d("699.59") - d("72.91") + d("106.16")) / d("106.16"),
+        "M-09": d("700") / d("8.88"),
+        "M-12": d("700") / ((d("5531.59") / 10) * d("10000000") / d("57282100")),
+        "M-13": (mcap + d("116.064") - (d("161.79") + d("224.53")) / 10) / ebitda,
+        "M-14": (d("12174046") - d("3648013")) / d("57282100"),
+        "M-15": mcap / 100, "M-16": d("2790.16") / d("3626.48"),
+        "M-17": (d("699.59") - d("72.91") + d("106.16")) / (d("5531.59") + d("1160.64")),
+        "M-18": d("508.80") / d("5531.59"),
+        "M-19": (d("2600") + d("1800") - d("362")) / d("3626.48") * 365,
+        "M-21": -d("632.16") / d("508.80"), "M-23": d("1800") / d("3626.48") * 365,
+    }
+    for code, expected_value in expected.items():
+        actual = d(compiled_v10["metrics"][code]["result_decimal"])
+        assert abs(actual - expected_value) < d("0.000001"), code
+
+
+def test_working_capital_metrics_against_independent_arithmetic(isolated_workspace: Dict[str, Any]):
+    deal = isolated_workspace["deal_id"]
+    conn = db_mod.get_conn()
+    doc_id = conn.execute("SELECT doc_id FROM documents WHERE deal_id=? AND detected_type='RHP'", (deal,)).fetchone()[0]
+    conn.execute("INSERT INTO extracted_fields (field_id, deal_id, version, field_name, raw_value, unit, period, period_date, basis, source_doc_id, pdf_page, section_ref, confidence, validation_status, created_at) VALUES ('inventory-change-test', ?, 'v1.0', 'CHANGES_IN_INVENTORIES', '100', 'INR_Mn', 'FY26', '2026-03-31', 'CONSOLIDATED', ?, 1, 'FS', 1, 'VERIFIED', ?)", (deal, doc_id, db_mod.utc_now_iso()))
+    conn.commit()
+    conn.close()
+    p2_mod.run_phase2(deal, version="v1.0", verbose=False)
+    conn = db_mod.get_conn()
+    rows = {r["metric_code"]: dict(r) for r in conn.execute("SELECT * FROM calculated_metrics WHERE deal_id=? AND version='v1.0'", (deal,))}
+    conn.close()
+    d = Decimal
+    cogs, revenue = d("1875.20"), d("3626.48")
+    dio, dso, dpo = d("2600") / cogs * 365, d("1800") / revenue * 365, d("362") / cogs * 365
+    expected = {"M-20": (revenue-cogs)/revenue, "M-22": dio, "M-23": dso, "M-24": dpo, "M-25": dio+dso-dpo}
+    for code, value in expected.items():
+        assert abs(d(rows[code]["result_decimal"]) - value) < d("0.000001"), code
+        assert rows[code]["parity_passed"] == 1
+
+
+def test_floor_and_stub_pe_against_independent_arithmetic(isolated_workspace: Dict[str, Any]):
+    deal = isolated_workspace["deal_id"]
+    conn = db_mod.get_conn()
+    doc_id = conn.execute("SELECT doc_id FROM documents WHERE deal_id=? AND detected_type='RHP'", (deal,)).fetchone()[0]
+    conn.execute("INSERT INTO extracted_fields (field_id, deal_id, version, field_name, raw_value, unit, period, period_date, basis, source_doc_id, pdf_page, section_ref, confidence, validation_status, created_at) VALUES ('floor-test', ?, 'v1.0', 'FLOOR_PRICE', '665', 'INR', 'AS_OF_OFFER', '2026-10-10', 'OFFER_BASIS', ?, 1, 'Offer', 1, 'VERIFIED', ?)", (deal, doc_id, db_mod.utc_now_iso()))
+    conn.execute("UPDATE extracted_fields SET raw_value='3.20' WHERE deal_id=? AND field_name='DILUTED_EPS' AND period='Q1_FY27'", (deal,))
+    conn.commit()
+    conn.close()
+    p2_mod.run_phase2(deal, version="v1.0", verbose=False)
+    conn = db_mod.get_conn()
+    rows = {r["metric_code"]: dict(r) for r in conn.execute("SELECT * FROM calculated_metrics WHERE deal_id=? AND version='v1.0'", (deal,))}
+    conn.close()
+    for code, expected in (("M-10", Decimal("665") / Decimal("8.88")), ("M-11", Decimal("700") / Decimal("3.20"))):
+        assert abs(Decimal(rows[code]["result_decimal"]) - expected) < Decimal("0.000001")
+        assert rows[code]["parity_passed"] == 1
+        assert rows[code]["exception_status"] == "OK"
+
+
 # ---------------------------------------------------------------------------
 # TC-06 .. TC-07: Fail-Closed Policy Engine & Stop-Loss Lock-In Conflict
 # ---------------------------------------------------------------------------
@@ -281,6 +345,8 @@ def test_tc06_policy_fail_closed_and_unlock(isolated_workspace: Dict[str, Any]) 
 
     # 2. Verify OCR policy clause + supply live CME balances -> unlocks to PASS
     conn.execute("UPDATE ocr_review_items SET validation_status='HUMAN_VERIFIED' WHERE deal_id=?", (deal_id,))
+    conn.execute("UPDATE bank_capital_config SET policy_verified_by_human=1 WHERE id=1")
+    conn.execute("UPDATE bank_portfolio_exposures SET status='RELEASED'")
     conn.commit()
     live_cme = {
         ("CME_TIER1_CAPITAL_CR", "AS_OF_CME"): {"raw_value": "15200.00"},
@@ -289,14 +355,23 @@ def test_tc06_policy_fail_closed_and_unlock(isolated_workspace: Dict[str, Any]) 
         ("CME_SECTOR_EXPOSURE_CR", "AS_OF_CME"): {"raw_value": "12.00"},
         ("CME_ISSUER_EXISTING_CR", "AS_OF_CME"): {"raw_value": "0.00"},
         ("CME_YTD_IPO_ALLOTMENT_CR", "AS_OF_CME"): {"raw_value": "45.00"},
+        ("BID_LOT_SIZE", "AS_OF_OFFER"): {"raw_value": "21"},
+        ("POST_ISSUE_PUBLIC_SHAREHOLDING_PCT", "AS_OF_OFFER"): {"raw_value": "20"},
+        ("POST_ISSUE_FREE_FLOAT_PCT", "AS_OF_OFFER"): {"raw_value": "20", "validation_status": "HUMAN_VERIFIED"},
+        ("EXISTING_BANK_SHARES", "AS_OF_OFFER"): {"raw_value": "0"},
     }
     r_pass = evaluate_policy_rules(
         conn, deal_id, db_mod.CONFIG_DIR / "policy_rules.yaml", live_cme,
-        {"profile": "MAINBOARD", "proposed_bid_cr": "25.00", "bid_route": "QIB_NON_ANCHOR", "stop_loss_waiver": 0},
+        {"profile": "MAINBOARD", "proposed_bid_cr": "25.00", "expected_qib_oversub_x": "25", "bid_route": "QIB_NON_ANCHOR", "stop_loss_waiver": 0},
         mctx, [],
     )
+    conn.execute("UPDATE ocr_review_items SET extracted_value='< 2%' WHERE deal_id=? AND clause_anchor LIKE 'POL-05 %'", (deal_id,))
+    conn.commit()
+    mismatch = evaluate_policy_rules(conn, deal_id, db_mod.CONFIG_DIR / "policy_rules.yaml", live_cme,
+        {"profile": "MAINBOARD", "proposed_bid_cr": "25.00", "expected_qib_oversub_x": "25", "bid_route": "QIB_NON_ANCHOR", "stop_loss_waiver": 0}, mctx, [])
+    assert mismatch["policy_verified"] is False and mismatch["overall_policy"] == "BLOCKED"
     conn.close()
-    assert r_pass["overall_policy"] == "PASS"
+    assert r_pass["overall_policy"] == "CONDITIONAL"
     assert r_pass["cme_loaded"] is True
     assert r_pass["policy_verified"] is True
 
@@ -304,11 +379,15 @@ def test_tc06_policy_fail_closed_and_unlock(isolated_workspace: Dict[str, Any]) 
 def test_tc07_stop_loss_anchor_lockin_conflict(isolated_workspace: Dict[str, Any]) -> None:
     """TC-07: ANCHOR route triggers POL-11 LOCKIN_CONFLICT FAIL; QIB_NON_ANCHOR passes."""
     from backend.evidence_graph import init_phase4_tables
+    from backend.bank_desk import init_bank_desk_tables
+    init_bank_desk_tables()
 
     deal_id = isolated_workspace["deal_id"]
     conn = db_mod.get_conn()
     init_phase4_tables(conn)
     conn.execute("UPDATE ocr_review_items SET validation_status='HUMAN_VERIFIED' WHERE deal_id=?", (deal_id,))
+    conn.execute("UPDATE bank_capital_config SET policy_verified_by_human=1 WHERE id=1")
+    conn.execute("UPDATE bank_portfolio_exposures SET status='RELEASED'")
     conn.commit()
 
     live_cme = {
@@ -318,6 +397,10 @@ def test_tc07_stop_loss_anchor_lockin_conflict(isolated_workspace: Dict[str, Any
         ("CME_SECTOR_EXPOSURE_CR", "AS_OF_CME"): {"raw_value": "12.00"},
         ("CME_ISSUER_EXISTING_CR", "AS_OF_CME"): {"raw_value": "0.00"},
         ("CME_YTD_IPO_ALLOTMENT_CR", "AS_OF_CME"): {"raw_value": "45.00"},
+        ("BID_LOT_SIZE", "AS_OF_OFFER"): {"raw_value": "21"},
+        ("POST_ISSUE_PUBLIC_SHAREHOLDING_PCT", "AS_OF_OFFER"): {"raw_value": "20"},
+        ("POST_ISSUE_FREE_FLOAT_PCT", "AS_OF_OFFER"): {"raw_value": "20", "validation_status": "HUMAN_VERIFIED"},
+        ("EXISTING_BANK_SHARES", "AS_OF_OFFER"): {"raw_value": "0"},
     }
     mctx = {
         "cap_price": Decimal("700"), "mcap_cr": Decimal("4009.75"), "ex_anchor_ff": Decimal("0.1488"),
@@ -328,7 +411,7 @@ def test_tc07_stop_loss_anchor_lockin_conflict(isolated_workspace: Dict[str, Any
 
     r_anchor = evaluate_policy_rules(
         conn, deal_id, db_mod.CONFIG_DIR / "policy_rules.yaml", live_cme,
-        {"profile": "MAINBOARD", "proposed_bid_cr": "25.00", "bid_route": "ANCHOR", "stop_loss_waiver": 0},
+        {"profile": "MAINBOARD", "proposed_bid_cr": "25.00", "expected_qib_oversub_x": "25", "bid_route": "ANCHOR", "stop_loss_waiver": 0},
         mctx, [],
     )
     pol11_anchor = next(x for x in r_anchor["rows"] if x[0] == "POL-11")
@@ -338,12 +421,12 @@ def test_tc07_stop_loss_anchor_lockin_conflict(isolated_workspace: Dict[str, Any
 
     r_qib = evaluate_policy_rules(
         conn, deal_id, db_mod.CONFIG_DIR / "policy_rules.yaml", live_cme,
-        {"profile": "MAINBOARD", "proposed_bid_cr": "25.00", "bid_route": "QIB_NON_ANCHOR", "stop_loss_waiver": 0},
+        {"profile": "MAINBOARD", "proposed_bid_cr": "25.00", "expected_qib_oversub_x": "25", "bid_route": "QIB_NON_ANCHOR", "stop_loss_waiver": 0},
         mctx, [],
     )
     pol11_qib = next(x for x in r_qib["rows"] if x[0] == "POL-11")
     conn.close()
-    assert r_qib["overall_policy"] == "PASS"
+    assert r_qib["overall_policy"] == "CONDITIONAL"
     assert pol11_qib[6] == "PASS"
 
 
@@ -354,6 +437,29 @@ def _auth_headers(client: TestClient, username: str, password: str) -> Dict[str,
     r = client.post("/api/v1/auth/login", json={"username": username, "password": password})
     assert r.status_code == 200, r.text
     return {"Authorization": f"Bearer {r.json()['access_token']}"}
+
+
+def _freeze_test_state(conn: sqlite3.Connection, deal_id: str, directory: Path) -> None:
+    from backend.version_snapshots import create_version_snapshot
+    for index, doc in enumerate(conn.execute("SELECT doc_id FROM documents WHERE deal_id=?", (deal_id,)).fetchall()):
+        path = directory / f"fixture-source-{index}.pdf"
+        path.write_bytes(f"source-{index}".encode())
+        conn.execute("UPDATE documents SET storage_uri=?, sha256_checksum=? WHERE doc_id=?", (str(path), db_mod.sha256_file(path), doc[0]))
+    create_version_snapshot(conn, deal_id, "v1.0", {})
+
+
+def _bind_test_artifacts(deal_id: str, directory: Path) -> None:
+    from backend.au_treasury_engine import evaluate_au_policy_suite
+    from backend.policy_engine import persist_policy_evaluation
+    from backend.version_snapshots import bind_artifact_evaluation, policy_source_context
+    suite = evaluate_au_policy_suite(deal_inputs={"deal_id": deal_id})
+    conn = db_mod.get_conn()
+    suite["evaluation_inputs"]["source_context"] = policy_source_context(conn, deal_id, "v1.0")
+    persist_policy_evaluation(conn, deal_id, "v1.0", "AU_SFB", suite, {})
+    slug = deal_id.replace("-", "_")
+    paths = {"excel": directory / f"{deal_id}_IPO_Working_v1.0.xlsx", "ic_note": directory / f"{deal_id}_IC_Note_v1.0.docx", "exceptions": directory / f"{slug}_Exception_Report_v1.0.xlsx", "exceptions_csv": directory / f"{slug}_Exception_Report_v1.0.csv"}
+    bind_artifact_evaluation(conn, deal_id, "v1.0", paths)
+    conn.close()
 
 
 def test_tc08_four_eyes_approval_lock(isolated_workspace: Dict[str, Any]) -> None:
@@ -383,7 +489,7 @@ def test_tc08_four_eyes_approval_lock(isolated_workspace: Dict[str, Any]) -> Non
 
     # Same actor as maker_id attempting Checker sign-off -> 409 Conflict
     conn = db_mod.get_conn()
-    conn.execute("UPDATE deal_state SET maker_id='checker_dcm_02' WHERE deal_id=?", (deal_id,))
+    conn.execute("UPDATE deal_state SET maker_id='checker_dcm_02', approval_status='MAKER_SUBMITTED' WHERE deal_id=?", (deal_id,))
     conn.commit()
     conn.close()
     r_same = client.post(
@@ -397,7 +503,9 @@ def test_tc08_four_eyes_approval_lock(isolated_workspace: Dict[str, Any]) -> Non
     conn = db_mod.get_conn()
     conn.execute("UPDATE deal_state SET maker_id='maker_dcm_01', overall_policy_status='PASS' WHERE deal_id=?", (deal_id,))
     conn.execute("UPDATE compliance_tests SET status='PASS' WHERE deal_id=?", (deal_id,))
+    conn.execute("INSERT INTO compliance_tests (test_id, deal_id, version, rule_id, rule_name, policy_clause, threshold_expr, status) VALUES ('test-pass', ?, 'v1.0', 'TEST_PASS', 'Test rule', 'Test clause', 'Test threshold', 'PASS')", (deal_id,))
     conn.execute("UPDATE exceptions SET adjudication_status='RESOLVED' WHERE deal_id=?", (deal_id,))
+    _freeze_test_state(conn, deal_id, isolated_workspace["art_dir"])
     conn.commit()
     conn.close()
     r_ok = client.post(
@@ -443,6 +551,9 @@ def test_tc09_additive_v11_regeneration_preserves_v10_immutability(isolated_work
     assert body["previous_version"] == "v1.0"
     assert body["new_version"] == "v1.1"
     assert body["parity"] == "29/29"
+    conn = db_mod.get_conn()
+    assert conn.execute("SELECT 1 FROM policy_evaluations WHERE deal_id=? AND version='v1.1'", (deal_id,)).fetchone()
+    conn.close()
 
     # Assert v1.0 raw artifacts are 100% byte-for-byte immutable
     assert db_mod.sha256_file(v10_xlsx) == xlsx_hash_before
@@ -1212,7 +1323,9 @@ def test_tc28_checker_cannot_approve_blocked_deal_as_compliance_cleared(isolated
     deal_id = isolated_workspace["deal_id"]
     conn = db_mod.get_conn()
     init_phase4_tables(conn)
-    conn.execute("UPDATE deal_state SET overall_policy_status='BLOCKED' WHERE deal_id=?", (deal_id,))
+    conn.execute("UPDATE deal_state SET overall_policy_status='BLOCKED', approval_status='MAKER_SUBMITTED', maker_id='maker_dcm_01' WHERE deal_id=?", (deal_id,))
+    conn.execute("INSERT INTO compliance_tests (test_id, deal_id, version, rule_id, rule_name, policy_clause, threshold_expr, status) VALUES ('test-block', ?, 'v1.0', 'TEST_BLOCK', 'Test rule', 'Test clause', 'Test threshold', 'FAIL')", (deal_id,))
+    _freeze_test_state(conn, deal_id, isolated_workspace["art_dir"])
     conn.commit()
     conn.close()
 
@@ -1246,6 +1359,177 @@ def test_tc28_checker_cannot_approve_blocked_deal_as_compliance_cleared(isolated
     assert r_dev.json()["approval_status"] == "DEVIATION_REVIEW_REQUIRED"
 
 
+def test_checker_requires_maker_submission_and_compliance(isolated_workspace: Dict[str, Any]):
+    deal_id = isolated_workspace["deal_id"]
+    client = TestClient(api_mod.app)
+    maker = _auth_headers(client, "maker_dcm_01", "AU-Maker#2026")
+    checker = _auth_headers(client, "checker_dcm_02", "AU-Checker#2026")
+    url = f"/api/v1/deals/{deal_id}/approve"
+    assert client.post(url, json={"action": "SUBMIT_DRAFT"}, headers=checker).status_code == 403
+    assert client.post(url, json={"action": "APPROVE_WORKING"}, headers=checker).status_code == 409
+    assert client.post(url, json={"action": "SUBMIT_DRAFT"}, headers=maker).status_code == 409
+    art_dir = isolated_workspace["art_dir"]
+    conn = db_mod.get_conn()
+    for index, doc in enumerate(conn.execute("SELECT doc_id FROM documents WHERE deal_id=?", (deal_id,)).fetchall()):
+        source = art_dir / f"source-{index}.pdf"
+        source.write_bytes(f"source-{index}".encode())
+        conn.execute("UPDATE documents SET storage_uri=?, sha256_checksum=? WHERE doc_id=?", (str(source), db_mod.sha256_file(source), doc[0]))
+    conn.commit()
+    conn.close()
+    for name in (f"{deal_id}_IPO_Working_v1.0.xlsx", f"{deal_id}_IC_Note_v1.0.docx", f"{deal_id.replace('-', '_')}_Exception_Report_v1.0.xlsx", f"{deal_id.replace('-', '_')}_Exception_Report_v1.0.csv"):
+        (art_dir / name).write_bytes(b"fixture artifact")
+    _bind_test_artifacts(deal_id, art_dir)
+    conn = db_mod.get_conn()
+    old_gmp = conn.execute("SELECT gmp_inr FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()[0]
+    conn.execute("UPDATE deal_state SET gmp_inr='1234' WHERE deal_id=?", (deal_id,))
+    conn.commit()
+    conn.close()
+    assert client.post(url, json={"action": "SUBMIT_DRAFT"}, headers=maker).status_code == 409
+    conn = db_mod.get_conn()
+    conn.execute("UPDATE deal_state SET gmp_inr=? WHERE deal_id=?", (old_gmp, deal_id))
+    conn.commit()
+    conn.close()
+    conn = db_mod.get_conn()
+    anchor = conn.execute("SELECT alloc_id, shares FROM anchor_allocations WHERE deal_id=? LIMIT 1", (deal_id,)).fetchone()
+    conn.execute("UPDATE anchor_allocations SET shares=shares+1 WHERE alloc_id=?", (anchor["alloc_id"],))
+    conn.commit()
+    conn.close()
+    assert client.post(url, json={"action": "SUBMIT_DRAFT"}, headers=maker).status_code == 409
+    conn = db_mod.get_conn()
+    conn.execute("UPDATE anchor_allocations SET shares=? WHERE alloc_id=?", (anchor["shares"], anchor["alloc_id"]))
+    conn.commit()
+    conn.close()
+    conn = db_mod.get_conn()
+    conn.execute("INSERT INTO exceptions (exception_id, deal_id, version, origin, category, severity, detected_condition, adjudication_status) VALUES ('changed-exception', ?, 'v1.0', 'TEST', 'TEST', 'LOW', 'changed after generation', 'OPEN')", (deal_id,))
+    conn.commit()
+    conn.close()
+    assert client.post(url, json={"action": "SUBMIT_DRAFT"}, headers=maker).status_code == 409
+    conn = db_mod.get_conn()
+    conn.execute("DELETE FROM exceptions WHERE exception_id='changed-exception'")
+    conn.commit()
+    conn.close()
+    conn = db_mod.get_conn()
+    old_bid = conn.execute("SELECT proposed_bid_cr FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()[0]
+    conn.execute("UPDATE deal_state SET proposed_bid_cr='999' WHERE deal_id=?", (deal_id,))
+    conn.commit()
+    conn.close()
+    assert client.post(url, json={"action": "SUBMIT_DRAFT"}, headers=maker).status_code == 409
+    conn = db_mod.get_conn()
+    conn.execute("UPDATE deal_state SET proposed_bid_cr=? WHERE deal_id=?", (old_bid, deal_id))
+    conn.commit()
+    conn.close()
+    working = art_dir / f"{deal_id}_IPO_Working_v1.0.xlsx"
+    working.write_bytes(b"changed")
+    assert client.post(url, json={"action": "SUBMIT_DRAFT"}, headers=maker).status_code == 409
+    working.write_bytes(b"fixture artifact")
+    conn = db_mod.get_conn()
+    old_nw = conn.execute("SELECT net_worth_cr FROM bank_capital_config WHERE id=1").fetchone()[0]
+    conn.execute("UPDATE bank_capital_config SET net_worth_cr='123' WHERE id=1")
+    conn.commit()
+    conn.close()
+    assert client.post(url, json={"action": "SUBMIT_DRAFT"}, headers=maker).status_code == 409
+    conn = db_mod.get_conn()
+    conn.execute("UPDATE bank_capital_config SET net_worth_cr=? WHERE id=1", (old_nw,))
+    conn.commit()
+    conn.close()
+    assert client.post(url, json={"action": "SUBMIT_DRAFT"}, headers=maker).status_code == 200
+    snapshot = client.get(f"/api/v1/deals/{deal_id}/versions/v1.0/snapshot", headers=maker)
+    assert snapshot.status_code == 200
+    doc_id = snapshot.json()["documents"][0]["doc_id"]
+    source_before = client.get(f"/api/v1/deals/{deal_id}/versions/v1.0/source/{doc_id}", headers=maker).content
+    Path(snapshot.json()["documents"][0]["storage_uri"]).write_bytes(b"changed source")
+    assert client.get(f"/api/v1/deals/{deal_id}/versions/v1.0/source/{doc_id}", headers=maker).content == source_before
+    original = client.get(f"/api/v1/deals/{deal_id}/download/excel?version=v1.0", headers=maker)
+    (art_dir / f"{deal_id}_IPO_Working_v1.0.xlsx").write_bytes(b"modified")
+    assert client.get(f"/api/v1/deals/{deal_id}/download/excel?version=v1.0", headers=maker).content == original.content == b"fixture artifact"
+    assert client.post(url, json={"action": "APPROVE_WORKING"}, headers=checker).status_code == 409
+    lifecycle = f"/api/v1/deals/{deal_id}/lifecycle"
+    assert client.post(lifecycle, json={"stage": "CHECKER_APPROVED_WORKING"}, headers=checker).status_code == 409
+    assert client.post(lifecycle, json={"stage": "MAKER_SUBMITTED"}, headers=maker).status_code == 409
+    conn = db_mod.get_conn()
+    conn.execute("UPDATE deal_state SET overall_policy_status='PASS' WHERE deal_id=?", (deal_id,))
+    with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+        conn.execute("INSERT INTO compliance_tests (test_id, deal_id, version, rule_id, rule_name, policy_clause, threshold_expr, status) VALUES ('review-rule', ?, 'v1.0', 'REVIEW', 'Review', 'Clause', 'Threshold', 'MANUAL_REVIEW')", (deal_id,))
+    conn.rollback()
+    conn.close()
+    assert client.post(url, json={"action": "APPROVE_WORKING"}, headers=checker).status_code == 409
+
+
+def test_submission_snapshot_and_checker_decision_are_versioned(isolated_workspace: Dict[str, Any]):
+    deal = isolated_workspace["deal_id"]
+    art = isolated_workspace["art_dir"]
+    conn = db_mod.get_conn()
+    for index, doc in enumerate(conn.execute("SELECT doc_id FROM documents WHERE deal_id=?", (deal,)).fetchall()):
+        source = art / f"approved-source-{index}.pdf"
+        source.write_bytes(f"approved source {index}".encode())
+        conn.execute("UPDATE documents SET storage_uri=?, sha256_checksum=? WHERE doc_id=?", (str(source), db_mod.sha256_file(source), doc[0]))
+    conn.execute("UPDATE deal_state SET overall_policy_status='PASS' WHERE deal_id=?", (deal,))
+    conn.execute("INSERT INTO compliance_tests (test_id, deal_id, version, rule_id, rule_name, policy_clause, threshold_expr, status) VALUES ('approved-test', ?, 'v1.0', 'TEST', 'Test', 'Clause', 'Threshold', 'PASS')", (deal,))
+    conn.commit()
+    conn.close()
+    slug = deal.replace('-', '_')
+    for filename in (f"{deal}_IPO_Working_v1.0.xlsx", f"{deal}_IC_Note_v1.0.docx", f"{slug}_Exception_Report_v1.0.xlsx", f"{slug}_Exception_Report_v1.0.csv"):
+        (art / filename).write_bytes(b"original output")
+    _bind_test_artifacts(deal, art)
+    client = TestClient(api_mod.app)
+    maker = _auth_headers(client, "maker_dcm_01", "AU-Maker#2026")
+    checker = _auth_headers(client, "checker_dcm_02", "AU-Checker#2026")
+    url = f"/api/v1/deals/{deal}/approve"
+    assert client.post(url, json={"action": "SUBMIT_DRAFT"}, headers=maker).status_code == 200
+    assert client.post(url, json={"action": "APPROVE_WORKING", "rationale": "Reviewed"}, headers=checker).status_code == 200
+    conn = db_mod.get_conn()
+    decision = conn.execute("SELECT * FROM version_decisions WHERE deal_id=? AND version='v1.0'", (deal,)).fetchone()
+    snap = conn.execute("SELECT manifest_sha256 FROM version_snapshots WHERE deal_id=? AND version='v1.0'", (deal,)).fetchone()
+    assert decision["checker_id"] == "checker_dcm_02" and decision["snapshot_sha256"] == snap[0]
+    with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+        conn.execute("UPDATE version_decisions SET checker_id='changed' WHERE deal_id=?", (deal,))
+    conn.close()
+
+
+def test_generated_working_and_note_bind_to_same_policy(isolated_workspace: Dict[str, Any]):
+    import pymupdf
+    deal = isolated_workspace["deal_id"]
+    art = isolated_workspace["art_dir"]
+    conn = db_mod.get_conn()
+    for index, doc in enumerate(conn.execute("SELECT doc_id FROM documents WHERE deal_id=?", (deal,)).fetchall()):
+        source = art / f"generated-source-{index}.pdf"
+        doc_pdf = pymupdf.open()
+        doc_pdf.new_page().insert_text((72, 72), f"Test source {index}")
+        doc_pdf.save(source)
+        doc_pdf.close()
+        conn.execute("UPDATE documents SET storage_uri=?, sha256_checksum=? WHERE doc_id=?", (str(source), db_mod.sha256_file(source), doc[0]))
+    conn.commit()
+    conn.close()
+    p2_mod.run_phase2(deal, version="v1.0", verbose=False)
+    conn = db_mod.get_conn()
+    conn.execute("UPDATE exceptions SET adjudication_status='RESOLVED' WHERE deal_id=?", (deal,))
+    conn.commit()
+    conn.close()
+    p2_mod.run_phase2(deal, version="v1.0", verbose=False)
+    p3_mod.run_phase3(deal, version="v1.0", use_llm=False, skip_ocr=True, reuse_narratives=True, verbose=False)
+    client = TestClient(api_mod.app)
+    maker = _auth_headers(client, "maker_dcm_01", "AU-Maker#2026")
+    conn = db_mod.get_conn()
+    source_id = conn.execute("SELECT doc_id FROM documents WHERE deal_id=? LIMIT 1", (deal,)).fetchone()[0]
+    conn.execute("INSERT INTO narrative_facts (fact_id, deal_id, version, source_doc_id, section_key, fact_category, fact_text, pdf_page, engine_used, created_at) VALUES ('late-review', ?, 'v1.0', ?, 'TEST', 'TEST', 'changed narrative', 1, 'TEST', ?)", (deal, source_id, db_mod.utc_now_iso()))
+    conn.commit()
+    conn.close()
+    assert client.post(f"/api/v1/deals/{deal}/approve", json={"action": "SUBMIT_DRAFT"}, headers=maker).status_code == 409
+    conn = db_mod.get_conn()
+    conn.execute("DELETE FROM narrative_facts WHERE fact_id='late-review'")
+    conn.execute("INSERT INTO reviewer_comments VALUES ('snapshot-comment', ?, 'DEAL', ?, 'maker_dcm_01', 'MAKER', 'review context', ?)", (deal, deal, db_mod.utc_now_iso()))
+    conn.execute("UPDATE ic_note_sections SET reviewer_status='APPROVED' WHERE deal_id=? AND version='v1.0' AND section_number=1", (deal,))
+    conn.commit()
+    conn.close()
+    response = client.post(f"/api/v1/deals/{deal}/approve", json={"action": "SUBMIT_DRAFT"}, headers=maker)
+    assert response.status_code == 200, response.text
+    snap = client.get(f"/api/v1/deals/{deal}/versions/v1.0/snapshot", headers=maker).json()
+    assert any(c["comment_id"] == "snapshot-comment" for c in snap["reviewer_comments"])
+    assert any(s["section_number"] == 1 and s["reviewer_status"] == "APPROVED" for s in snap["records"]["ic_note_sections"])
+    section_id = next(s["section_id"] for s in snap["records"]["ic_note_sections"] if s["section_number"] == 1)
+    assert client.post(f"/api/v1/deals/{deal}/ic-sections/{section_id}/review", json={"reviewer_status": "PENDING"}, headers=maker).status_code == 409
+
+
 def test_tc29_auditor_redaction_and_scoped_media_tokens(isolated_workspace: Dict[str, Any]):
     """TC-29: AUDITOR_READONLY gets redacted /desk/portfolio + 60s media tokens enforce deal scope and reject session tokens in URLs."""
     deal_id = isolated_workspace["deal_id"]
@@ -1259,6 +1543,13 @@ def test_tc29_auditor_redaction_and_scoped_media_tokens(isolated_workspace: Dict
     assert r_desk.status_code == 200
     body = r_desk.json()
     assert body.get("capital_base", {}).get("net_worth_cr") == "[REDACTED]"
+    for artifact in ("excel", "ic_note", "audit_json", "audit_csv"):
+        assert client.get(f"/api/v1/deals/{deal_id}/download/{artifact}?version=v1.0", headers=auditor_hdrs).status_code == 403
+    for path in ("summary", "versions", "diff", "impact/REVENUE_FROM_OPS", "evidence-graph/M-01"):
+        assert client.get(f"/api/v1/deals/{deal_id}/{path}", headers=auditor_hdrs).status_code == 403
+    deals = client.get("/api/v1/deals", headers=auditor_hdrs).json()["deals"]
+    assert all("proposed_bid_cr" not in deal for deal in deals)
+    assert "exposures" not in body
 
     raw_session_tok = maker_hdrs["Authorization"].split(" ", 1)[1]
     r_url_leak = client.get(f"/api/v1/deals/{deal_id}/download/excel?version=v1.0&media_token={raw_session_tok}")
@@ -1271,6 +1562,9 @@ def test_tc29_auditor_redaction_and_scoped_media_tokens(isolated_workspace: Dict
     )
     assert r_mt.status_code == 200
     mt = r_mt.json()["media_token"]
+
+    assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {mt}"}).status_code == 401
+    assert client.get(f"/api/v1/deals/{deal_id}/download/excel?version=v1.0", headers={"Authorization": f"Bearer {mt}"}).status_code == 401
 
     r_ok = client.get(f"/api/v1/deals/{deal_id}/download/excel?version=v1.0&media_token={mt}")
     assert r_ok.status_code == 200 and r_ok.content[:2] == b"PK"
@@ -1326,7 +1620,289 @@ def test_tc30_basis_aware_arbitration_and_canonical_resolver_precedence(isolated
     assert lookup_fact(facts, "REVENUE", "FY24", basis="STANDALONE").raw_value == "400.00"
     assert lookup_fact(facts, "REVENUE", "FY24", basis="CONSOLIDATED").raw_value == "425.00"
     assert lookup_fact(facts, "REVENUE", "FY26", basis="CONSOLIDATED").raw_value == "362.65"
+    conn.execute("INSERT INTO documents (doc_id, deal_id, file_name, storage_uri, detected_type, filing_date, source_rank, confidentiality, sha256_checksum, is_scanned, page_count, ingestion_ts, primary_evidence_allowed) VALUES ('D-NEW', 'TEST-RES', 'new.pdf', 'new.pdf', 'RHP', '2027-01-01', 1, 'PUBLIC', 'abc3', 0, 10, ?, 1)", (now,))
+    conn.execute("INSERT INTO extracted_fields (field_id, deal_id, version, field_name, raw_value, unit, period, period_date, basis, source_doc_id, pdf_page, section_ref, confidence, validation_status, created_at) VALUES ('F-NEW', 'TEST-RES', 'v1.10', 'REVENUE', '999', 'INR_Cr', 'FY26', '2026-03-31', 'Consolidated', 'D-NEW', 1, 'FS', 0.99, 'VERIFIED', ?)", (now,))
+    assert lookup_fact(resolve_deal_facts(conn, 'TEST-RES', version='v1.2'), 'REVENUE', 'FY26', basis='CONSOLIDATED').raw_value == '362.65'
+    assert lookup_fact(resolve_deal_facts(conn, 'TEST-RES', version='v1.10'), 'REVENUE', 'FY26', basis='CONSOLIDATED').raw_value == '999'
+    conn.execute("INSERT INTO ocr_review_items (item_id, deal_id, version, source_file, pdf_page, clause_anchor, extracted_text, extracted_value, s_ocr, s_agree, s_tie_out, confidence, crop_png_path, validation_status, updated_at) VALUES ('OCR-NEW', 'TEST-RES', 'v1.10', 'new.pdf', 1, 'RHP-REVENUE-FY26', '1000', '1000', 1, 1, 1, 1, 'crop.png', 'HUMAN_VERIFIED', ?)", (now,))
+    assert lookup_fact(resolve_deal_facts(conn, 'TEST-RES', version='v1.2'), 'REVENUE', 'FY26', basis='CONSOLIDATED').raw_value == '362.65'
+    assert lookup_fact(resolve_deal_facts(conn, 'TEST-RES', version='v1.10'), 'REVENUE', 'FY26', basis='CONSOLIDATED').raw_value == '1000'
     conn.close()
+
+
+def test_historical_anchor_and_peer_fallbacks_exclude_future_versions(isolated_workspace: Dict[str, Any]):
+    from backend.phase2_engine import load_anchor_summary, load_peers_rows
+
+    conn = db_mod.get_conn()
+    deal = isolated_workspace["deal_id"]
+    now = db_mod.utc_now_iso()
+    doc = conn.execute("SELECT doc_id FROM documents WHERE deal_id=? LIMIT 1", (deal,)).fetchone()[0]
+    conn.execute("DELETE FROM anchor_allocations WHERE deal_id=?", (deal,))
+    conn.execute("DELETE FROM listed_peers WHERE deal_id=?", (deal,))
+    conn.execute("INSERT INTO anchor_allocations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", ("future-anchor", deal, "v1.10", doc, "ALL_ANCHOR_INVESTORS", 1, "Future anchor", 100, 1, now))
+    conn.execute("INSERT INTO listed_peers (peer_id, deal_id, version, source_doc_id, company_name, basis, pdf_page, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ("future-peer", deal, "v1.10", doc, "Future peer", "Consolidated", 1, now))
+    assert load_anchor_summary(conn, deal, "v1.2")["all_count"] == 0
+    assert load_peers_rows(conn, deal, "v1.2") == []
+    assert load_anchor_summary(conn, deal, "v1.10")["all_count"] == 1
+    assert len(load_peers_rows(conn, deal, "v1.10")) == 1
+    conn.close()
+
+
+def test_generators_cannot_overwrite_historical_or_submitted_versions(isolated_workspace: Dict[str, Any]):
+    deal = isolated_workspace["deal_id"]
+    conn = db_mod.get_conn()
+    conn.execute("UPDATE deal_state SET current_version='v1.1', approval_status='IN_REVIEW' WHERE deal_id=?", (deal,))
+    conn.commit()
+    conn.close()
+    with pytest.raises(ValueError, match="read-only"):
+        p2_mod.run_phase2(deal, version="v1.0", verbose=False)
+    with pytest.raises(ValueError, match="read-only"):
+        p3_mod.run_phase3(deal, version="v1.0", verbose=False)
+    conn = db_mod.get_conn()
+    conn.execute("UPDATE deal_state SET approval_status='MAKER_SUBMITTED' WHERE deal_id=?", (deal,))
+    conn.commit()
+    conn.close()
+    with pytest.raises(ValueError, match="submitted or approved"):
+        p2_mod.run_phase2(deal, version="v1.1", verbose=False)
+    client = TestClient(api_mod.app)
+    maker = _auth_headers(client, "maker_dcm_01", "AU-Maker#2026")
+    response = client.post(f"/api/v1/deals/{deal}/profile", json={"profile": "SME"}, headers=maker)
+    assert response.status_code == 409
+    conn = db_mod.get_conn()
+    assert conn.execute("SELECT profile FROM deal_state WHERE deal_id=?", (deal,)).fetchone()[0] != "SME"
+    conn.close()
+
+
+def test_snapshot_retains_source_and_artifact_bytes_and_rejects_changes(isolated_workspace: Dict[str, Any], tmp_path: Path):
+    from backend.version_snapshots import create_version_snapshot, read_snapshot_file, read_version_snapshot
+    deal = isolated_workspace["deal_id"]
+    conn = db_mod.get_conn()
+    docs = conn.execute("SELECT doc_id FROM documents WHERE deal_id=? ORDER BY doc_id", (deal,)).fetchall()
+    for index, doc in enumerate(docs):
+        path = tmp_path / f"source-{index}.pdf"
+        path.write_bytes(f"source-{index}".encode())
+        conn.execute("UPDATE documents SET storage_uri=?, sha256_checksum=? WHERE doc_id=?", (str(path), db_mod.sha256_file(path), doc[0]))
+    artifact = tmp_path / "working.xlsx"
+    artifact.write_bytes(b"original working")
+    conn.commit()
+    create_version_snapshot(conn, deal, "v1.0", {"excel": artifact})
+    conn.commit()
+    manifest = read_version_snapshot(conn, deal, "v1.0")
+    assert manifest["records"]["extracted_fields"]
+    from backend.canonical_resolver import lookup_fact, resolve_deal_facts
+    before = lookup_fact(resolve_deal_facts(conn, deal, "v1.0"), "CAP_PRICE", "AS_OF_OFFER").raw_value
+    with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+        conn.execute("UPDATE extracted_fields SET raw_value='99999' WHERE deal_id=? AND field_name='CAP_PRICE'", (deal,))
+    assert lookup_fact(resolve_deal_facts(conn, deal, "v1.0"), "CAP_PRICE", "AS_OF_OFFER").raw_value == before
+    artifact.write_bytes(b"modified working")
+    assert read_snapshot_file(conn, deal, "v1.0", "artifact:excel")[1] == b"original working"
+    with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+        conn.execute("DELETE FROM version_snapshot_files WHERE deal_id=?", (deal,))
+    with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+        conn.execute("UPDATE version_snapshots SET manifest_json='{}' WHERE deal_id=?", (deal,))
+    conn.rollback()
+    conn.close()
+
+
+def test_snapshot_fails_closed_on_missing_or_changed_sources(isolated_workspace: Dict[str, Any], tmp_path: Path):
+    from backend.version_snapshots import create_version_snapshot
+    deal = isolated_workspace["deal_id"]
+    conn = db_mod.get_conn()
+    with pytest.raises(ValueError, match="unavailable"):
+        create_version_snapshot(conn, deal, "v1.0", {})
+    assert conn.execute("SELECT COUNT(*) FROM version_snapshots WHERE deal_id=?", (deal,)).fetchone()[0] == 0
+    docs = conn.execute("SELECT doc_id FROM documents WHERE deal_id=?", (deal,)).fetchall()
+    for index, doc in enumerate(docs):
+        source = tmp_path / f"source-{index}.pdf"
+        source.write_bytes(b"changed")
+        conn.execute("UPDATE documents SET storage_uri=? WHERE doc_id=?", (str(source), doc[0]))
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        create_version_snapshot(conn, deal, "v1.0", {})
+    assert conn.execute("SELECT COUNT(*) FROM version_snapshots WHERE deal_id=?", (deal,)).fetchone()[0] == 0
+    conn.rollback()
+    conn.close()
+
+
+def test_missing_operating_track_record_requires_manual_review():
+    from backend.au_treasury_engine import evaluate_au_policy_suite
+    result = evaluate_au_policy_suite(issuer_inputs={"post_issue_mcap_cr": "3000"})
+    rule = next(r for r in result["rules"] if r["rule_id"] == "POL-08")
+    assert rule["status"] == "MANUAL_REVIEW"
+
+
+def test_missing_profitability_and_group_exposure_are_not_assumed():
+    from backend.au_treasury_engine import evaluate_au_policy_suite
+    result = evaluate_au_policy_suite(issuer_inputs={"cap_price": 100, "lot_size": 10, "post_issue_shares": 100000000}, bid_cr=Decimal("10"), oversub_x=Decimal("2"))
+    rules = {r["rule_id"]: r for r in result["rules"]}
+    assert rules["POL-03"]["status"] == "MISSING_INPUT"
+    assert rules["POL-06"]["status"] == "MISSING_INPUT"
+    assert rules["POL-05"]["status"] == "MISSING_INPUT"
+
+
+def test_unknown_qib_limit_is_not_reported_as_a_pass():
+    from backend.au_treasury_engine import compute_treasury_working
+    result = compute_treasury_working(Decimal("10"), Decimal("100"), lot_size=10, expected_oversub_x=Decimal("2"))
+    assert result["within_max_qib_cap"] is None
+
+
+def test_gross_offer_proxy_does_not_automatically_pass_free_float():
+    from backend.au_treasury_engine import evaluate_au_policy_suite
+    result = evaluate_au_policy_suite(deal_inputs={"gross_offer_pct": "20"})
+    rule = next(r for r in result["rules"] if r["rule_id"] == "POL-04")
+    assert rule["status"] == "MANUAL_REVIEW"
+
+
+def test_two_profitable_years_requires_tech_led_review():
+    from backend.au_treasury_engine import evaluate_au_policy_suite
+    result = evaluate_au_policy_suite(deal_inputs={"profitable_years": 2})
+    rule = next(r for r in result["rules"] if r["rule_id"] == "POL-03")
+    assert rule["status"] == "MANUAL_REVIEW"
+
+
+def test_sme_rules_do_not_assume_missing_inputs_or_pass_proxy_float():
+    from backend.au_treasury_engine import compute_treasury_working, evaluate_au_policy_suite
+    treasury = compute_treasury_working(Decimal("10"), Decimal("100"), lot_size=10, expected_oversub_x=Decimal("2"))
+    result = evaluate_au_policy_suite(profile="SME", deal_inputs={"post_issue_shares": "100000000", "gross_offer_pct": "25", "bid_route": "ANCHOR"}, treasury=treasury)
+    rules = {r["rule_id"]: r for r in result["rules"]}
+    assert rules["POL-SME-01"]["status"] == "MISSING_INPUT"
+    assert rules["POL-SME-02"]["status"] == "MANUAL_REVIEW"
+    assert rules["POL-SME-03"]["status"] == "MISSING_INPUT"
+    assert rules["POL-SME-05"]["status"] == "MANUAL_REVIEW"
+    assert rules["POL-SME-06"]["status"] == "CONDITIONAL"
+
+
+def test_sme_policy_review_requires_sme_specific_thresholds():
+    from backend.policy_engine import _reviewed_policy_matches
+    values = {"POL-SME-01": ">= 2 years", "POL-SME-02": ">= 20%", "POL-SME-03": "< 5%", "POL-SME-06": "5%"}
+    rows = [{"item_id": f"OCR-POLICY-TEST-v1.0-{code}", "version": "v1.0", "clause_anchor": f"{code} (test)", "validation_status": "HUMAN_VERIFIED", "extracted_value": value} for code, value in values.items()]
+    assert _reviewed_policy_matches(rows, "v1.0", "SME")
+    assert not _reviewed_policy_matches(rows, "v1.0", "MAINBOARD")
+    rows[2]["extracted_value"] = "< 1%"
+    assert not _reviewed_policy_matches(rows, "v1.0", "SME")
+
+
+def test_policy_ocr_scans_later_pages_without_inventing_values(isolated_workspace: Dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import pymupdf
+    path = tmp_path / "policy.pdf"
+    doc = pymupdf.open()
+    for _ in range(4):
+        doc.new_page()
+    doc.save(path)
+    doc.close()
+    class FakeOCR:
+        def __init__(self, **kwargs):
+            self.calls = 0
+        def __call__(self, filename):
+            self.calls += 1
+            text = "The aggregate shareholding of the bank in any ARC shall be less than 20%" if self.calls == 1 else ("Post IPO the holding of the bank shall be less than 5%" if self.calls == 2 else ("PostIPOtheholdingofthebankshouldbelessthan1%inanycompany" if self.calls == 4 else ""))
+            return ([( [[10, 10], [100, 10], [100, 25], [10, 25]], text, 0.9)] if text else [], None)
+    monkeypatch.setattr(p3_mod, "RapidOCR", FakeOCR)
+    conn = db_mod.get_conn()
+    conn.execute("DELETE FROM ocr_review_items WHERE deal_id=?", (isolated_workspace["deal_id"],))
+    conn.commit()
+    items = p3_mod.run_scanned_policy_ocr(conn, isolated_workspace["deal_id"], "v1.0", policy_pdf=path)
+    conn.close()
+    assert len(items) == 1 and items[0]["pdf_page"] == 4
+    assert items[0]["clause_anchor"].startswith("POL-05 ")
+    assert items[0]["extracted_value"] == "" and items[0]["validation_status"] == "NEEDS_REVIEW"
+
+
+def test_missing_debt_component_and_other_income_guard_metrics(isolated_workspace: Dict[str, Any]):
+    deal = isolated_workspace["deal_id"]
+    conn = db_mod.get_conn()
+    conn.execute("DELETE FROM extracted_fields WHERE deal_id=? AND field_name IN ('LONG_TERM_BORROWINGS', 'OTHER_INCOME')", (deal,))
+    conn.commit()
+    conn.close()
+    p2_mod.run_phase2(deal, version="v1.0", verbose=False)
+    conn = db_mod.get_conn()
+    results = {r["metric_code"]: r["exception_status"] for r in conn.execute("SELECT metric_code, exception_status FROM calculated_metrics WHERE deal_id=? AND version='v1.0'", (deal,))}
+    conn.close()
+    assert results["M-04"] == "MISSING_INPUT"
+    assert results["M-05"] == "MISSING_INPUT"
+
+
+def test_legacy_optional_zero_configuration_does_not_invent_zero():
+    from backend.phase2_engine import resolve_catalog_decimal
+    missing = []
+    value, _, _, _, found = resolve_catalog_decimal({}, {"X": {"severity": "OPTIONAL_ZERO", "period": "FY26"}}, "X", missing)
+    assert value is None and not found and missing
+
+
+def test_negative_equity_and_ebitda_guard_python_and_excel(isolated_workspace: Dict[str, Any]):
+    deal = isolated_workspace["deal_id"]
+    conn = db_mod.get_conn()
+    conn.execute("UPDATE extracted_fields SET raw_value='-10000' WHERE deal_id=? AND field_name IN ('TOTAL_EQUITY', 'RESTATED_PBT') AND period='FY26'", (deal,))
+    conn.commit()
+    conn.close()
+    p2_mod.run_phase2(deal, version="v1.0", verbose=False)
+    conn = db_mod.get_conn()
+    rows = {r["metric_code"]: dict(r) for r in conn.execute("SELECT * FROM calculated_metrics WHERE deal_id=? AND version='v1.0'", (deal,))}
+    conn.close()
+    for metric in ("M-04", "M-12", "M-13"):
+        assert rows[metric]["display_value"] == "NM"
+        assert rows[metric]["libreoffice_value"] == "NM"
+        assert rows[metric]["exception_status"] == "NEG_DENOM_NM"
+    assert rows["M-18"]["display_value"] == rows["M-18"]["libreoffice_value"] == "MISSING_INPUT"
+
+
+def test_nonpositive_ratio_denominators_are_guarded_in_excel(isolated_workspace: Dict[str, Any]):
+    deal = isolated_workspace["deal_id"]
+    conn = db_mod.get_conn()
+    conn.execute("UPDATE extracted_fields SET raw_value='0' WHERE deal_id=? AND field_name IN ('REVENUE_FROM_OPS', 'FINANCE_COSTS', 'TOTAL_INCOME')", (deal,))
+    conn.commit()
+    conn.close()
+    p2_mod.run_phase2(deal, version="v1.0", verbose=False)
+    conn = db_mod.get_conn()
+    rows = {r["metric_code"]: dict(r) for r in conn.execute("SELECT * FROM calculated_metrics WHERE deal_id=? AND version='v1.0'", (deal,))}
+    conn.close()
+    for metric in ("M-03", "M-05", "M-06", "M-07", "M-08", "M-16"):
+        assert rows[metric]["display_value"] == "NM"
+        assert rows[metric]["libreoffice_value"] == "NM"
+        assert rows[metric]["exception_status"] == "NEG_DENOM_NM"
+    for metric in ("M-19", "M-20", "M-23", "M-25"):
+        assert rows[metric]["display_value"] == rows[metric]["libreoffice_value"] == "MISSING_INPUT"
+
+
+def test_nonpositive_offer_price_cannot_generate_valuations(isolated_workspace: Dict[str, Any]):
+    deal = isolated_workspace["deal_id"]
+    conn = db_mod.get_conn()
+    conn.execute("UPDATE extracted_fields SET raw_value='-1' WHERE deal_id=? AND field_name='CAP_PRICE'", (deal,))
+    conn.commit()
+    conn.close()
+    p2_mod.run_phase2(deal, version="v1.0", verbose=False)
+    conn = db_mod.get_conn()
+    rows = {r["metric_code"]: dict(r) for r in conn.execute("SELECT * FROM calculated_metrics WHERE deal_id=? AND version='v1.0'", (deal,))}
+    conn.close()
+    for metric in ("M-01", "M-02", "M-09", "M-11", "M-12", "M-13", "M-15"):
+        assert rows[metric]["display_value"] == rows[metric]["libreoffice_value"] == "MISSING_INPUT", metric
+
+
+def test_missing_anchor_does_not_become_zero(isolated_workspace: Dict[str, Any]):
+    deal = isolated_workspace["deal_id"]
+    conn = db_mod.get_conn()
+    conn.execute("DELETE FROM anchor_allocations WHERE deal_id=?", (deal,))
+    conn.execute("DELETE FROM extracted_fields WHERE deal_id=? AND field_name='ANCHOR_TOTAL_SHARES'", (deal,))
+    conn.commit()
+    conn.close()
+    p2_mod.run_phase2(deal, version="v1.0", verbose=False)
+    conn = db_mod.get_conn()
+    result = conn.execute("SELECT display_value, libreoffice_value, exception_status FROM calculated_metrics WHERE deal_id=? AND version='v1.0' AND metric_code='M-14'", (deal,)).fetchone()
+    conn.close()
+    assert result["display_value"] == result["libreoffice_value"] == "MISSING_INPUT"
+    assert result["exception_status"] == "MISSING_INPUT"
+
+
+def test_missing_employee_reservation_does_not_assume_zero_discount(isolated_workspace: Dict[str, Any]):
+    deal = isolated_workspace["deal_id"]
+    conn = db_mod.get_conn()
+    conn.execute("DELETE FROM extracted_fields WHERE deal_id=? AND field_name='EMPLOYEE_SHARES'", (deal,))
+    conn.commit()
+    conn.close()
+    p2_mod.run_phase2(deal, version="v1.0", verbose=False)
+    conn = db_mod.get_conn()
+    result = conn.execute("SELECT display_value, libreoffice_value FROM calculated_metrics WHERE deal_id=? AND version='v1.0' AND metric_code='M-02'", (deal,)).fetchone()
+    conn.close()
+    assert result["display_value"] == result["libreoffice_value"] == "MISSING_INPUT"
 
 
 def test_tc31_sector_group_concentration_aggregates_existing_exposure():

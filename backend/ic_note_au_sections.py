@@ -53,7 +53,7 @@ def add_executive_summary_grid(
 
     rows = [
         ("Issuer / Symbol", f"{issuer_name} ({symbol})"),
-        ("Issue Structure & Size", f"100% OFS · Net Issue Size: Rs {net_offer['net_cap_cr']} Cr @ Cap / Rs {net_offer['net_floor_cr']} Cr @ Floor (Employee Disc Adj: Rs {net_offer['employee_discount_cr']} Cr)"),
+        ("Issue Structure & Size", f"Net Issue Size: Rs {net_offer['net_cap_cr']} Cr @ Cap / Rs {net_offer['net_floor_cr']} Cr @ Floor (Employee Disc Adj: Rs {net_offer['employee_discount_cr']} Cr)"),
         ("Price Band / Lot / Face Value", f"Rs {_v('FLOOR_PRICE', '665')} – Rs {_v('CAP_PRICE', '700')} | Lot Size: {_v('LOT_SIZE', '21')} shares | Face Value: Rs 2"),
         ("Offer Timetable & Listing", f"Open: {_v('ISSUE_OPEN_DATE')} | Close: {_v('ISSUE_CLOSE_DATE')} | Exchanges: BSE & NSE (Designated: NSE)"),
         ("BRLMs & Registrar", f"BRLMs: {_v('BRLMS')} | Registrar: {_v('REGISTRAR')}"),

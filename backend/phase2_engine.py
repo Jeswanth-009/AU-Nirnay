@@ -34,6 +34,7 @@ from backend.db import (
     record_version_snapshot,
     utc_now_iso,
     version_tuple,
+    assert_version_writable,
 )
 from backend.exception_report import build_exception_report
 from backend.policy_engine import evaluate_policy_rules
@@ -101,9 +102,6 @@ def resolve_catalog_decimal(
                 val = val / Decimal("100")
         cit = f"{rec['detected_type']} p.{rec['printed_page']} (PDF {rec['pdf_page']})"
         return val, rec["period_date"], rec["basis"], cit, True
-
-    if severity == "OPTIONAL_ZERO":
-        return Decimal("0"), "NOT_DISCLOSED", "OPTIONAL", f"NOT_DISCLOSED (0 assumed — {desc})", False
 
     missing_log.append((cat_key, "BLOCKER" if severity == "CRITICAL" else "MEDIUM", desc))
     return None, "MISSING_INPUT", "MISSING_INPUT", f"MISSING_INPUT ({severity}: {desc})", False
@@ -246,6 +244,16 @@ def load_anchor_summary(conn: sqlite3.Connection, deal_id: str, version: str) ->
                 (deal_id,),
             ).fetchall()
         ]
+        rows = [r for r in rows if version_tuple(r["version"]) <= version_tuple(version)]
+        if rows:
+            latest = max((r["version"] for r in rows), key=version_tuple)
+            rows = [r for r in rows if r["version"] == latest]
+    if conn.execute("SELECT 1 FROM version_snapshots WHERE deal_id=? AND version=?", (deal_id, version)).fetchone():
+        from backend.version_snapshots import read_version_snapshot
+        rows = read_version_snapshot(conn, deal_id, version)["records"]["anchor_allocations"]
+        if rows:
+            latest = max((r["version"] for r in rows), key=version_tuple)
+            rows = [r for r in rows if r["version"] == latest]
     by_cat: Dict[str, List[Dict[str, Any]]] = {}
     for r in rows:
         by_cat.setdefault(r["category"], []).append(r)
@@ -294,6 +302,18 @@ def load_peers_rows(conn: sqlite3.Connection, deal_id: str, version: str) -> Lis
                 (deal_id,),
             ).fetchall()
         ]
+        rows = [r for r in rows if version_tuple(r["version"]) <= version_tuple(version)]
+        if rows:
+            latest = max((r["version"] for r in rows), key=version_tuple)
+            rows = [r for r in rows if r["version"] == latest]
+    if conn.execute("SELECT 1 FROM version_snapshots WHERE deal_id=? AND version=?", (deal_id, version)).fetchone():
+        from backend.version_snapshots import read_version_snapshot
+        snapshot = read_version_snapshot(conn, deal_id, version)
+        docs = {d["doc_id"]: d for d in snapshot["documents"]}
+        rows = [dict(r, detected_type=docs.get(r["source_doc_id"], {}).get("detected_type", "UNKNOWN")) for r in snapshot["records"]["listed_peers"]]
+        if rows:
+            latest = max((r["version"] for r in rows), key=version_tuple)
+            rows = [r for r in rows if r["version"] == latest]
     rhp_only = [r for r in rows if r["detected_type"] == "RHP"]
     pool = rhp_only if rhp_only else rows
     dedup: Dict[str, Dict[str, Any]] = {}
@@ -312,6 +332,11 @@ def run_phase2(
     verbose: bool = True,
 ) -> Dict[str, Any]:
     conn = init_all_tables()
+    try:
+        assert_version_writable(conn, deal_id, version)
+    except Exception:
+        conn.close()
+        raise
     deal = ensure_deal(conn, deal_id, version=version)
     effective_as_of = as_of_date or deal["as_of_date"]
     catalog = load_field_catalog()
@@ -421,26 +446,26 @@ def run_phase2(
     peer_dt_s, _, peer_dt_cit, _ = resolve_catalog_text(live, catalog, "PEER_DISCLOSURE_DATE", missing_log)
 
     anchor_sh_cat, _, _, anc_cit, _ = resolve_catalog_decimal(live, catalog, "ANCHOR_TOTAL_SHARES", missing_log)
-    anchor_sh = Decimal(anc_data["total_shares"]) if anc_data["has_rows"] else (anchor_sh_cat or Decimal("0"))
+    anchor_sh = Decimal(anc_data["total_shares"]) if anc_data["has_rows"] else anchor_sh_cat
     mf_sh = anc_data["mf_shares"] if anc_data["has_rows"] else 0
     ins_sh = anc_data["ins_shares"] if anc_data["has_rows"] else 0
-    fpi_sh = anc_data["fpi_shares"] if anc_data["has_rows"] else int(anchor_sh)
+    fpi_sh = anc_data["fpi_shares"] if anc_data["has_rows"] else 0
 
-    debt_26: Optional[Decimal] = (st_debt_26 + lt_debt_26) if (st_debt_26 is not None and lt_debt_26 is not None) else st_debt_26
+    debt_26: Optional[Decimal] = (st_debt_26 + lt_debt_26) if (st_debt_26 is not None and lt_debt_26 is not None) else None
     offer_total_shares: Optional[Decimal] = (
-        (ofs_shares + fresh_shares) if ((ofs_shares or 0) + (fresh_shares or 0) > 0) else None
+        (ofs_shares + fresh_shares) if (ofs_shares is not None and fresh_shares is not None and ofs_shares >= 0 and fresh_shares >= 0 and ofs_shares + fresh_shares > 0) else None
     )
     if offer_total_shares is None:
         missing_log.append(("OFFER_TOTAL_SHARES", "BLOCKER", "Both OFS_SHARES and FRESH_ISSUE_SHARES are 0 or missing"))
 
     ebitda_26: Optional[Decimal] = (
-        ((pbt_26 - (oi_26 or Decimal("0"))) + fin_26 + dep_26)
-        if all(x is not None for x in (pbt_26, fin_26, dep_26))
+        ((pbt_26 - oi_26) + fin_26 + dep_26)
+        if all(x is not None for x in (pbt_26, oi_26, fin_26, dep_26))
         else None
     )
     ebit_26: Optional[Decimal] = (
-        ((pbt_26 - (oi_26 or Decimal("0"))) + fin_26)
-        if all(x is not None for x in (pbt_26, fin_26))
+        ((pbt_26 - oi_26) + fin_26)
+        if all(x is not None for x in (pbt_26, oi_26, fin_26))
         else None
     )
     cash_in = make_strict_input("CASH_AND_EQUIVALENTS", cash_26, period="FY26", basis="CONSOLIDATED")
@@ -461,10 +486,10 @@ def run_phase2(
     wc_cycle = compute_working_capital_cycle(inv_in, rec_in, pay_in, rev_in, cogs_proxy_in)
 
     from backend.au_treasury_engine import load_dynamic_deal_inputs
-    dyn = load_dynamic_deal_inputs(conn, deal_id, deal)
+    dyn = load_dynamic_deal_inputs(conn, deal_id, deal, version=version)
     emp_shares_val = dyn["employee_shares"]
     emp_disc_val = dyn["employee_discount"]
-    emp_disc_cr = (Decimal(emp_shares_val) * emp_disc_val) / Decimal("10000000")
+    emp_disc_cr = (Decimal("0") if emp_shares_val == 0 else (Decimal(emp_shares_val) * emp_disc_val / Decimal("10000000") if emp_shares_val is not None and emp_disc_val is not None else None))
 
     crit_miss = [m[0] for m in missing_log if m[1] == "BLOCKER"]
     warn_miss = [m[0] for m in missing_log if m[1] != "BLOCKER"]
@@ -479,7 +504,7 @@ def run_phase2(
         ("OFS_SHARES", "Total Offer Shares (OFS + Fresh)", offer_total_shares, "OFFER_BASIS", ofs_sh_dt, "SHARES", ofs_sh_cit),
         ("CAP_PRICE", "Upper Price Band / Anchor Price", cap_price, "OFFER_BASIS", cap_p_dt, "INR", cap_p_cit),
         ("FLOOR_PRICE", "Lower Price Band (Floor)", floor_price, "OFFER_BASIS", floor_p_dt, "INR", floor_p_cit),
-        ("EMP_DISC_CR", "Employee Discount Adj (Cr)", emp_disc_cr, "OFFER_BASIS", "2026-10-12", "INR_Cr", f"{emp_shares_val:,} sh @ Rs {emp_disc_val:.0f}"),
+        ("EMP_DISC_CR", "Employee Discount Adj (Cr)", emp_disc_cr, "OFFER_BASIS", "2026-10-12", "INR_Cr", f"{emp_shares_val:,} sh @ Rs {emp_disc_val}" if emp_shares_val is not None and emp_disc_val is not None else ("No employee shares" if emp_shares_val == 0 else "MISSING_INPUT")),
         ("REV_FY26", "Revenue from Operations (FY26)", rev_26, rev_26_b, rev_26_dt, "INR_Cr", rev_26_cit),
         ("REV_FY25", "Revenue from Operations (FY25)", rev_25, rev_25_b, rev_25_dt, "INR_Cr", rev_25_cit),
         ("REV_FY24", "Revenue from Operations (FY24)", rev_24, rev_24_b, rev_24_dt, "INR_Cr", rev_24_cit),
@@ -519,27 +544,27 @@ def run_phase2(
         return f"'01_Inputs'!E{rmap[k]}"
 
     # Python Decimal calculations (M-01..M-21)
-    mcap_cr: Any = (post_shares * cap_price) / Decimal("10000000") if (post_shares and cap_price) else "MISSING_INPUT"
-    ofs_cr: Any = ((offer_total_shares * cap_price) / Decimal("10000000")) - emp_disc_cr if (offer_total_shares and cap_price) else "MISSING_INPUT"
-    rev_yoy: Any = (rev_26 - rev_25) / rev_25 if (rev_26 is not None and rev_25) else "MISSING_INPUT"
-    de_26: Any = debt_26 / eq_26 if (debt_26 is not None and eq_26) else "MISSING_INPUT"
-    ebitda_m: Any = ebitda_26 / rev_26 if (ebitda_26 is not None and rev_26) else "MISSING_INPUT"
-    pat_m_rev: Any = pat_26 / rev_26 if (pat_26 is not None and rev_26) else "MISSING_INPUT"
-    pat_m_inc: Any = pat_26 / tot_inc_26 if (pat_26 is not None and tot_inc_26) else "MISSING_INPUT"
-    icr_26: Any = ebit_26 / fin_26 if (ebit_26 is not None and fin_26) else "MISSING_INPUT"
-    pe_cap: Any = ("NM" if eps_26 <= 0 else cap_price / eps_26) if (cap_price and eps_26 is not None) else "MISSING_INPUT"
-    pe_floor: Any = ("NM" if eps_26 <= 0 else floor_price / eps_26) if (floor_price and eps_26 is not None) else "MISSING_INPUT"
-    pe_q1: Any = ("NM" if eps_q1 <= 0 else cap_price / eps_q1) if (cap_price and eps_q1 is not None) else "MISSING_INPUT"
+    mcap_cr: Any = (post_shares * cap_price) / Decimal("10000000") if post_shares is not None and post_shares > 0 and cap_price is not None and cap_price > 0 else "MISSING_INPUT"
+    ofs_cr: Any = ((offer_total_shares * cap_price) / Decimal("10000000")) - emp_disc_cr if offer_total_shares is not None and offer_total_shares > 0 and cap_price is not None and cap_price > 0 and emp_disc_cr is not None else "MISSING_INPUT"
+    rev_yoy: Any = ("NM" if rev_25 <= 0 else (rev_26 - rev_25) / rev_25) if rev_26 is not None and rev_25 is not None else "MISSING_INPUT"
+    de_26: Any = ("NM" if eq_26 <= 0 else debt_26 / eq_26) if (debt_26 is not None and eq_26 is not None) else "MISSING_INPUT"
+    ebitda_m: Any = ("NM" if rev_26 <= 0 else ebitda_26 / rev_26) if ebitda_26 is not None and rev_26 is not None else "MISSING_INPUT"
+    pat_m_rev: Any = ("NM" if rev_26 <= 0 else pat_26 / rev_26) if pat_26 is not None and rev_26 is not None else "MISSING_INPUT"
+    pat_m_inc: Any = ("NM" if tot_inc_26 <= 0 else pat_26 / tot_inc_26) if pat_26 is not None and tot_inc_26 is not None else "MISSING_INPUT"
+    icr_26: Any = ("NM" if fin_26 <= 0 else ebit_26 / fin_26) if ebit_26 is not None and fin_26 is not None else "MISSING_INPUT"
+    pe_cap: Any = ("NM" if eps_26 <= 0 else cap_price / eps_26) if cap_price is not None and cap_price > 0 and eps_26 is not None else "MISSING_INPUT"
+    pe_floor: Any = ("NM" if eps_26 <= 0 else floor_price / eps_26) if floor_price is not None and floor_price > 0 and eps_26 is not None else "MISSING_INPUT"
+    pe_q1: Any = ("NM" if eps_q1 <= 0 else cap_price / eps_q1) if cap_price is not None and cap_price > 0 and eps_q1 is not None else "MISSING_INPUT"
     nav_26: Optional[Decimal] = (eq_26 * Decimal("10000000")) / post_shares if (eq_26 and post_shares) else None
-    pb_cap: Any = cap_price / nav_26 if (cap_price and nav_26) else "MISSING_INPUT"
+    pb_cap: Any = ("NM" if eq_26 <= 0 or post_shares <= 0 else cap_price / nav_26) if cap_price is not None and cap_price > 0 and eq_26 is not None and post_shares is not None else "MISSING_INPUT"
     ev_ebitda: Any = (
-        (mcap_cr + debt_26 - total_cash_26) / ebitda_26
-        if (isinstance(mcap_cr, Decimal) and debt_26 is not None and total_cash_26 is not None and ebitda_26)
+        ("NM" if ebitda_26 <= 0 else (mcap_cr + debt_26 - total_cash_26) / ebitda_26)
+        if (isinstance(mcap_cr, Decimal) and debt_26 is not None and total_cash_26 is not None and ebitda_26 is not None)
         else "MISSING_INPUT"
     )
-    ex_anchor_ff: Any = (offer_total_shares - anchor_sh) / post_shares if (offer_total_shares is not None and post_shares) else "MISSING_INPUT"
+    ex_anchor_ff: Any = (offer_total_shares - anchor_sh) / post_shares if (offer_total_shares is not None and anchor_sh is not None and post_shares and post_shares > 0) else "MISSING_INPUT"
     bank_1pct_cr: Any = mcap_cr * Decimal("0.01") if isinstance(mcap_cr, Decimal) else "MISSING_INPUT"
-    ob_cover: Any = order_book_26 / rev_26 if (order_book_26 is not None and rev_26) else "MISSING_INPUT"
+    ob_cover: Any = ("NM" if rev_26 <= 0 else order_book_26 / rev_26) if order_book_26 is not None and rev_26 is not None else "MISSING_INPUT"
 
     # P-12: 5 New Standard Ratios (M-17..M-21)
     cap_emp_26: Optional[Decimal] = (eq_26 + debt_26) if (eq_26 is not None and debt_26 is not None and (eq_26 + debt_26) > 0) else None
@@ -551,37 +576,37 @@ def run_phase2(
 
     cap_lbl = f"{cap_price:.0f}" if cap_price else "Cap"
     floor_lbl = f"{floor_price:.0f}" if floor_price else "Floor"
-    offer_tag = "100% OFS; INR 0 to issuer" if (fresh_shares or 0) == 0 else f"OFS {ofs_shares:,.0f} + Fresh {fresh_shares:,.0f}"
+    offer_tag = ("OFFER STRUCTURE MISSING_INPUT" if ofs_shares is None or fresh_shares is None else ("100% OFS; INR 0 to issuer" if fresh_shares == 0 else f"OFS {ofs_shares:,.0f} + Fresh {fresh_shares:,.0f}"))
 
     def _st(val: Any, default_st: str = "OK") -> str:
-        return "MISSING_INPUT" if val == "MISSING_INPUT" else default_st
+        return "MISSING_INPUT" if val == "MISSING_INPUT" else ("NEG_DENOM_NM" if val == "NM" else default_st)
 
     clean_metrics = [
-        ("M-01", f"Post-Issue Market Cap @ {cap_lbl} (Cr)", mcap_cr, safe_xl([c("POST_SHARES"), c("CAP_PRICE")], f"{c('POST_SHARES')}*{c('CAP_PRICE')}/10000000"), "#,##0.00", f"Unrounded ({post_sh_cit})", _st(mcap_cr)),
-        ("M-02", "Issue Size (Cr)", ofs_cr, safe_xl([c("OFS_SHARES"), c("CAP_PRICE")], f"{c('OFS_SHARES')}*{c('CAP_PRICE')}/10000000-{c('EMP_DISC_CR')}"), "#,##0.00", f"{offer_tag} ({ofs_sh_cit})", _st(ofs_cr)),
-        ("M-03", "FY25-26 Consolidated Rev YoY", rev_yoy, safe_xl([c("REV_FY26"), c("REV_FY25")], f"({c('REV_FY26')}-{c('REV_FY25')})/{c('REV_FY25')}"), "0.00%", "Comparable Consolidated YoY", _st(rev_yoy)),
-        ("M-04", "FY26 Debt/Equity (31-Mar, excl lease)", de_26, safe_xl([c("DEBT_FY26"), c("EQUITY_FY26")], f"{c('DEBT_FY26')}/{c('EQUITY_FY26')}"), "0.00\"x\"", f"31-Mar matched ({debt_26_cit})", _st(de_26)),
-        ("M-05", "FY26 EBITDA Margin (on Rev)", ebitda_m, safe_xl([c("EBITDA_FY26"), c("REV_FY26")], f"{c('EBITDA_FY26')}/{c('REV_FY26')}"), "0.00%", "Operating EBITDA / Revenue", _st(ebitda_m)),
-        ("M-06", "FY26 PAT Margin (on Rev)", pat_m_rev, safe_xl([c("PAT_FY26"), c("REV_FY26")], f"{c('PAT_FY26')}/{c('REV_FY26')}"), "0.00%", f"On Revenue from Ops ({pat_26_cit})", _st(pat_m_rev)),
-        ("M-07", "FY26 PAT Margin (on Total Inc.)", pat_m_inc, safe_xl([c("PAT_FY26"), c("TOT_INC_FY26")], f"{c('PAT_FY26')}/{c('TOT_INC_FY26')}"), "0.00%", "Matches RHP KPI convention", _st(pat_m_inc)),
-        ("M-08", "FY26 Interest Coverage (x)", icr_26, safe_xl([c("EBIT_FY26"), c("FIN_COST_FY26")], f"{c('EBIT_FY26')}/{c('FIN_COST_FY26')}"), "0.00\"x\"", "Operating EBIT / Finance Costs", _st(icr_26)),
-        ("M-09", f"Price / FY26 Diluted EPS @ {cap_lbl}", pe_cap, safe_xl([c("CAP_PRICE"), c("EPS_FY26")], f'IF({c("EPS_FY26")}<=0,"NM",{c("CAP_PRICE")}/{c("EPS_FY26")})'), "0.00\"x\"", f"Cap price / EPS ({eps_26_cit})", _st(pe_cap)),
-        ("M-10", f"Price / FY26 Diluted EPS @ {floor_lbl}", pe_floor, safe_xl([c("FLOOR_PRICE"), c("EPS_FY26")], f'IF({c("EPS_FY26")}<=0,"NM",{c("FLOOR_PRICE")}/{c("EPS_FY26")})'), "0.00\"x\"" if isinstance(pe_floor, Decimal) else "@", f"Floor sensitivity ({floor_p_cit})", _st(pe_floor)),
-        ("M-11", "Q1 FY27 Stub P/E (Neg EPS Guard)", pe_q1, safe_xl([c("CAP_PRICE"), c("EPS_Q1")], f'IF({c("EPS_Q1")}<=0,"NM",{c("CAP_PRICE")}/{c("EPS_Q1")})'), "@", f"NEG_DENOM_NM ({eps_q1_cit})", _st(pe_q1, "NEG_DENOM_NM")),
-        ("M-12", f"FY26 P/B @ Cap {cap_lbl} (x)", pb_cap, safe_xl([c("CAP_PRICE"), c("EQUITY_FY26"), c("POST_SHARES")], f"{c('CAP_PRICE')}/({c('EQUITY_FY26')}*10000000/{c('POST_SHARES')})"), "0.00\"x\"", "Cap price / Unrounded NAV", _st(pb_cap)),
-        ("M-13", "EV / FY26 EBITDA (31-Mar basis)", ev_ebitda, safe_xl([c("POST_SHARES"), c("CAP_PRICE"), c("DEBT_FY26"), c("CASH_FY26"), c("EBITDA_FY26")], f"(({c('POST_SHARES')}*{c('CAP_PRICE')}/10000000)+{c('DEBT_FY26')}-{c('CASH_FY26')})/{c('EBITDA_FY26')}"), "0.00\"x\"", "31-Mar matched debt & cash", _st(ev_ebitda)),
-        ("M-14", "Ex-Anchor Offer Free Float", ex_anchor_ff, safe_xl([c("OFS_SHARES"), c("ANCHOR_SHARES"), c("POST_SHARES")], f"({c('OFS_SHARES')}-{c('ANCHOR_SHARES')})/{c('POST_SHARES')}"), "0.00%", f"Excl. {anchor_sh:,.0f} locked anchor shares", _st(ex_anchor_ff)),
-        ("M-15", "Bank 1% Holding Ceiling (Cr)", bank_1pct_cr, safe_xl([c("POST_SHARES"), c("CAP_PRICE")], f"({c('POST_SHARES')}*{c('CAP_PRICE')}/10000000)*0.01"), "#,##0.00", "AU Policy <1% holding ceiling", _st(bank_1pct_cr)),
-        ("M-16", "FY26 Order Book Cover (31-Mar)", ob_cover, safe_xl([c("ORDER_BOOK_26"), c("REV_FY26")], f"{c('ORDER_BOOK_26')}/{c('REV_FY26')}"), "0.00\"x\"" if isinstance(ob_cover, Decimal) else "@", f"Order Book / FY26 Rev ({ob_cit})", _st(ob_cover)),
-        ("M-17", "FY26 ROCE (EBIT / Capital Employed)", roce_26, safe_xl([c("EBIT_FY26"), c("EQUITY_FY26"), c("DEBT_FY26")], f"{c('EBIT_FY26')}/({c('EQUITY_FY26')}+{c('DEBT_FY26')})"), "0.00%", "EBIT / (Closing Equity + Debt)", _st(roce_26)),
-        ("M-18", "FY26 ROE / RoNW (PAT / Closing Equity)", roe_26, safe_xl([c("PAT_FY26"), c("EQUITY_FY26")], f"{c('PAT_FY26')}/{c('EQUITY_FY26')}"), "0.00%", "Restated PAT / Closing Net Worth", _st(roe_26)),
-        ("M-19", "FY26 Net Working Capital Days", wc_days_26, safe_xl([c("NWC_FY26"), c("REV_FY26")], f"({c('NWC_FY26')}/{c('REV_FY26')})*365"), "#,##0.0\" d\"", "((Inv + Rec - Pay) / Rev) x 365", _st(wc_days_26)),
-        ("M-20", "FY26 Gross Margin (Materials & Inventory Proxy)", gross_m_26, safe_xl([c("REV_FY26"), c("COGS_FY26")], f"({c('REV_FY26')}-{c('COGS_FY26')})/{c('REV_FY26')}"), "0.00%", "COGS approximated via Cost of Materials Consumed + Changes in Inventory (proxy)", _st(gross_m_26)),
+        ("M-01", f"Post-Issue Market Cap @ {cap_lbl} (Cr)", mcap_cr, safe_xl([c("POST_SHARES"), c("CAP_PRICE")], f'IF(OR({c("POST_SHARES")}<=0,{c("CAP_PRICE")}<=0),"MISSING_INPUT",{c("POST_SHARES")}*{c("CAP_PRICE")}/10000000)'), "#,##0.00", f"Unrounded ({post_sh_cit})", _st(mcap_cr)),
+        ("M-02", "Issue Size (Cr)", ofs_cr, safe_xl([c("OFS_SHARES"), c("CAP_PRICE"), c("EMP_DISC_CR")], f'IF(OR({c("OFS_SHARES")}<=0,{c("CAP_PRICE")}<=0),"MISSING_INPUT",{c("OFS_SHARES")}*{c("CAP_PRICE")}/10000000-{c("EMP_DISC_CR")})'), "#,##0.00", f"{offer_tag} ({ofs_sh_cit})", _st(ofs_cr)),
+        ("M-03", "FY25-26 Consolidated Rev YoY", rev_yoy, safe_xl([c("REV_FY26"), c("REV_FY25")], f'IF({c("REV_FY25")}<=0,"NM",({c("REV_FY26")}-{c("REV_FY25")})/{c("REV_FY25")})'), "0.00%", "Comparable Consolidated YoY", _st(rev_yoy)),
+        ("M-04", "FY26 Debt/Equity (31-Mar, excl lease)", de_26, safe_xl([c("DEBT_FY26"), c("EQUITY_FY26")], f'IF({c("EQUITY_FY26")}<=0,"NM",{c("DEBT_FY26")}/{c("EQUITY_FY26")})'), "0.00\"x\"", f"31-Mar matched ({debt_26_cit})", "NEG_DENOM_NM" if de_26 == "NM" else _st(de_26)),
+        ("M-05", "FY26 EBITDA Margin (on Rev)", ebitda_m, safe_xl([c("EBITDA_FY26"), c("REV_FY26")], f'IF({c("REV_FY26")}<=0,"NM",{c("EBITDA_FY26")}/{c("REV_FY26")})'), "0.00%", "Operating EBITDA / Revenue", _st(ebitda_m)),
+        ("M-06", "FY26 PAT Margin (on Rev)", pat_m_rev, safe_xl([c("PAT_FY26"), c("REV_FY26")], f'IF({c("REV_FY26")}<=0,"NM",{c("PAT_FY26")}/{c("REV_FY26")})'), "0.00%", f"On Revenue from Ops ({pat_26_cit})", _st(pat_m_rev)),
+        ("M-07", "FY26 PAT Margin (on Total Inc.)", pat_m_inc, safe_xl([c("PAT_FY26"), c("TOT_INC_FY26")], f'IF({c("TOT_INC_FY26")}<=0,"NM",{c("PAT_FY26")}/{c("TOT_INC_FY26")})'), "0.00%", "Matches RHP KPI convention", _st(pat_m_inc)),
+        ("M-08", "FY26 Interest Coverage (x)", icr_26, safe_xl([c("EBIT_FY26"), c("FIN_COST_FY26")], f'IF({c("FIN_COST_FY26")}<=0,"NM",{c("EBIT_FY26")}/{c("FIN_COST_FY26")})'), "0.00\"x\"", "Operating EBIT / Finance Costs", _st(icr_26)),
+        ("M-09", f"Price / FY26 Diluted EPS @ {cap_lbl}", pe_cap, safe_xl([c("CAP_PRICE"), c("EPS_FY26")], f'IF({c("CAP_PRICE")}<=0,"MISSING_INPUT",IF({c("EPS_FY26")}<=0,"NM",{c("CAP_PRICE")}/{c("EPS_FY26")}))'), "0.00\"x\"", f"Cap price / EPS ({eps_26_cit})", _st(pe_cap)),
+        ("M-10", f"Price / FY26 Diluted EPS @ {floor_lbl}", pe_floor, safe_xl([c("FLOOR_PRICE"), c("EPS_FY26")], f'IF({c("FLOOR_PRICE")}<=0,"MISSING_INPUT",IF({c("EPS_FY26")}<=0,"NM",{c("FLOOR_PRICE")}/{c("EPS_FY26")}))'), "0.00\"x\"" if isinstance(pe_floor, Decimal) else "@", f"Floor sensitivity ({floor_p_cit})", _st(pe_floor)),
+        ("M-11", "Q1 FY27 Stub P/E (Neg EPS Guard)", pe_q1, safe_xl([c("CAP_PRICE"), c("EPS_Q1")], f'IF({c("CAP_PRICE")}<=0,"MISSING_INPUT",IF({c("EPS_Q1")}<=0,"NM",{c("CAP_PRICE")}/{c("EPS_Q1")}))'), "@", f"Stub-period EPS; negative denominator guarded ({eps_q1_cit})", _st(pe_q1)),
+        ("M-12", f"FY26 P/B @ Cap {cap_lbl} (x)", pb_cap, safe_xl([c("CAP_PRICE"), c("EQUITY_FY26"), c("POST_SHARES")], f'IF({c("CAP_PRICE")}<=0,"MISSING_INPUT",IF(OR({c("EQUITY_FY26")}<=0,{c("POST_SHARES")}<=0),"NM",{c("CAP_PRICE")}/({c("EQUITY_FY26")}*10000000/{c("POST_SHARES")})))'), "0.00\"x\"", "Cap price / Unrounded NAV", _st(pb_cap)),
+        ("M-13", "EV / FY26 EBITDA (31-Mar basis)", ev_ebitda, safe_xl([c("POST_SHARES"), c("CAP_PRICE"), c("DEBT_FY26"), c("CASH_FY26"), c("EBITDA_FY26")], f'IF(OR({c("POST_SHARES")}<=0,{c("CAP_PRICE")}<=0),"MISSING_INPUT",IF({c("EBITDA_FY26")}<=0,"NM",(({c("POST_SHARES")}*{c("CAP_PRICE")}/10000000)+{c("DEBT_FY26")}-{c("CASH_FY26")})/{c("EBITDA_FY26")}))'), "0.00\"x\"", "31-Mar matched debt & cash", "NEG_DENOM_NM" if ev_ebitda == "NM" else _st(ev_ebitda)),
+        ("M-14", "Ex-Anchor Offer Free Float", ex_anchor_ff, safe_xl([c("OFS_SHARES"), c("ANCHOR_SHARES"), c("POST_SHARES")], f'IF({c("POST_SHARES")}<=0,"MISSING_INPUT",({c("OFS_SHARES")}-{c("ANCHOR_SHARES")})/{c("POST_SHARES")})'), "0.00%", f"Excl. {anchor_sh:,.0f} locked anchor shares" if anchor_sh is not None else "Anchor shares unavailable", _st(ex_anchor_ff)),
+        ("M-15", "Bank 1% Holding Ceiling (Cr)", bank_1pct_cr, safe_xl([c("POST_SHARES"), c("CAP_PRICE")], f'IF(OR({c("POST_SHARES")}<=0,{c("CAP_PRICE")}<=0),"MISSING_INPUT",({c("POST_SHARES")}*{c("CAP_PRICE")}/10000000)*0.01)'), "#,##0.00", "AU Policy <1% holding ceiling", _st(bank_1pct_cr)),
+        ("M-16", "FY26 Order Book Cover (31-Mar)", ob_cover, safe_xl([c("ORDER_BOOK_26"), c("REV_FY26")], f'IF({c("REV_FY26")}<=0,"NM",{c("ORDER_BOOK_26")}/{c("REV_FY26")})'), "0.00\"x\"" if isinstance(ob_cover, Decimal) else "@", f"Order Book / FY26 Rev ({ob_cit})", _st(ob_cover)),
+        ("M-17", "FY26 ROCE (EBIT / Capital Employed)", roce_26, safe_xl([c("EBIT_FY26"), c("EQUITY_FY26"), c("DEBT_FY26")], f'IF({c("EQUITY_FY26")}+{c("DEBT_FY26")}<=0,"MISSING_INPUT",{c("EBIT_FY26")}/({c("EQUITY_FY26")}+{c("DEBT_FY26")}))'), "0.00%", "EBIT / (Closing Equity + Debt)", _st(roce_26)),
+        ("M-18", "FY26 ROE / RoNW (PAT / Closing Equity)", roe_26, safe_xl([c("PAT_FY26"), c("EQUITY_FY26")], f'IF({c("EQUITY_FY26")}<=0,"MISSING_INPUT",{c("PAT_FY26")}/{c("EQUITY_FY26")})'), "0.00%", "Restated PAT / Closing Net Worth", _st(roe_26)),
+        ("M-19", "FY26 Net Working Capital Days", wc_days_26, safe_xl([c("NWC_FY26"), c("REV_FY26")], f'IF({c("REV_FY26")}<=0,"MISSING_INPUT",({c("NWC_FY26")}/{c("REV_FY26")})*365)'), "#,##0.0\" d\"", "((Inv + Rec - Pay) / Rev) x 365", _st(wc_days_26)),
+        ("M-20", "FY26 Gross Margin (Materials & Inventory Proxy)", gross_m_26, safe_xl([c("REV_FY26"), c("COGS_FY26")], f'IF({c("REV_FY26")}<=0,"MISSING_INPUT",({c("REV_FY26")}-{c("COGS_FY26")})/{c("REV_FY26")})'), "0.00%", "COGS approximated via Cost of Materials Consumed + Changes in Inventory (proxy)", _st(gross_m_26)),
         ("M-21", "FY26 Cash Conversion (OCF / PAT)", ocf_pat_26, safe_xl([c("OCF_FY26"), c("PAT_FY26")], f'IF({c("PAT_FY26")}<=0,"NM",{c("OCF_FY26")}/{c("PAT_FY26")})'), "0.00\"x\"" if isinstance(ocf_pat_26, Decimal) else "@", f"Operating Cash Flow / PAT ({ocf_26_cit})", _st(ocf_pat_26)),
-        ("M-22", "FY26 Inventory Days (DIO — COGS Proxy)", wc_cycle["DIO"]["value"] if wc_cycle["DIO"]["value"] is not None else "MISSING_INPUT", safe_xl([c("INV_FY26"), c("COGS_FY26")], f"({c('INV_FY26')}/{c('COGS_FY26')})*365"), "#,##0.0\" d\"", f"{wc_cycle['DIO']['formula']} | COGS approximated via Cost of Materials Consumed + Changes in Inventory", wc_cycle["DIO"]["guard_status"]),
-        ("M-23", "FY26 Receivable Days (DSO)", wc_cycle["DSO"]["value"] if wc_cycle["DSO"]["value"] is not None else "MISSING_INPUT", safe_xl([c("TR_FY26"), c("REV_FY26")], f"({c('TR_FY26')}/{c('REV_FY26')})*365"), "#,##0.0\" d\"", wc_cycle["DSO"]["formula"], wc_cycle["DSO"]["guard_status"]),
-        ("M-24", "FY26 Payable Days (DPO — COGS Proxy)", wc_cycle["DPO"]["value"] if wc_cycle["DPO"]["value"] is not None else "MISSING_INPUT", safe_xl([c("TP_FY26"), c("COGS_FY26")], f"({c('TP_FY26')}/{c('COGS_FY26')})*365"), "#,##0.0\" d\"", f"{wc_cycle['DPO']['formula']} | COGS approximated via Cost of Materials Consumed + Changes in Inventory", wc_cycle["DPO"]["guard_status"]),
-        ("M-25", "FY26 Cash Conversion Cycle (CCC)", wc_cycle["CCC"]["value"] if wc_cycle["CCC"]["value"] is not None else "MISSING_INPUT", safe_xl([c("INV_FY26"), c("TR_FY26"), c("TP_FY26"), c("COGS_FY26"), c("REV_FY26")], f"(({c('INV_FY26')}/{c('COGS_FY26')})*365)+(({c('TR_FY26')}/{c('REV_FY26')})*365)-(({c('TP_FY26')}/{c('COGS_FY26')})*365)"), "#,##0.0\" d\"", f"{wc_cycle['CCC']['formula']} | COGS approximated via Cost of Materials Consumed + Changes in Inventory", wc_cycle["CCC"]["guard_status"]),
+        ("M-22", "FY26 Inventory Days (DIO — COGS Proxy)", wc_cycle["DIO"]["value"] if wc_cycle["DIO"]["value"] is not None else "MISSING_INPUT", safe_xl([c("INV_FY26"), c("COGS_FY26")], f'IF({c("COGS_FY26")}<=0,"MISSING_INPUT",({c("INV_FY26")}/{c("COGS_FY26")})*365)'), "#,##0.0\" d\"", f"{wc_cycle['DIO']['formula']} | COGS approximated via Cost of Materials Consumed + Changes in Inventory", wc_cycle["DIO"]["guard_status"]),
+        ("M-23", "FY26 Receivable Days (DSO)", wc_cycle["DSO"]["value"] if wc_cycle["DSO"]["value"] is not None else "MISSING_INPUT", safe_xl([c("TR_FY26"), c("REV_FY26")], f'IF({c("REV_FY26")}<=0,"MISSING_INPUT",({c("TR_FY26")}/{c("REV_FY26")})*365)'), "#,##0.0\" d\"", wc_cycle["DSO"]["formula"], wc_cycle["DSO"]["guard_status"]),
+        ("M-24", "FY26 Payable Days (DPO — COGS Proxy)", wc_cycle["DPO"]["value"] if wc_cycle["DPO"]["value"] is not None else "MISSING_INPUT", safe_xl([c("TP_FY26"), c("COGS_FY26")], f'IF({c("COGS_FY26")}<=0,"MISSING_INPUT",({c("TP_FY26")}/{c("COGS_FY26")})*365)'), "#,##0.0\" d\"", f"{wc_cycle['DPO']['formula']} | COGS approximated via Cost of Materials Consumed + Changes in Inventory", wc_cycle["DPO"]["guard_status"]),
+        ("M-25", "FY26 Cash Conversion Cycle (CCC)", wc_cycle["CCC"]["value"] if wc_cycle["CCC"]["value"] is not None else "MISSING_INPUT", safe_xl([c("INV_FY26"), c("TR_FY26"), c("TP_FY26"), c("COGS_FY26"), c("REV_FY26")], f'IF(OR({c("COGS_FY26")}<=0,{c("REV_FY26")}<=0),"MISSING_INPUT",(({c("INV_FY26")}/{c("COGS_FY26")})*365)+(({c("TR_FY26")}/{c("REV_FY26")})*365)-(({c("TP_FY26")}/{c("COGS_FY26")})*365))'), "#,##0.0\" d\"", f"{wc_cycle['CCC']['formula']} | COGS approximated via Cost of Materials Consumed + Changes in Inventory", wc_cycle["CCC"]["guard_status"]),
     ]
 
     gt1_exp: Any = "MISSING_INPUT" if (debt_q1 is None or eq_26 is None) else ("PERIOD_MISMATCH_BLOCKED" if debt_q1_dt != eq_26_dt else debt_q1 / eq_26)
@@ -604,6 +629,7 @@ def run_phase2(
     pol_res = evaluate_policy_rules(
         conn=conn,
         deal_id=deal_id,
+        version=version,
         policy_yaml_path=POLICY_YAML,
         live_fields=live,
         deal_state=deal,
@@ -627,6 +653,8 @@ def run_phase2(
     )
     compliance_rows = pol_res["rows"]
     overall_policy = pol_res["overall_policy"]
+    from backend.version_snapshots import policy_evaluation_digest
+    evaluation_digest = policy_evaluation_digest(conn, deal_id, version)
 
     # P-09 & P-10: Live Exceptions & Stale Watermark
     exceptions_live, has_stale_snapshot = build_live_exceptions(
@@ -645,7 +673,7 @@ def run_phase2(
             "effective_as_of": effective_as_of,
             "policy_verified": pol_res["policy_verified"],
             "cme_loaded": pol_res["cme_loaded"],
-            "has_anchor_book": anc_data["has_rows"] or (anchor_sh > 0),
+            "has_anchor_book": anc_data["has_rows"] or (anchor_sh is not None and anchor_sh > 0),
             "missing_log": missing_log,
         },
     )
@@ -733,11 +761,19 @@ def run_phase2(
     ws4.append([f"Domestic Life Insurers ({anc_data['ins_count']} schemes)", ins_sh, safe_xl([cap_cell], f"B3*{cap_cell}/10000000"), '=IF($B$5>0,B3/$B$5,0)', '=IF($B$5=0,"NO_ANCHOR",IF(D3>=0.0667,"PASS (>= 6.67%)","FAIL (< 6.67%)"))'])
     ws4.append(["Global FPIs & Other Institutions", fpi_sh, safe_xl([cap_cell], f"B4*{cap_cell}/10000000"), '=IF($B$5>0,B4/$B$5,0)', "N/A"])
     ws4.append([f"Total Anchor Allotment ({anc_data['all_count']} rows)", "=SUM(B2:B4)", "=SUM(C2:C4)", "=SUM(D2:D4)", f'=IF(B5={c("ANCHOR_SHARES")},"TIE-OUT PASS (Delta=0)","TIE-OUT FAIL")'])
+    if not anc_data["has_rows"]:
+        for row in (2, 3, 4):
+            for col in (2, 3, 4, 5):
+                ws4.cell(row, col, "MISSING_INPUT")
+        ws4["B5"] = f'=IF(ISNUMBER({c("ANCHOR_SHARES")}),{c("ANCHOR_SHARES")},"MISSING_INPUT")'
+        ws4["C5"] = safe_xl(["B5", cap_cell], f"B5*{cap_cell}/10000000")
+        ws4["D5"] = "MISSING_INPUT"
+        ws4["E5"] = "MANUAL REVIEW"
     for r_i in range(2, 6):
         ws4.cell(r_i, 2).number_format = "#,##0"
         ws4.cell(r_i, 3).number_format = "#,##0.00"
         ws4.cell(r_i, 4).number_format = "0.00%"
-    expected_parity.append(("04_Anchor", "B5", Decimal(mf_sh + ins_sh + fpi_sh), "ANC-01"))
+    expected_parity.append(("04_Anchor", "B5", Decimal(mf_sh + ins_sh + fpi_sh) if anc_data["has_rows"] else (anchor_sh if anchor_sh is not None else "MISSING_INPUT"), "ANC-01"))
 
     if anc_data["top10"]:
         ws4.append([])
@@ -794,8 +830,8 @@ def run_phase2(
     else:
         ws7.append(["TIE-OUT CHECK", "FY26 Cash Flow (OCF + ICF + FCF - Net Cash Chg)", "Fields incomplete", "MANUAL REVIEW"])
 
-    anc_delta = Decimal(mf_sh + ins_sh + fpi_sh) - anchor_sh
-    ws7.append(["TIE-OUT CHECK", f"BSE Anchor Book ({anc_data['all_count']} investor rows)", f"Delta = {anc_delta} shares", "PASS" if anc_delta == 0 else "FAIL"])
+    anc_delta = Decimal(mf_sh + ins_sh + fpi_sh) - anchor_sh if anc_data["has_rows"] and anchor_sh is not None else None
+    ws7.append(["TIE-OUT CHECK", f"BSE Anchor Book ({anc_data['all_count']} investor rows)", f"Delta = {anc_delta} shares" if anc_delta is not None else "Anchor book unavailable", ("PASS" if anc_delta == 0 else "FAIL") if anc_delta is not None else "MANUAL REVIEW"])
     if stale_banner_active:
         ws7.append(["FRESHNESS WATERMARK", "STALE_SNAPSHOT (>24h TTL)", stale_banner_text, "WATERMARKED"])
 
@@ -823,8 +859,8 @@ def run_phase2(
         cap_price=cap_price if isinstance(cap_price, Decimal) else Decimal("0"),
         floor_price=floor_price if isinstance(floor_price, Decimal) else Decimal("0"),
         employee_shares=emp_shares_val,
-        employee_discount=emp_disc_val,
-    )
+        employee_discount=emp_disc_val if emp_disc_val is not None else Decimal("0"),
+    ) if all(v is not None for v in (ofs_shares, fresh_shares, cap_price, floor_price, emp_shares_val, emp_disc_cr)) and ofs_shares >= 0 and fresh_shares >= 0 and ofs_shares + fresh_shares > 0 and cap_price > 0 and floor_price > 0 and emp_shares_val >= 0 and emp_disc_cr >= 0 else {key: "MISSING_INPUT" for key in ("gross_cap_cr", "net_cap_cr", "gross_floor_cr", "net_floor_cr", "employee_discount_cr")}
     _prop_bid = Decimal(str(deal["proposed_bid_cr"])) if deal.get("proposed_bid_cr") not in (None, "", "MISSING_INPUT") else None
     _exp_ov = Decimal(str(deal["expected_qib_oversub_x"])) if deal.get("expected_qib_oversub_x") not in (None, "", "MISSING_INPUT") else None
     _treas = compute_treasury_working(
@@ -845,7 +881,7 @@ def run_phase2(
             "deal_id": deal_id,
             "mcap_cap_cr": str(mcap_cr) if isinstance(mcap_cr, Decimal) else None,
             "free_float_pct": f"{ex_anchor_ff * Decimal('100'):.2f}" if isinstance(ex_anchor_ff, Decimal) else None,
-            "profitable_years": 3,
+            "profitable_years": None,
             "credit_rating": rating_s or dyn["credit_rating"] or "",
             "track_record_years": dyn["track_record_years"],
             "has_material_litigation": dyn["has_material_litigation"],
@@ -942,10 +978,11 @@ def run_phase2(
             ),
         )
 
-    conn.execute(
-        "UPDATE deal_state SET overall_policy_status=?, updated_at=? WHERE deal_id=?",
-        (overall_policy, utc_now_iso(), deal_id),
-    )
+    if deal.get("current_version") == version:
+        conn.execute(
+            "UPDATE deal_state SET overall_policy_status=?, updated_at=? WHERE deal_id=?",
+            (overall_policy, utc_now_iso(), deal_id),
+        )
     conn.commit()
 
     ev_hash = append_audit(conn, deal_id, version, actor_id, "COMPILE_EXCEL", xlsx_out.name, f"{passed}/{total} PARITY", f"Compiled 8-tab workbook; Missing={len(missing_log)}; Policy={overall_policy}")
@@ -965,6 +1002,8 @@ def run_phase2(
             "exception_csv": Path(exc_report["csv_path"]).name,
         },
     )
+    from backend.version_snapshots import bind_artifact_evaluation
+    bind_artifact_evaluation(conn, deal_id, version, {"excel": xlsx_out, "exceptions": Path(exc_report["xlsx_path"]), "exceptions_csv": Path(exc_report["csv_path"])}, expected_digest=evaluation_digest)
     conn.close()
 
     return {

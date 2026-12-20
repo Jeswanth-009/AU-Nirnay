@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
 import uuid
@@ -29,6 +30,7 @@ from backend.db import (
     ROOT,
     UPLOAD_DIR,
     append_audit,
+    assert_version_writable,
     ensure_deal,
     get_conn,
     init_all_tables,
@@ -84,6 +86,14 @@ from backend.security import (
 
 APP_MODE = os.getenv("APP_MODE", "LOCAL").upper()
 READONLY_ROLES = {"AUDITOR_READONLY", "AUDITOR", "GUEST"}
+
+
+def _require_writable_version(conn: Any, deal_id: str, version: str) -> None:
+    try:
+        assert_version_writable(conn, deal_id, version)
+    except ValueError as exc:
+        conn.close()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 init_auth_tables()
 
@@ -325,6 +335,8 @@ def list_deals(user: AuthUser = Depends(get_current_user)) -> Dict[str, Any]:
     for r in rows:
         r["doc_count"] = conn.execute("SELECT COUNT(*) FROM documents WHERE deal_id=?", (r["deal_id"],)).fetchone()[0]
     conn.close()
+    if user.role == "AUDITOR_READONLY":
+        rows = [{k: r.get(k) for k in ("deal_id", "issuer_name", "profile", "current_version", "approval_status", "updated_at", "doc_count")} for r in rows]
     return {"deals": rows}
 
 
@@ -367,6 +379,7 @@ def update_deal_profile(
     if not st:
         conn.close()
         raise HTTPException(status_code=404, detail="Deal not found")
+    _require_writable_version(conn, deal_id, st["current_version"])
     conn.execute("UPDATE deal_state SET profile=?, updated_at=? WHERE deal_id=?", (prof, utc_now_iso(), deal_id))
     conn.commit()
     append_audit(conn, deal_id, st["current_version"], user.actor_id, "SET_PROFILE", deal_id, prof, f"Switched IPO profile to {prof}")
@@ -390,6 +403,7 @@ def update_bank_mode(
     if not st:
         conn.close()
         raise HTTPException(status_code=404, detail="Deal not found")
+    _require_writable_version(conn, deal_id, st["current_version"])
     conn.execute("UPDATE deal_state SET bank_mode=?, updated_at=? WHERE deal_id=?", (mode, utc_now_iso(), deal_id))
     conn.commit()
     append_audit(
@@ -410,7 +424,7 @@ def update_bank_mode(
 def ask_rhp_copilot(
     deal_id: str,
     req: CopilotAskReq,
-    user: AuthUser = Depends(get_current_user),
+    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
 ) -> Dict[str, Any]:
     assert_deal_access(user, deal_id)
     exclude_restricted = (user.role in READONLY_ROLES) or (APP_MODE == "SANDBOX")
@@ -447,6 +461,7 @@ def run_deal_pipeline(
         conn.close()
         raise HTTPException(status_code=404, detail="Deal not found")
     ver = st["current_version"]
+    _require_writable_version(conn, deal_id, ver)
     docs = [dict(r) for r in conn.execute("SELECT * FROM documents WHERE deal_id=? ORDER BY doc_id", (deal_id,))]
     if not docs:
         conn.close()
@@ -502,7 +517,7 @@ def run_deal_pipeline(
 @app.get("/api/v1/deals/{deal_id}/summary")
 def get_deal_summary(
     deal_id: str,
-    user: AuthUser = Depends(get_current_user),
+    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
 ) -> Dict[str, Any]:
     assert_deal_access(user, deal_id)
     role = user.role
@@ -739,7 +754,7 @@ def get_deal_summary(
     from backend.au_treasury_engine import compute_treasury_working, evaluate_au_policy_suite, load_dynamic_deal_inputs
 
     chain = verify_audit_chain(conn)
-    dyn = load_dynamic_deal_inputs(conn, deal_id, state)
+    dyn = load_dynamic_deal_inputs(conn, deal_id, state, version=ver)
     conn.close()
     _cap_raw = sensitivity_inputs.get("cap_price") or dyn.get("cap_price")
     _post_raw = sensitivity_inputs.get("post_shares") or dyn.get("post_issue_shares")
@@ -798,7 +813,7 @@ def get_deal_summary(
             "free_float_pct": _pub_ff_str,
             "post_issue_public_float_pct": _pub_ff_str,
             "ex_anchor_float_pct": _ff_str,
-            "profitable_years": 3,
+            "profitable_years": (sum(1 for value in (_field_raw("RESTATED_PAT", "FY24"), _field_raw("RESTATED_PAT", "FY25"), _field_raw("RESTATED_PAT", "FY26")) if value > 0) if all(_field_raw("RESTATED_PAT", period) is not None for period in ("FY24", "FY25", "FY26")) else None),
             "accounting_basis_note": _basis_note,
             "credit_rating": _cr_str,
             "track_record_years": dyn["track_record_years"],
@@ -809,6 +824,7 @@ def get_deal_summary(
             "bid_route": str(state.get("bid_route") or "QIB_NON_ANCHOR"),
             "stop_loss_waiver": bool(state.get("stop_loss_waiver")),
             "post_issue_shares": str(_post_sh) if _post_sh is not None else None,
+            "existing_bank_shares": _field_raw("EXISTING_BANK_SHARES", "AS_OF_OFFER"),
         },
         treasury=au_treasury,
         is_auditor_readonly=is_readonly,
@@ -909,23 +925,28 @@ def get_crop_image(
     media_token: Optional[str] = Query(None),
     token: Optional[str] = Query(None),
 ) -> FileResponse:
+    if not authorization and not media_token and not token:
+        raise HTTPException(status_code=401, detail="Authentication required to access crops.")
     safe_name = Path(filename).name
     target = (CROPS_DIR / safe_name).resolve()
     if not target.is_relative_to(CROPS_DIR.resolve()):
         raise HTTPException(status_code=400, detail="Path traversal blocked.")
 
     conn = get_conn()
-    row = conn.execute(
+    rows = conn.execute(
         """
-        SELECT o.deal_id, d.confidentiality
+        SELECT o.deal_id, d.confidentiality, d.license_flag, o.crop_png_path
         FROM ocr_review_items o
         LEFT JOIN documents d ON o.deal_id = d.deal_id AND o.source_file = d.file_name
         WHERE o.crop_png_path LIKE ?
-        LIMIT 1
         """,
         (f"%{safe_name}",),
-    ).fetchone()
+    ).fetchall()
     conn.close()
+    rows = [r for r in rows if Path(str(r["crop_png_path"]).replace("\\", "/")).name == safe_name]
+    if len(rows) != 1 or not rows[0]["confidentiality"]:
+        raise HTTPException(status_code=404, detail="Crop has no authorised source document.")
+    row = rows[0]
     user = get_current_user_for_media(
         authorization=authorization,
         media_token=media_token,
@@ -937,6 +958,8 @@ def get_crop_image(
     if row:
         assert_deal_access(user, row["deal_id"])
         assert_confidentiality_access(user, row["confidentiality"] or "PUBLIC")
+        if user.role in READONLY_ROLES and _is_restricted_doc(dict(row)):
+            raise HTTPException(status_code=403, detail="Restricted source crop is unavailable.")
 
     if not target.exists():
         raise HTTPException(status_code=404, detail="Crop PNG not found")
@@ -957,6 +980,11 @@ async def ingest_document(
     user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
 ) -> Dict[str, Any]:
     assert_deal_access(user, deal_id)
+    conn = get_conn()
+    state = conn.execute("SELECT current_version FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
+    if state:
+        _require_writable_version(conn, deal_id, state["current_version"])
+    conn.close()
     if APP_MODE == "SANDBOX" and confidentiality.upper() == "RESTRICTED":
         raise HTTPException(status_code=403, detail="RESTRICTED uploads blocked in Public Sandbox.")
 
@@ -999,6 +1027,7 @@ def simulate_bid(
     if not st:
         conn.close()
         raise HTTPException(status_code=404, detail="Deal not found")
+    _require_writable_version(conn, deal_id, st["current_version"])
     route = req.bid_route.upper()
     if route not in ("QIB_NON_ANCHOR", "ANCHOR"):
         conn.close()
@@ -1048,12 +1077,17 @@ def verify_ocr_item(
     req: OcrVerifyReq,
     user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
 ) -> Dict[str, Any]:
+    if req.action.upper() not in ("CONFIRM", "REJECT", "REJECT_REENTER"):
+        raise HTTPException(status_code=400, detail="Unsupported OCR review action.")
+    if not req.confirmed_value.strip() or not req.clause_anchor.strip() or not req.reason.strip():
+        raise HTTPException(status_code=400, detail="A reviewed value, clause reference and reason are required.")
     conn = get_conn()
     row = conn.execute("SELECT * FROM ocr_review_items WHERE item_id=?", (item_id,)).fetchone()
     if not row:
         conn.close()
         raise HTTPException(status_code=404, detail="OCR item not found")
     assert_deal_access(user, row["deal_id"])
+    _require_writable_version(conn, row["deal_id"], row["version"])
 
     new_status = "HUMAN_VERIFIED" if req.action.upper() == "CONFIRM" else "REJECTED_REENTERED"
     now_ts = utc_now_iso()
@@ -1122,6 +1156,7 @@ def resolve_exception(
         conn.close()
         raise HTTPException(status_code=404, detail="Exception not found")
     assert_deal_access(user, row["deal_id"])
+    _require_writable_version(conn, row["deal_id"], row["version"])
 
     now_ts = utc_now_iso()
     conn.execute(
@@ -1204,6 +1239,7 @@ def review_ic_section(
     if not row:
         conn.close()
         raise HTTPException(status_code=404, detail="IC Note section not found")
+    _require_writable_version(conn, deal_id, row["version"])
     if int(row["section_number"]) == 10:
         conn.close()
         raise HTTPException(status_code=400, detail="Section 10 (Human Decision Fields) must remain BLANK_FOR_HUMAN and is locked at final IC sign-off.")
@@ -1225,7 +1261,7 @@ def preview_field_impact(
     deal_id: str,
     field_name: str,
     period: Optional[str] = None,
-    user: AuthUser = Depends(get_current_user),
+    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
 ) -> Dict[str, Any]:
     assert_deal_access(user, deal_id)
     from backend.evidence_graph import compute_blast_radius
@@ -1341,8 +1377,15 @@ def add_field_override(
 
 
 def compute_version_diff(conn, deal_id: str, from_ver: str, to_ver: str) -> Dict[str, Any]:
-    m_old = {r["metric_code"]: dict(r) for r in conn.execute("SELECT * FROM calculated_metrics WHERE deal_id=? AND version=?", (deal_id, from_ver))}
-    m_new = {r["metric_code"]: dict(r) for r in conn.execute("SELECT * FROM calculated_metrics WHERE deal_id=? AND version=?", (deal_id, to_ver))}
+    def version_rows(table: str, version: str) -> List[Dict[str, Any]]:
+        if conn.execute("SELECT 1 FROM version_snapshots WHERE deal_id=? AND version=?", (deal_id, version)).fetchone():
+            from backend.version_snapshots import read_version_snapshot
+            rows = read_version_snapshot(conn, deal_id, version)["records"][table]
+            return [r for r in rows if r["version"] == version]
+        return [dict(r) for r in conn.execute(f"SELECT * FROM {table} WHERE deal_id=? AND version=?", (deal_id, version))]
+
+    m_old = {r["metric_code"]: r for r in version_rows("calculated_metrics", from_ver)}
+    m_new = {r["metric_code"]: r for r in version_rows("calculated_metrics", to_ver)}
     metrics_changed = []
     for code in sorted(set(m_old) | set(m_new)):
         a, b = m_old.get(code), m_new.get(code)
@@ -1356,8 +1399,8 @@ def compute_version_diff(conn, deal_id: str, from_ver: str, to_ver: str) -> Dict
                 "status_after": b["exception_status"] if b else None,
             })
 
-    c_old = {r["rule_id"]: dict(r) for r in conn.execute("SELECT * FROM compliance_tests WHERE deal_id=? AND version=?", (deal_id, from_ver))}
-    c_new = {r["rule_id"]: dict(r) for r in conn.execute("SELECT * FROM compliance_tests WHERE deal_id=? AND version=?", (deal_id, to_ver))}
+    c_old = {r["rule_id"]: r for r in version_rows("compliance_tests", from_ver)}
+    c_new = {r["rule_id"]: r for r in version_rows("compliance_tests", to_ver)}
     compliance_changed = []
     for rid in sorted(set(c_old) | set(c_new)):
         a, b = c_old.get(rid), c_new.get(rid)
@@ -1371,8 +1414,8 @@ def compute_version_diff(conn, deal_id: str, from_ver: str, to_ver: str) -> Dict
                 "actual_after": b["actual_value"] if b else None,
             })
 
-    e_old = {r["exception_id"].split("@")[0]: dict(r) for r in conn.execute("SELECT * FROM exceptions WHERE deal_id=? AND version=?", (deal_id, from_ver))}
-    e_new = {r["exception_id"].split("@")[0]: dict(r) for r in conn.execute("SELECT * FROM exceptions WHERE deal_id=? AND version=?", (deal_id, to_ver))}
+    e_old = {r["exception_id"].split("@")[0]: r for r in version_rows("exceptions", from_ver)}
+    e_new = {r["exception_id"].split("@")[0]: r for r in version_rows("exceptions", to_ver)}
     exceptions_changed = []
     for bid in sorted(set(e_old) | set(e_new)):
         a, b = e_old.get(bid), e_new.get(bid)
@@ -1389,6 +1432,9 @@ def compute_version_diff(conn, deal_id: str, from_ver: str, to_ver: str) -> Dict
         for r in conn.execute("SELECT * FROM field_overrides WHERE deal_id=? ORDER BY created_at ASC", (deal_id,))
         if version_tuple(r["version"]) <= to_vt
     ]
+    if conn.execute("SELECT 1 FROM version_snapshots WHERE deal_id=? AND version=?", (deal_id, to_ver)).fetchone():
+        from backend.version_snapshots import read_version_snapshot
+        overrides = read_version_snapshot(conn, deal_id, to_ver)["records"]["field_overrides"]
     return {
         "from_version": from_ver,
         "to_version": to_ver,
@@ -1403,7 +1449,7 @@ def compute_version_diff(conn, deal_id: str, from_ver: str, to_ver: str) -> Dict
 def regenerate_version(
     deal_id: str,
     req: RegenerateReq,
-    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
+    user: AuthUser = Depends(require_roles("MAKER")),
 ) -> Dict[str, Any]:
     assert_deal_access(user, deal_id)
     conn = get_conn()
@@ -1449,8 +1495,8 @@ def regenerate_version(
         artifacts_obj=artifacts_map,
     )
     conn.execute(
-        "UPDATE deal_state SET current_version=?, overall_policy_status=?, approval_status='MAKER_SUBMITTED', maker_id=?, checker_id=NULL, updated_at=? WHERE deal_id=?",
-        (new_ver, p2["overall_policy"], user.actor_id, utc_now_iso(), deal_id),
+        "UPDATE deal_state SET current_version=?, overall_policy_status=?, approval_status='REVALIDATION_REQUIRED', maker_id=NULL, checker_id=NULL, updated_at=? WHERE deal_id=?",
+        (new_ver, p2["overall_policy"], utc_now_iso(), deal_id),
     )
     ev_hash = append_audit(
         conn, deal_id, new_ver, user.actor_id, "REGENERATE_ADDITIVE", deal_id,
@@ -1472,10 +1518,10 @@ def regenerate_version(
 
 
 @app.get("/api/v1/deals/{deal_id}/versions")
-def list_deal_versions(deal_id: str, user: AuthUser = Depends(get_current_user)) -> Dict[str, Any]:
+def list_deal_versions(deal_id: str, user: AuthUser = Depends(require_roles("MAKER", "CHECKER"))) -> Dict[str, Any]:
     assert_deal_access(user, deal_id)
     conn = get_conn()
-    rows = [dict(r) for r in conn.execute("SELECT * FROM deal_versions WHERE deal_id=? ORDER BY created_at DESC", (deal_id,))]
+    rows = [dict(r) for r in conn.execute("SELECT v.*, s.manifest_sha256 AS snapshot_sha256, s.created_at AS snapshot_created_at, d.status AS decision_status, d.checker_id AS decision_checker, d.decided_at FROM deal_versions v LEFT JOIN version_snapshots s ON s.deal_id=v.deal_id AND s.version=v.version LEFT JOIN version_decisions d ON d.deal_id=v.deal_id AND d.version=v.version WHERE v.deal_id=? ORDER BY v.created_at DESC", (deal_id,))]
     conn.close()
     for r in rows:
         r["diff"] = json.loads(r["diff_json"]) if r.get("diff_json") else {}
@@ -1483,12 +1529,39 @@ def list_deal_versions(deal_id: str, user: AuthUser = Depends(get_current_user))
     return {"deal_id": deal_id, "versions": rows}
 
 
+@app.get("/api/v1/deals/{deal_id}/versions/{version}/snapshot")
+def get_version_snapshot(deal_id: str, version: str, user: AuthUser = Depends(require_roles("MAKER", "CHECKER"))) -> Dict[str, Any]:
+    from backend.version_snapshots import read_version_snapshot
+    assert_deal_access(user, deal_id)
+    conn = get_conn()
+    try:
+        return read_version_snapshot(conn, deal_id, version)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="No immutable snapshot exists for this version.")
+    finally:
+        conn.close()
+
+
+@app.get("/api/v1/deals/{deal_id}/versions/{version}/source/{doc_id}")
+def get_snapshot_source(deal_id: str, version: str, doc_id: str, user: AuthUser = Depends(require_roles("MAKER", "CHECKER"))) -> Any:
+    from backend.version_snapshots import read_snapshot_file
+    assert_deal_access(user, deal_id)
+    conn = get_conn()
+    try:
+        filename, content = read_snapshot_file(conn, deal_id, version, f"document:{doc_id}")
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Source not found in snapshot.")
+    finally:
+        conn.close()
+    return StreamingResponse(iter([content]), media_type="application/octet-stream", headers={"Content-Disposition": f'attachment; filename="{Path(filename).name}"', "Cache-Control": "no-store"})
+
+
 @app.get("/api/v1/deals/{deal_id}/diff")
 def get_deal_diff(
     deal_id: str,
     from_ver: str = "v1.0",
     to_ver: Optional[str] = None,
-    user: AuthUser = Depends(get_current_user),
+    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
 ) -> Dict[str, Any]:
     assert_deal_access(user, deal_id)
     conn = get_conn()
@@ -1515,18 +1588,45 @@ def checker_approve(
         raise HTTPException(status_code=400, detail=f"Invalid approval action '{action}'.")
 
     if action == "SUBMIT_DRAFT":
+        if user.role != "MAKER":
+            raise HTTPException(status_code=403, detail="Only MAKER role can submit drafts.")
         conn = get_conn()
+        conn.execute("BEGIN IMMEDIATE")
         st = conn.execute("SELECT * FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
         if not st:
             conn.close()
             raise HTTPException(status_code=404, detail="Deal not found")
         ver = st["current_version"] or "v1.0"
         rationale = (req.rationale or req.approval_note or "").strip()
+        unresolved = conn.execute(
+            "SELECT COUNT(*) FROM exceptions WHERE deal_id=? AND version=? AND severity IN ('CRITICAL','HIGH') AND adjudication_status IN ('OPEN','NEEDS_REVIEW')",
+            (deal_id, ver),
+        ).fetchone()[0]
+        if unresolved:
+            conn.close()
+            raise HTTPException(status_code=409, detail="Resolve critical and high-severity exceptions before submitting.")
+        from backend.version_snapshots import create_version_snapshot, verify_artifact_evaluations
+        artifact_paths = {key: _resolve_exact_artifact_path(deal_id, key, ver) for key in ("excel", "ic_note", "exceptions", "exceptions_csv")}
+        missing_artifacts = [key for key, path in artifact_paths.items() if path is None]
+        if missing_artifacts:
+            conn.close()
+            raise HTTPException(status_code=409, detail=f"Generate required artifacts before submission: {', '.join(missing_artifacts)}")
+        for optional in ("ic_note_pdf",):
+            path = _resolve_exact_artifact_path(deal_id, optional, ver)
+            if path:
+                artifact_paths[optional] = path
+        try:
+            verify_artifact_evaluations(conn, deal_id, ver, artifact_paths)
+            snapshot_hash = create_version_snapshot(conn, deal_id, ver, artifact_paths)
+        except (ValueError, OSError, sqlite3.IntegrityError) as exc:
+            conn.rollback()
+            conn.close()
+            raise HTTPException(status_code=409, detail=f"Cannot freeze version: {exc}") from exc
         conn.execute(
-            "UPDATE deal_state SET approval_status='MAKER_SUBMITTED', maker_id=?, updated_at=? WHERE deal_id=?",
+            "UPDATE deal_state SET approval_status='MAKER_SUBMITTED', maker_id=?, checker_id=NULL, updated_at=? WHERE deal_id=?",
             (user.actor_id, utc_now_iso(), deal_id),
         )
-        ev_hash = append_audit(conn, deal_id, ver, user.actor_id, "MAKER_SUBMIT", deal_id, "MAKER_SUBMITTED", rationale or "Submitted working draft for Checker review")
+        ev_hash = append_audit(conn, deal_id, ver, user.actor_id, "MAKER_SUBMIT", deal_id, f"MAKER_SUBMITTED snapshot={snapshot_hash}", rationale or "Submitted working draft for Checker review")
         conn.close()
         return {"deal_id": deal_id, "version": ver, "approval_status": "MAKER_SUBMITTED", "maker_id": user.actor_id, "audit_hash": ev_hash}
 
@@ -1542,6 +1642,10 @@ def checker_approve(
     ver = st["current_version"] or "v1.0"
     rationale = (req.rationale or req.approval_note or "").strip()
 
+    if st["approval_status"] != "MAKER_SUBMITTED" or not st["maker_id"]:
+        conn.close()
+        raise HTTPException(status_code=409, detail="A Maker must submit this working before Checker review.")
+
     if st["maker_id"] and user.actor_id == st["maker_id"]:
         conn.close()
         raise HTTPException(
@@ -1549,18 +1653,28 @@ def checker_approve(
             detail=f"4-Eyes Governance Violation: checker_id ('{user.actor_id}') cannot equal maker_id ('{st['maker_id']}').",
         )
 
-    pol_rows = conn.execute(
-        "SELECT rule_id, status FROM compliance_tests WHERE deal_id=? AND version=?",
-        (deal_id, ver),
-    ).fetchall()
-    blocking_rules = [r["rule_id"] for r in pol_rows if str(r["status"]).upper() in ("FAIL", "BLOCKED")]
-    overall_policy = str(dict(st).get("overall_policy_status") or "").upper()
-    if overall_policy in ("FAIL", "BLOCKED") and not blocking_rules:
+    if action == "APPROVE_WORKING":
+        from backend.version_snapshots import read_version_snapshot
+        try:
+            frozen = read_version_snapshot(conn, deal_id, ver)
+        except KeyError:
+            conn.close()
+            raise HTTPException(status_code=409, detail="An immutable submission snapshot is required before approval.")
+        pol_rows = [r for r in frozen["records"]["compliance_tests"] if r["version"] == ver]
+        overall_policy = str(frozen["deal_state"].get("overall_policy_status") or "").upper()
+        open_crit = sum(1 for r in frozen["records"]["exceptions"] if r["version"] == ver and r["severity"] in ("CRITICAL", "HIGH") and r["adjudication_status"] in ("OPEN", "NEEDS_REVIEW"))
+    else:
+        pol_rows = conn.execute("SELECT rule_id, status FROM compliance_tests WHERE deal_id=? AND version=?", (deal_id, ver)).fetchall()
+        overall_policy = str(dict(st).get("overall_policy_status") or "").upper()
+        open_crit = conn.execute("SELECT COUNT(*) FROM exceptions WHERE deal_id=? AND version=? AND severity IN ('CRITICAL','HIGH') AND adjudication_status IN ('OPEN','NEEDS_REVIEW')", (deal_id, ver)).fetchone()[0]
+
+    if action == "APPROVE_WORKING" and not pol_rows:
+        conn.close()
+        raise HTTPException(status_code=409, detail="A compliance evaluation for this version is required before approval.")
+    allowed_statuses = {"PASS", "PASS_WITH_BASIS_NOTE", "PASS_WITH_NOTE", "NOT_APPLICABLE", "N/A"}
+    blocking_rules = [r["rule_id"] for r in pol_rows if str(r["status"] or "").strip().upper() not in allowed_statuses]
+    if overall_policy != "PASS" and not blocking_rules:
         blocking_rules.append("OVERALL_POLICY_BLOCKED")
-    open_crit = conn.execute(
-        "SELECT COUNT(*) FROM exceptions WHERE deal_id=? AND version=? AND severity IN ('CRITICAL','HIGH') AND adjudication_status IN ('OPEN','NEEDS_REVIEW')",
-        (deal_id, ver),
-    ).fetchone()[0]
     is_blocked = bool(blocking_rules) or open_crit > 0
 
     if action == "APPROVE_WORKING":
@@ -1587,6 +1701,9 @@ def checker_approve(
             raise HTTPException(status_code=400, detail="RETURN_FOR_CORRECTION requires a written reason of at least 10 characters.")
         new_status = "RETURNED_FOR_CORRECTION"
 
+    snapshot_row = conn.execute("SELECT manifest_sha256 FROM version_snapshots WHERE deal_id=? AND version=?", (deal_id, ver)).fetchone()
+    if snapshot_row:
+        conn.execute("INSERT INTO version_decisions (deal_id, version, status, checker_id, rationale, decided_at, snapshot_sha256) VALUES (?, ?, ?, ?, ?, ?, ?)", (deal_id, ver, new_status, user.actor_id, rationale, utc_now_iso(), snapshot_row["manifest_sha256"]))
     conn.execute(
         "UPDATE deal_state SET approval_status=?, checker_id=?, updated_at=? WHERE deal_id=?",
         (new_status, user.actor_id, utc_now_iso(), deal_id),
@@ -1685,6 +1802,9 @@ def download_artifact(
     if artifact_type not in all_types:
         raise HTTPException(status_code=400, detail=f"Unsupported artifact_type: {artifact_type}")
 
+    if user.role == "AUDITOR_READONLY":
+        raise HTTPException(status_code=403, detail="Generated exports are unavailable to auditors until their contents are classified for auditor access.")
+
     if artifact_type in ARTIFACT_SPECS and user.role == "AUDITOR_READONLY" and ARTIFACT_SPECS[artifact_type]["restricted_for_auditor"]:
         raise HTTPException(status_code=403, detail="AUDITOR_READONLY cannot download restricted internal artifacts.")
 
@@ -1694,6 +1814,15 @@ def download_artifact(
         if not row:
             raise HTTPException(status_code=404, detail=f"Deal {deal_id} not found.")
         target_version = (version or row["current_version"] or "v1.0").strip()
+
+        if artifact_type in ARTIFACT_SPECS and conn.execute("SELECT 1 FROM version_snapshots WHERE deal_id=? AND version=?", (deal_id, target_version)).fetchone():
+            from backend.version_snapshots import read_snapshot_file
+            key = {"ic_note_docx": "ic_note", "exception_report": "exceptions"}.get(artifact_type, artifact_type)
+            try:
+                filename, content = read_snapshot_file(conn, deal_id, target_version, f"artifact:{key}")
+            except KeyError:
+                raise HTTPException(status_code=404, detail="Artifact was not present in the version snapshot.")
+            return StreamingResponse(iter([content]), media_type=ARTIFACT_SPECS[artifact_type]["media_type"], headers={"Content-Disposition": f'attachment; filename="{Path(filename).name}"', "X-AU-Artifact-Version": target_version, "Cache-Control": "no-store"})
 
         if artifact_type in ("audit_json", "audit_csv"):
             rows = [dict(r) for r in conn.execute("SELECT * FROM audit_events WHERE deal_id=? AND version=? ORDER BY seq_no ASC", (deal_id, target_version))]
@@ -1758,7 +1887,10 @@ class LifecycleUpdateRequest(BaseModel):
 
 @app.get("/api/v1/desk/portfolio")
 def get_desk_portfolio(user: AuthUser = Depends(get_current_user)) -> Dict[str, Any]:
-    return redact_for_role(get_bank_desk_snapshot(), user.role)
+    snapshot = get_bank_desk_snapshot()
+    if user.role == "AUDITOR_READONLY":
+        return {"capital_base": {key: "[REDACTED]" for key in snapshot.get("capital_base", {})}}
+    return snapshot
 
 
 @app.post("/api/v1/desk/exposures/commit")
@@ -1826,7 +1958,7 @@ def get_evidence_graph(
     deal_id: str,
     node_id: str,
     version: Optional[str] = None,
-    user: AuthUser = Depends(get_current_user),
+    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
 ) -> Dict[str, Any]:
     assert_deal_access(user, deal_id)
     res = trace_evidence_node(deal_id, node_id, version=version)
@@ -1854,6 +1986,11 @@ def set_deal_lifecycle(
     ver = st.get("current_version") or "v1.0"
     tgt_upper = (req.stage or "").strip().upper()
     cur_stage = str(st.get("lifecycle_stage") or "DRAFT_INGESTED").strip().upper()
+
+    if tgt_upper in {"MAKER_SUBMITTED", "CHECKER_APPROVED_WORKING", "DEVIATION_REVIEW_REQUIRED", "RETURNED_FOR_CORRECTION", "IC_READY_PACKAGE"}:
+        conn.close()
+        raise HTTPException(status_code=409, detail="Approval status is controlled by the approval workflow.")
+
 
     if tgt_upper in FSM_STAGES:
         if cur_stage not in FSM_STAGES:

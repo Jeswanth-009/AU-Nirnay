@@ -109,14 +109,16 @@ def init_bank_desk_tables() -> None:
     conn.close()
 
 
-def get_bank_desk_snapshot(exclude_deal_id: Optional[str] = None) -> Dict[str, Any]:
+def get_bank_desk_snapshot(exclude_deal_id: Optional[str] = None, conn: Optional[Any] = None) -> Dict[str, Any]:
     """
     Computes live AU Bank desk-wide capital ceilings and remaining headroom across
     all ACTIVE exposures, optionally excluding the current deal being simulated so
     its bid isn't double-counted.
     """
-    init_bank_desk_tables()
-    conn = db_mod.get_conn()
+    owns_conn = conn is None
+    if owns_conn:
+        init_bank_desk_tables()
+        conn = db_mod.get_conn()
     cfg_row = conn.execute("SELECT * FROM bank_capital_config WHERE id=1").fetchone()
     rows = [
         dict(r)
@@ -124,7 +126,8 @@ def get_bank_desk_snapshot(exclude_deal_id: Optional[str] = None) -> Dict[str, A
             "SELECT * FROM bank_portfolio_exposures WHERE status='ACTIVE' ORDER BY category, issuer_name"
         ).fetchall()
     ]
-    conn.close()
+    if owns_conn:
+        conn.close()
 
     if not cfg_row:
         return {

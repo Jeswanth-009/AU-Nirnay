@@ -307,7 +307,7 @@ AU-Nirnay/
 │   ├── policy_engine.py         # Authoritative policy wrapper delegating to au_treasury_engine
 │   └── pipeline.py              # End-to-end CLI compiler
 ├── config/
-│   ├── field_catalog.yaml       # CRITICAL vs. NON_CRITICAL vs. OPTIONAL_ZERO field registry
+│   ├── field_catalog.yaml       # CRITICAL and NON_CRITICAL field registry
 │   ├── profiles.yaml            # MAINBOARD vs. SME regulatory rule profiles
 │   └── policy_rules.yaml        # Configurable AU Bank policy rules + RBI 2025 CME schedules
 ├── frontend/

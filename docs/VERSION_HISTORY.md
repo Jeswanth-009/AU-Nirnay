@@ -1,0 +1,11 @@
+# Version history and submitted snapshots
+
+Draft data may be edited and regenerated until a Maker submits it. Submission requires the working, Word note and both exception reports, and checks that each registered source file is available and matches its registered checksum. It stores source and output bytes, configuration, deal state, versioned records, policy inputs and canonical facts in the SQLite database. The submission and snapshot commit together. A later Checker decision is stored against the snapshot digest.
+
+Submitted snapshot rows, files, decisions and version-scoped records are protected from ordinary updates and deletes. To make further changes after submission, generate a new version. A returned submission also retains its snapshot; corrections must be made in a new version. Snapshots preserve the bytes captured at submission and increase database size. Backups must include the database and its SQLite write-ahead log, or use SQLite's backup API.
+
+Each generated working and note is bound to the recorded policy evaluation and its actual desk, policy and deal inputs. Submission also checks source-document metadata, extracted and OCR records, exception state, anchors, peers, overrides, metrics and, for the note, narrative and section content. If inputs or artifact bytes change, regenerate the affected outputs. Review comments and section-review status are workflow metadata: they are captured in the submission snapshot without being inserted into the generated document text.
+
+`GET /api/v1/deals/{deal_id}/versions/{version}/snapshot` returns the recorded manifest to authorised Maker and Checker users. `/versions/{version}/source/{doc_id}` serves a source captured in the snapshot. Artifact downloads for a submitted version serve captured bytes. The manifest and file content are checked against stored hashes on read.
+
+Versions created before this feature have no retroactive immutable snapshot. Their history is labelled by an empty snapshot digest; their earlier source bytes or states cannot be reconstructed if they were not retained. Snapshot protection is an application and database integrity measure, not a substitute for database access controls, protected backups or independent archival storage.

@@ -283,6 +283,62 @@ def init_all_tables(conn: Optional[sqlite3.Connection] = None) -> sqlite3.Connec
             created_at TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS version_snapshots (
+            deal_id TEXT NOT NULL,
+            version TEXT NOT NULL,
+            manifest_json TEXT NOT NULL,
+            manifest_sha256 TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (deal_id, version)
+        );
+        CREATE TABLE IF NOT EXISTS version_snapshot_files (
+            deal_id TEXT NOT NULL,
+            version TEXT NOT NULL,
+            file_key TEXT NOT NULL,
+            filename TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            content BLOB NOT NULL,
+            PRIMARY KEY (deal_id, version, file_key),
+            FOREIGN KEY (deal_id, version) REFERENCES version_snapshots(deal_id, version)
+        );
+        CREATE TABLE IF NOT EXISTS version_decisions (
+            deal_id TEXT NOT NULL,
+            version TEXT NOT NULL,
+            status TEXT NOT NULL,
+            checker_id TEXT NOT NULL,
+            rationale TEXT NOT NULL,
+            decided_at TEXT NOT NULL,
+            snapshot_sha256 TEXT NOT NULL,
+            PRIMARY KEY (deal_id, version)
+        );
+        CREATE TABLE IF NOT EXISTS artifact_evaluation_bindings (
+            deal_id TEXT NOT NULL,
+            version TEXT NOT NULL,
+            artifact_key TEXT NOT NULL,
+            artifact_sha256 TEXT NOT NULL,
+            evaluation_sha256 TEXT NOT NULL,
+            PRIMARY KEY (deal_id, version, artifact_key)
+        );
+        CREATE TRIGGER IF NOT EXISTS version_snapshots_no_update BEFORE UPDATE ON version_snapshots BEGIN
+            SELECT RAISE(ABORT, 'Version snapshot is immutable');
+        END;
+        CREATE TRIGGER IF NOT EXISTS version_snapshots_no_delete BEFORE DELETE ON version_snapshots BEGIN
+            SELECT RAISE(ABORT, 'Version snapshot is immutable');
+        END;
+        CREATE TRIGGER IF NOT EXISTS version_snapshot_files_no_update BEFORE UPDATE ON version_snapshot_files BEGIN
+            SELECT RAISE(ABORT, 'Version snapshot file is immutable');
+        END;
+        CREATE TRIGGER IF NOT EXISTS version_snapshot_files_no_delete BEFORE DELETE ON version_snapshot_files BEGIN
+            SELECT RAISE(ABORT, 'Version snapshot file is immutable');
+        END;
+        CREATE TRIGGER IF NOT EXISTS version_decisions_no_update BEFORE UPDATE ON version_decisions BEGIN
+            SELECT RAISE(ABORT, 'Version decision is immutable');
+        END;
+        CREATE TRIGGER IF NOT EXISTS version_decisions_no_delete BEFORE DELETE ON version_decisions BEGIN
+            SELECT RAISE(ABORT, 'Version decision is immutable');
+        END;
+
+
         CREATE TABLE IF NOT EXISTS document_pages_cache (
             doc_id TEXT NOT NULL,
             pdf_page INTEGER NOT NULL,
@@ -332,6 +388,20 @@ def init_all_tables(conn: Optional[sqlite3.Connection] = None) -> sqlite3.Connec
     _ensure_column(conn, "deal_state", "profile", "TEXT NOT NULL DEFAULT 'MAINBOARD'")
     _ensure_column(conn, "deal_state", "stale_watermark", "INTEGER NOT NULL DEFAULT 0")
     _ensure_column(conn, "deal_state", "stale_watermark_note", "TEXT")
+    # Lock version-scoped rows once their submitted snapshot exists.  The
+    # immutable snapshot remains authoritative even if unversioned live state
+    # changes later.
+    for table in ("extracted_fields", "field_overrides", "anchor_allocations", "listed_peers", "narrative_facts", "calculated_metrics", "compliance_tests", "exceptions", "ocr_review_items", "ic_note_sections", "policy_evaluations", "artifact_evaluation_bindings"):
+        for operation, ref in (("INSERT", "NEW"), ("UPDATE", "OLD"), ("DELETE", "OLD")):
+            conn.execute(f"""CREATE TRIGGER IF NOT EXISTS protect_{table}_{operation.lower()}
+                BEFORE {operation} ON {table}
+                WHEN EXISTS (SELECT 1 FROM version_snapshots WHERE deal_id={ref}.deal_id AND version={ref}.version)
+                BEGIN SELECT RAISE(ABORT, 'Version snapshot is immutable'); END""")
+        conn.execute(f"""CREATE TRIGGER IF NOT EXISTS protect_{table}_update_target
+            BEFORE UPDATE ON {table}
+            WHEN EXISTS (SELECT 1 FROM version_snapshots WHERE deal_id=NEW.deal_id AND version=NEW.version)
+            BEGIN SELECT RAISE(ABORT, 'Version snapshot is immutable'); END""")
+
     _ensure_column(conn, "deal_state", "proposed_bid_cr", "TEXT DEFAULT '25.00'")
     _ensure_column(conn, "deal_state", "bid_price", "TEXT")
     _ensure_column(conn, "deal_state", "bid_route", "TEXT NOT NULL DEFAULT 'QIB_NON_ANCHOR'")
@@ -342,6 +412,9 @@ def init_all_tables(conn: Optional[sqlite3.Connection] = None) -> sqlite3.Connec
     _ensure_column(conn, "documents", "source_owner", "TEXT DEFAULT 'FILING'")
     _ensure_column(conn, "documents", "primary_evidence_allowed", "INTEGER NOT NULL DEFAULT 1")
     _ensure_column(conn, "documents", "license_flag", "TEXT DEFAULT 'STANDARD'")
+    _ensure_column(conn, "policy_evaluations", "evaluation_inputs_json", "TEXT")
+    _ensure_column(conn, "artifact_evaluation_bindings", "exception_state_sha256", "TEXT")
+    _ensure_column(conn, "artifact_evaluation_bindings", "report_inputs_sha256", "TEXT")
     _ensure_column(conn, "extracted_fields", "s_parser_agree", "REAL NOT NULL DEFAULT 1.0")
 
     conn.commit()
@@ -454,6 +527,20 @@ def next_minor_version(ver: str) -> str:
     return f"v{major}.{minor + 1}"
 
 
+def assert_version_writable(conn: sqlite3.Connection, deal_id: str, version: str) -> None:
+    """Prevent generators from rewriting an older or approved working in place."""
+    state = conn.execute("SELECT current_version, approval_status FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
+    if not state:
+        return
+    current = state["current_version"] or "v1.0"
+    if conn.execute("SELECT 1 FROM version_snapshots WHERE deal_id=? AND version=?", (deal_id, version)).fetchone():
+        raise ValueError(f"Version {version} has an immutable snapshot; create a new version.")
+    if version_tuple(version) < version_tuple(current):
+        raise ValueError(f"Historical version {version} is read-only; create a new version.")
+    if version_tuple(version) == version_tuple(current) and str(state["approval_status"] or "").upper() in {"MAKER_SUBMITTED", "CHECKER_APPROVED_WORKING", "DEVIATION_REVIEW_REQUIRED", "IC_READY_PACKAGE"}:
+        raise ValueError(f"Version {version} is submitted or approved and cannot be regenerated in place.")
+
+
 def record_version_snapshot(
     conn: sqlite3.Connection,
     deal_id: str,
@@ -466,6 +553,8 @@ def record_version_snapshot(
     diff_obj: Optional[Dict[str, Any]] = None,
     artifacts_obj: Optional[Dict[str, str]] = None,
 ) -> None:
+    if conn.execute("SELECT 1 FROM version_snapshots WHERE deal_id=? AND version=?", (deal_id, version)).fetchone():
+        raise ValueError(f"Version {version} has an immutable snapshot; metadata cannot be replaced.")
     conn.execute(
         """
         INSERT OR REPLACE INTO deal_versions
