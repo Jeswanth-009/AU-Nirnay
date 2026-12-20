@@ -9,23 +9,24 @@ import pymupdf
 
 # 1. Statement-level currency/scale detection (checked on top lines of every statement page)
 UNIT_SCALE_PATTERNS: List[Tuple[str, Decimal, re.Pattern]] = [
-    ("INR_CRORE",    Decimal("1"),      re.compile(r"(?:₹|rs\.?|inr)\s*(?:in\s*)?crores?\b|\(in\s*₹?\s*crores?\)|\(₹\s*in\s*cr\.?\)", re.I)),
-    ("INR_MILLION",  Decimal("0.1"),    re.compile(r"(?:₹|rs\.?|inr)\s*(?:in\s*)?millions?\b|\(in\s*₹?\s*mn\b|\(₹\s*in\s*million\)", re.I)),
-    ("INR_LAKH",     Decimal("0.01"),   re.compile(r"(?:₹|rs\.?|inr)\s*(?:in\s*)?(?:lakhs?|lacs?)\b|\(in\s*₹?\s*(?:lakhs?|lacs?)\)", re.I)),
-    ("INR_THOUSAND", Decimal("0.0001"), re.compile(r"(?:₹|rs\.?|inr)\s*(?:in\s*)?thousands?\b|\(in\s*₹?\s*'000\)", re.I)),
+    ("INR_CRORE",    Decimal("1"),      re.compile(r"(?:₹|rs\.?|inr|amount)\s*(?:in\s*)?crores?\b|\(in\s*₹?\s*crores?\)|\(₹\s*in\s*cr\.?\)", re.I)),
+    ("INR_MILLION",  Decimal("0.1"),    re.compile(r"(?:₹|rs\.?|inr|amount)\s*(?:in\s*)?millions?\b|\(in\s*₹?\s*mn\b|\(₹\s*in\s*million\)", re.I)),
+    ("INR_LAKH",     Decimal("0.01"),   re.compile(r"(?:₹|rs\.?|inr|amount)\s*(?:in\s*)?(?:lakhs?|lacs?)\b|\(in\s*₹?\s*(?:lakhs?|lacs?)\)", re.I)),
+    ("INR_THOUSAND", Decimal("0.0001"), re.compile(r"(?:₹|rs\.?|inr|amount)\s*(?:in\s*)?thousands?\b|\(in\s*₹?\s*'000\)", re.I)),
 ]
 
-# 2. Dynamic fiscal column header parser (handles FY23..FY27, 31-Mar-2025, March 31, 2025, 6M/9M stubs)
+# 2. Dynamic fiscal column header parser (handles FY23..FY27, 31-Mar-2025, 31st March 2025, 2024-25, 6M/9M stubs)
 DATE_COL_RE = re.compile(
     r"(?:(?:for\s+the\s+year\s+ended|as\s+at|as\s+on)\s*)?"
-    r"(?:(31(?:\.|\/|\s+|-)?(?:03|mar(?:ch)?)(?:\.|\/|\s+|,\s*|-)?(20\d{2}|\d{2}))|"
-    r"(mar(?:ch)?\s*31,?\s*(20\d{2}))|"
+    r"(?:(31(?:st)?(?:\.|\/|\s+|-)?(?:03|mar(?:ch)?)(?:\.|\/|\s+|,\s*|-)?(20\d{2}|\d{2}))|"
+    r"(mar(?:ch)?\s*31(?:st)?,?\s*(20\d{2}))|"
+    r"(20\d{2}\s*[-‐–]\s*(\d{2}))|"
     r"(fy\s*20(\d{2})|fy\s*(\d{2})))",
     re.I,
 )
 STUB_COL_RE = re.compile(
     r"\b(three|six|nine|\d+)\s*months?\s*ended\b.*?(20\d{2})|\b(q[1-4]\s*fy\s*\d{2})\b|"
-    r"\b(?:30\s*(?:jun|sep|sept)|31\s*dec)\w*,?\s*(20\d{2})\b",
+    r"\b(?:30(?:th)?\s*(?:jun|sep|sept)|31(?:st)?\s*dec)\w*,?\s*(20\d{2})\b",
     re.I,
 )
 
@@ -95,14 +96,19 @@ CANONICAL_ROW_SYNONYMS: Dict[str, List[re.Pattern]] = {
 }
 
 
+def _norm_ws(text: str) -> str:
+    return (text or "").replace("\xa0", " ").replace("\u2010", "-").replace("\u2011", "-").replace("\u2013", "-")
+
+
 def detect_page_unit_scale(page_text: str) -> Tuple[str, Decimal]:
     """Detects currency scale from top header lines of a statement page."""
-    header_slice = "\n".join((page_text or "").splitlines()[:12])
+    norm = _norm_ws(page_text)
+    header_slice = "\n".join(norm.splitlines()[:18])
     for unit_name, mult, pat in UNIT_SCALE_PATTERNS:
         if pat.search(header_slice):
             return unit_name, mult
     for unit_name, mult, pat in UNIT_SCALE_PATTERNS:
-        if pat.search(page_text or ""):
+        if pat.search(norm):
             return unit_name, mult
     return "UNKNOWN", Decimal("1")
 
@@ -117,8 +123,8 @@ def detect_page_reporting_basis(page_text: str) -> str:
 
 
 def parse_column_period(header_cell: str) -> Optional[str]:
-    """Normalizes a column header into 'FY25', 'FY26', or 'STUB_2026'."""
-    h = " ".join((header_cell or "").split()).strip()
+    """Normalizes a column header into 'FY25', 'FY26', or 'STUB_2025'."""
+    h = " ".join(_norm_ws(header_cell).split()).strip()
     if not h:
         return None
     if STUB_COL_RE.search(h):
@@ -127,7 +133,10 @@ def parse_column_period(header_cell: str) -> Optional[str]:
             return re.sub(r"\s+", "_", m_q.group(1).upper())
         return f"STUB_{yr.group(1)}" if yr else "STUB_LATEST"
     if m := DATE_COL_RE.search(h):
-        yr_str = next((g for g in m.groups()[1:] if g and g.isdigit()), None)
+        # Range match (e.g. 2024-25 -> FY25)
+        if m.group(5) and m.group(6):
+            return f"FY{m.group(6)}"
+        yr_str = next((g for g in (m.group(2), m.group(4), m.group(8), m.group(9)) if g and g.isdigit()), None)
         if yr_str:
             return f"FY{yr_str[-2:]}"
     return None
@@ -152,7 +161,9 @@ def map_relative_fiscal_slots(periods: List[str]) -> Dict[str, str]:
 
 
 def match_canonical_row(label: str) -> Optional[str]:
-    clean = " ".join((label or "").split()).strip()
+    clean = " ".join(_norm_ws(label).split()).strip()
+    # Strip leading item prefixes like "I. ", "1. ", "(a) ", "A. "
+    clean = re.sub(r"^(?:\(?[ivxIVX]+\)?|\(?[a-zA-Z0-9]\)?)[.)\-:]\s+", "", clean).strip()
     if not clean or len(clean) > 140:
         return None
     for field_name, pats in CANONICAL_ROW_SYNONYMS.items():
@@ -311,8 +322,87 @@ def detect_cover_offer_structure(doc: pymupdf.Document) -> Dict[str, Any]:
 
 STATEMENT_PAGE_HINTS = (
     re.compile(r"restated\s+(?:summary\s+)?statement\s+of\s+(?:profit\s+and\s+loss|assets\s+and\s+liabilities|cash\s+flows?)", re.I),
+    re.compile(r"restated\s+cash\s+flow\s+statement", re.I),
     re.compile(r"(?:summary\s+of\s+financial\s+information|restated\s+balance\s+sheet)", re.I),
 )
+
+
+def _extract_via_pymupdf_visual_rows(
+    pdf_path: Any,
+    page_idx: int,
+    col_header_bands: List[Tuple[str, float]],
+    unit_name: str,
+    scale_mult: Decimal,
+    basis: str,
+    seen_keys: set,
+) -> List[Dict[str, Any]]:
+    """
+    Visual Y-band word grouping fallback for borderless SME/IGAAP tables where
+    pdfplumber collapses multiple financial lines into a single cell with '\\n'.
+    """
+    out: List[Dict[str, Any]] = []
+    if len(col_header_bands) < 2:
+        return out
+    doc = pymupdf.open(str(pdf_path))
+    try:
+        words = doc[page_idx].get_text("words") or []
+    finally:
+        doc.close()
+    if not words:
+        return out
+
+    # Group words into visual lines (within 3.5pt Y tolerance)
+    words_sorted = sorted(words, key=lambda w: (round(w[1] / 3.5), w[0]))
+    lines: List[List[Any]] = []
+    for w in words_sorted:
+        if not lines or abs(w[1] - lines[-1][0][1]) > 3.5:
+            lines.append([w])
+        else:
+            lines[-1].append(w)
+
+    min_num_x = min(xc for _, xc in col_header_bands) - 45.0
+    for ln in lines:
+        ln_sorted = sorted(ln, key=lambda w: w[0])
+        label_toks = [_norm_ws(w[4]) for w in ln_sorted if w[0] < min_num_x]
+        label = " ".join(label_toks).strip()
+        canon_field = match_canonical_row(label)
+        if not canon_field:
+            continue
+        num_words = [w for w in ln_sorted if w[0] >= min_num_x]
+        if not num_words:
+            continue
+        for w in num_words:
+            tok = _norm_ws(w[4]).strip()
+            val_dec = parse_indian_number(tok)
+            if val_dec is None:
+                continue
+            wx = (w[0] + w[2]) / 2.0
+            per, _xc = min(col_header_bands, key=lambda cb: abs(cb[1] - wx))
+            if abs(_xc - wx) > 55.0:
+                continue
+            key = (canon_field, per, basis)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            norm_dec = val_dec if canon_field == "DILUTED_EPS" else (val_dec * scale_mult)
+            out.append({
+                "field_name": canon_field,
+                "raw_value": str(val_dec),
+                "normalized_value": str(norm_dec.quantize(Decimal("0.01"))),
+                "unit": "INR" if canon_field == "DILUTED_EPS" else unit_name,
+                "period": per,
+                "period_date": "",
+                "basis": basis,
+                "printed_page": str(page_idx + 1),
+                "pdf_page": page_idx + 1,
+                "page_offset": 0,
+                "section_ref": "RESTATED_FINANCIAL_STATEMENTS",
+                "bbox": None,
+                "s_parser_agree": 0.9,
+                "confidence": 0.88,
+                "validation_status": "VERIFIED",
+            })
+    return out
 
 
 def extract_generic_financial_statements_fallback(
@@ -321,14 +411,14 @@ def extract_generic_financial_statements_fallback(
     doc_id: str,
 ) -> List[Dict[str, Any]]:
     """
-    Issuer-agnostic pdfplumber + whitespace-column fallback for SME / IGAAP / Lakhs RHPs
+    Issuer-agnostic pdfplumber + PyMuPDF visual-row fallback for SME / IGAAP / Lakhs RHPs
     when primary extract_financial_rows() finds < 6 financial statement records.
     """
     candidate_pages: List[int] = []
     doc = pymupdf.open(str(pdf_path))
     try:
         for idx in range(len(doc)):
-            txt = doc[idx].get_text("text") or ""
+            txt = _norm_ws(doc[idx].get_text("text") or "")
             head = "\n".join(txt.splitlines()[:18])
             if any(p.search(head) for p in STATEMENT_PAGE_HINTS):
                 if txt.count("....") < 4:
@@ -344,7 +434,7 @@ def extract_generic_financial_statements_fallback(
     with pdfplumber.open(str(pdf_path)) as pdf:
         for p_idx in candidate_pages[:18]:
             page = pdf.pages[p_idx]
-            page_text = page.extract_text() or ""
+            page_text = _norm_ws(page.extract_text() or "")
             unit_name, scale_mult = detect_page_unit_scale(page_text)
             if unit_name == "UNKNOWN":
                 unit_name, scale_mult = (
@@ -354,6 +444,7 @@ def extract_generic_financial_statements_fallback(
                 )
             basis = detect_page_reporting_basis(page_text)
 
+            before_cnt = len(extracted)
             tables = page.extract_tables() or []
             if not tables:
                 tables = page.extract_tables({"vertical_strategy": "text", "horizontal_strategy": "text"}) or []
@@ -363,7 +454,7 @@ def extract_generic_financial_statements_fallback(
                     continue
                 col_periods: Dict[int, str] = {}
                 header_row_idx = -1
-                for r_idx, row in enumerate(tbl[:4]):
+                for r_idx, row in enumerate(tbl[:6]):
                     found: Dict[int, str] = {}
                     for c_idx, cell in enumerate(row or []):
                         per = parse_column_period(str(cell or ""))
@@ -379,14 +470,15 @@ def extract_generic_financial_statements_fallback(
                 for row in tbl[header_row_idx + 1:]:
                     if not row:
                         continue
-                    label = " ".join(str(c or "") for c in row[:2]).strip()
+                    first_period_col = min(col_periods.keys())
+                    label = " ".join(_norm_ws(str(c or "")) for c in row[:min(3, first_period_col)]).strip()
                     canon_field = match_canonical_row(label)
                     if not canon_field:
                         continue
                     for c_idx, per in col_periods.items():
                         if c_idx >= len(row):
                             continue
-                        val_dec = parse_indian_number(str(row[c_idx] or ""))
+                        val_dec = parse_indian_number(_norm_ws(str(row[c_idx] or "")))
                         if val_dec is None:
                             continue
                         key = (canon_field, per, basis)
@@ -411,4 +503,33 @@ def extract_generic_financial_statements_fallback(
                             "confidence": 0.88,
                             "validation_status": "VERIFIED",
                         })
+
+            # Visual Y-band fallback when pdfplumber collapsed multiple rows with '\n'
+            if len(extracted) == before_cnt:
+                col_bands: List[Tuple[str, float]] = []
+                # Derive column X-centers from pdfplumber words matching fiscal header years
+                p_words = page.extract_words(x_tolerance=2, y_tolerance=3) or []
+                for w in p_words:
+                    if w["top"] > 260:
+                        continue
+                    wt = _norm_ws(w["text"])
+                    per = None
+                    if re.fullmatch(r"20\d{2}-\d{2}", wt):
+                        per = f"FY{wt[-2:]}"
+                    elif wt in ("2022", "2023", "2024", "2025", "2026", "2027"):
+                        # Peek left neighbor for Dec/Sep/Jun stub vs Mar FY
+                        per = f"FY{wt[-2:]}"
+                    if per:
+                        xc = (w["x0"] + w["x1"]) / 2.0
+                        if all(abs(xc - existing_x) > 35.0 for _, existing_x in col_bands):
+                            col_bands.append((per, xc))
+                # Distinguish leftmost stub year if header mentions Dec/Sep/Jun near it
+                if col_bands and re.search(r"31st?\s*dec|30th?\s*sep|30th?\s*jun", page_text[:600], re.I):
+                    col_bands.sort(key=lambda cb: cb[1])
+                    first_per, first_x = col_bands[0]
+                    if first_per.startswith("FY"):
+                        col_bands[0] = (f"STUB_20{first_per[2:]}", first_x)
+                extracted.extend(
+                    _extract_via_pymupdf_visual_rows(pdf_path, p_idx, col_bands, unit_name, scale_mult, basis, seen_keys)
+                )
     return extracted

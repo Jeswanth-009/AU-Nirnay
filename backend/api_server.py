@@ -2052,3 +2052,87 @@ def set_deal_lifecycle(
     )
     conn.close()
     return {"deal_id": deal_id, "lifecycle_stage": new_stage}
+
+
+class QualitativePolicyReviewReq(BaseModel):
+    rule_id: str
+    determination: str  # APPROVED | REJECTED | EXCEPTION_REQUESTED
+    evidence_ref: str
+    rationale: str
+    version: Optional[str] = None
+
+
+@app.get("/api/v1/deals/{deal_id}/policy/governance")
+def get_deal_policy_governance(
+    deal_id: str,
+    version: Optional[str] = None,
+    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
+) -> Dict[str, Any]:
+    assert_deal_access(user, deal_id)
+    from backend.policy_governance import get_policy_governance_status
+
+    conn = get_conn()
+    try:
+        st_row = conn.execute("SELECT current_version, profile FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
+        if not st_row:
+            raise HTTPException(status_code=404, detail="Deal not found")
+        ver = (version or st_row["current_version"] or "v1.0").strip()
+        prof = str(st_row["profile"] or "MAINBOARD").upper()
+        return get_policy_governance_status(conn, deal_id, ver, prof)
+    finally:
+        conn.close()
+
+
+@app.post("/api/v1/deals/{deal_id}/policy/qualitative-review")
+def submit_qualitative_policy_review(
+    deal_id: str,
+    req: QualitativePolicyReviewReq,
+    user: AuthUser = Depends(require_roles("MAKER", "CHECKER")),
+) -> Dict[str, Any]:
+    assert_deal_access(user, deal_id)
+    from backend.au_treasury_engine import load_dynamic_deal_inputs
+    from backend.policy_governance import record_qualitative_review
+
+    conn = get_conn()
+    try:
+        st_row = conn.execute("SELECT * FROM deal_state WHERE deal_id=?", (deal_id,)).fetchone()
+        if not st_row:
+            raise HTTPException(status_code=404, detail="Deal not found")
+        st = dict(st_row)
+        ver = (req.version or st.get("current_version") or "v1.0").strip()
+        prof = str(st.get("profile") or "MAINBOARD").upper()
+        dyn = load_dynamic_deal_inputs(conn, deal_id, st)
+        try:
+            review = record_qualitative_review(
+                conn,
+                deal_id=deal_id,
+                version=ver,
+                profile=prof,
+                rule_id=req.rule_id,
+                determination=req.determination,
+                evidence_ref=req.evidence_ref,
+                rationale=req.rationale,
+                reviewer_id=user.actor_id,
+                reviewer_role=user.role,
+                has_material_litigation=bool(dyn.get("has_material_litigation")),
+                has_payment_default=bool(dyn.get("minor_statutory_delay")),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+        ev_hash = append_audit(
+            conn,
+            deal_id,
+            ver,
+            user.actor_id,
+            "QUALITATIVE_POLICY_REVIEW",
+            f"policy:{review['rule_id']}",
+            review["determination"],
+            f"{review['evidence_ref']} | {review['rationale']}",
+        )
+        review["audit_hash"] = ev_hash
+        return review
+    finally:
+        conn.close()

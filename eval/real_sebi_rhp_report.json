@@ -1,5 +1,5 @@
 {
-  "generated_at_utc": "2026-12-19T08:30:46.061925+00:00",
+  "generated_at_utc": "2026-12-20T10:20:00.624892+00:00",
   "total_real_rhps_tested": 2,
   "all_zero_tonbo_leak": true,
   "results": [
@@ -9,12 +9,17 @@
       "profile": "SME",
       "provenance": "GENUINE_PUBLIC_SEBI_RHP",
       "status": "OK",
-      "runtime_sec": 22.21,
-      "extracted_fields_count": 8,
-      "detected_fiscal_periods": [],
+      "runtime_sec": 16.17,
+      "extracted_fields_count": 60,
+      "detected_fiscal_periods": [
+        "FY23",
+        "FY24",
+        "FY25"
+      ],
       "detected_units": [
         "DATE",
         "INR",
+        "INR_LAKH",
         "SHARES",
         "TEXT",
         "YEAR",
@@ -23,6 +28,7 @@
       "units_detected": [
         "DATE",
         "INR",
+        "INR_LAKH",
         "SHARES",
         "TEXT",
         "YEAR",
@@ -32,7 +38,7 @@
       "peers_status": "EXTRACTED",
       "waca_rows_extracted": 0,
       "board_directors_extracted": 2,
-      "rhp_financial_metrics_ok": 0,
+      "rhp_financial_metrics_ok": 3,
       "rhp_financial_metrics_total": 16,
       "companion_doc_guarded_metrics": [
         "M-01",
@@ -42,24 +48,23 @@
         "M-11",
         "M-12",
         "M-13",
+        "M-14",
         "M-15"
       ],
-      "metrics_calculated_ok": 1,
-      "metrics_fail_closed_guarded": 26,
+      "metrics_calculated_ok": 4,
+      "metrics_fail_closed_guarded": 23,
       "guarded_metric_codes": [
         "M-01",
         "M-02",
-        "M-03",
         "M-04",
         "M-05",
-        "M-06",
-        "M-07",
         "M-08",
         "M-09",
         "M-10",
         "M-11",
         "M-12",
         "M-13",
+        "M-14",
         "M-15",
         "M-16",
         "M-17",
@@ -71,10 +76,9 @@
         "M-23",
         "M-24",
         "M-25",
-        "GT-01",
-        "GT-02"
+        "GT-01"
       ],
-      "libreoffice_parity": "27/29",
+      "libreoffice_parity": "28/29",
       "cf_tie_out": "INCOMPLETE",
       "zero_tonbo_leak": true,
       "leak_hits": []
@@ -85,7 +89,7 @@
       "profile": "MAINBOARD",
       "provenance": "GENUINE_PUBLIC_SEBI_RHP",
       "status": "OK",
-      "runtime_sec": 25.5,
+      "runtime_sec": 16.87,
       "extracted_fields_count": 80,
       "detected_fiscal_periods": [
         "FY24",
