@@ -45,7 +45,6 @@ import {
   postJson,
   updateDealLifecycle,
   uploadDocument,
-  withAuthToken,
   type ActorRole,
   type CopilotCitation,
   type DealListItem,
@@ -62,6 +61,7 @@ import { AuTreasuryPanel } from "./components/AuTreasuryPanel";
 import { AuPolicyMatrixPanel } from "./components/AuPolicyMatrixPanel";
 import { JudgeTourBar } from "./components/JudgeTourBar";
 import { PdfSourceViewer } from "./components/PdfSourceViewer";
+import { AuthCropImage } from "./components/AuthCropImage";
 import { RhpCopilotDrawer } from "./components/RhpCopilotDrawer";
 
 type ScreenId = 0 | 1 | 2 | 3 | 4 | 5;
@@ -655,7 +655,7 @@ export default function App() {
                     Appraisal Pack · {summary.deal.current_version}
                   </div>
                   {[
-                    { key: "excel", title: "Financial Model (.xlsx)", desc: "9-tab workbook · 25/25 LibreOffice verified" },
+                    { key: "excel", title: "Financial Model (.xlsx)", desc: "9-tab workbook · 106/106 cells error-free · 29/29 parity" },
                     { key: "ic_note_pdf", title: "IC Appraisal Note (.pdf)", desc: "10-section memo with 3 embedded charts" },
                     { key: "ic_note", title: "IC Appraisal Note (.docx)", desc: "Editable Word version (Section 10 blank)" },
                     { key: "exceptions", title: "Exception Report (.xlsx)", desc: "4-tab conflicts, overrides & OCR register" },
@@ -1505,12 +1505,7 @@ export default function App() {
                       <span className="text-zinc-400">{it.source_file} (p.{it.pdf_page})</span>
                     </div>
                     <div className="au-ocr-grid rounded-xl p-3 border border-white/15 overflow-auto max-h-56">
-                      <img
-                        src={withAuthToken(`${API_BASE}/api/v1/crops/${it.crop_png_path}`)}
-                        alt={it.clause_anchor}
-                        style={{ transform: `scale(${ocrZoom})`, transformOrigin: "top left" }}
-                        className="bg-white rounded p-1.5 transition-transform"
-                      />
+                      <AuthCropImage cropPath={it.crop_png_path} alt={it.clause_anchor} zoom={ocrZoom} />
                     </div>
                     <div className={`text-xs font-mono p-2.5 rounded-xl text-zinc-200 ${subDark}`}>{it.extracted_text}</div>
                   </div>
@@ -1875,12 +1870,26 @@ export default function App() {
                   ))}
                 </div>
                 <div className="pt-2 border-t border-white/[0.08] flex gap-2">
-                  <a href={withAuthToken(`${API_BASE}/api/v1/deals/${dealId}/download/ic_note_pdf`)} className="flex-1 py-2 rounded-xl bg-[#EC691F] hover:bg-[#F97B35] text-white text-xs font-bold text-center">
+                  <button
+                    onClick={() =>
+                      downloadAuthenticatedArtifact(dealId, "ic_note_pdf", summary.deal.current_version).catch((e) =>
+                        showToast("err", e?.message || "PDF download failed")
+                      )
+                    }
+                    className="flex-1 py-2 rounded-xl bg-[#EC691F] hover:bg-[#F97B35] text-white text-xs font-bold text-center cursor-pointer"
+                  >
                     PDF Note
-                  </a>
-                  <a href={withAuthToken(`${API_BASE}/api/v1/deals/${dealId}/download/ic_note`)} className="flex-1 py-2 rounded-xl bg-[#16161F] hover:bg-[#222230] border border-white/10 text-zinc-200 text-xs font-semibold text-center">
+                  </button>
+                  <button
+                    onClick={() =>
+                      downloadAuthenticatedArtifact(dealId, "ic_note", summary.deal.current_version).catch((e) =>
+                        showToast("err", e?.message || "Word download failed")
+                      )
+                    }
+                    className="flex-1 py-2 rounded-xl bg-[#16161F] hover:bg-[#222230] border border-white/10 text-zinc-200 text-xs font-semibold text-center cursor-pointer"
+                  >
                     Word (.docx)
-                  </a>
+                  </button>
                 </div>
               </div>
 

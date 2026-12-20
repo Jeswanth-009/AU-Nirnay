@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import * as pdfjsLib from "pdfjs-dist";
-import { API_BASE, withAuthToken, type LineageField } from "../api";
+import { API_BASE, getAccessToken, type LineageField } from "../api";
 
 // Served directly from frontend/public/pdf.worker.min.mjs (exact version match)
 pdfjsLib.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
@@ -51,11 +51,17 @@ export const PdfSourceViewer: React.FC<Props> = ({ field }) => {
         }
 
         const url = `${API_BASE}/api/v1/documents/${field.source_doc_id}/stream`;
-        let pdf = pdfCache.current.get(url);
+        const token = getAccessToken();
+        const cacheKey = `${url}::${token ? token.slice(-12) : "anon"}`;
+        let pdf = pdfCache.current.get(cacheKey);
         if (!pdf) {
-          const loadingTask = pdfjsLib.getDocument({ url: withAuthToken(url) });
+          const loadingTask = pdfjsLib.getDocument({
+            url,
+            httpHeaders: token ? { Authorization: `Bearer ${token}` } : undefined,
+            withCredentials: false,
+          });
           pdf = await loadingTask.promise;
-          pdfCache.current.set(url, pdf);
+          pdfCache.current.set(cacheKey, pdf);
         }
 
         if (cancelled) return;
@@ -199,7 +205,7 @@ export const PdfSourceViewer: React.FC<Props> = ({ field }) => {
             <div className="font-bold">PDF render error:</div>
             <div>{err}</div>
             <div className="text-zinc-400 pt-1">
-              Check: (1) FastAPI running on {API_BASE}, (2) frontend/public/pdf.worker.min.mjs exists.
+              Check: (1) FastAPI running on {API_BASE}, (2) signed in with valid role access, (3) frontend/public/pdf.worker.min.mjs exists.
             </div>
           </div>
         ) : !field ? (

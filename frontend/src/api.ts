@@ -483,9 +483,8 @@ export function getAccessToken(): string | null {
 }
 
 export function withAuthToken(url: string): string {
-  if (!_accessToken) return url;
-  const sep = url.includes("?") ? "&" : "?";
-  return `${url}${sep}token=${encodeURIComponent(_accessToken)}`;
+  // Deprecated: session JWTs must not be sent in query strings; use Authorization header or media-token.
+  return url;
 }
 
 export async function loginAsPersona(role: ActorRole): Promise<{ actor_id: string; role: ActorRole; display_name: string }> {
