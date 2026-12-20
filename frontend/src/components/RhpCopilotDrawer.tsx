@@ -228,7 +228,7 @@ export const RhpCopilotDrawer: React.FC<RhpCopilotDrawerProps> = ({
               <Sparkles className="w-6 h-6 mx-auto text-[#EC691F]" />
               <div className="text-xs font-bold text-white">Audit-Grade Prospectus Q&amp;A</div>
               <p className="text-[11px] text-zinc-400 max-w-sm mx-auto leading-relaxed">
-                Select a diligence prompt above or ask any question below. Every number is checked by the Claim Verifier and linked directly to its PDF page bounding box.
+                Select a diligence prompt above or ask any question below. Numeric claims are checked by the Claim Verifier against extracted facts and linked to cited PDF pages when available.
               </p>
             </div>
           )}

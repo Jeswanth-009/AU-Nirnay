@@ -49,7 +49,7 @@ export const BootLoader: React.FC<BootLoaderProps> = ({
       code: "PARITY_ENGINE",
       label: "Headless LibreOffice Calc & Dual-Parser Verification",
       status: backendReady ? ("done" as const) : ("pending" as const),
-      meta: "29/29 Parity",
+      meta: "Tonbo Ref. 29/29",
     },
     {
       code: "AUDIT_CHAIN",
@@ -199,7 +199,7 @@ export const BootLoader: React.FC<BootLoaderProps> = ({
       <div className="relative z-10 max-w-4xl w-full mx-auto flex flex-wrap items-center justify-center gap-2 text-[11px] font-mono text-[#B7AED0]">
         {[
           "100.00% Gold Accuracy (57 Fields)",
-          "29/29 LibreOffice Formula Parity · 106/106 Error-Free",
+          "Tonbo Ref.: 29/29 Calc Parity · 106/106 Error-Free",
           "SEBI Nov 2025 & RBI 2025 CME",
           "Zero Auto-Decisions Guard",
         ].map((pill) => (

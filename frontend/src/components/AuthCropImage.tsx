@@ -5,9 +5,10 @@ interface Props {
   cropPath: string;
   alt: string;
   zoom?: number;
+  onLoadError?: (failed: boolean) => void;
 }
 
-export const AuthCropImage: React.FC<Props> = ({ cropPath, alt, zoom = 1 }) => {
+export const AuthCropImage: React.FC<Props> = ({ cropPath, alt, zoom = 1, onLoadError }) => {
   const [src, setSrc] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -30,8 +31,12 @@ export const AuthCropImage: React.FC<Props> = ({ cropPath, alt, zoom = 1 }) => {
         if (!active) return;
         objUrl = URL.createObjectURL(blob);
         setSrc(objUrl);
+        onLoadError?.(false);
       } catch (e: any) {
-        if (active) setError(e?.message || "Failed to load crop");
+        if (active) {
+          setError(e?.message || "Failed to load crop");
+          onLoadError?.(true);
+        }
       }
     }
 

@@ -463,7 +463,10 @@ def evaluate_au_policy_suite(
             else:
                 pol01_status = "PASS"
                 pol01_headroom = f"+{notches} notches ({outlook})"
-            pol01_actual = f"{parsed_rating['rating_agency']} {grade}/{outlook}".strip()
+            agency = str(parsed_rating.get("rating_agency") or "").strip()
+            if agency.upper() in ("", "UNKNOWN", "UNSPECIFIED", "N/A"):
+                agency = ""
+            pol01_actual = f"{agency} {grade}/{outlook}".strip()
         add_rule(
             "POL-01",
             "MANDATORY",

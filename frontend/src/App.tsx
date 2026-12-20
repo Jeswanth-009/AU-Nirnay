@@ -132,6 +132,7 @@ export default function App() {
   const [ocrZoom, setOcrZoom] = useState<number>(1);
   const [ocrValues, setOcrValues] = useState<Record<string, string>>({});
   const [ocrReasons, setOcrReasons] = useState<Record<string, string>>({});
+  const [ocrCropFailed, setOcrCropFailed] = useState<Record<string, boolean>>({});
 
   // Screen 4: Tabbed Governance Vault state
   const [s4Tab, setS4Tab] = useState<Screen4Tab>("POLICY");
@@ -1500,12 +1501,22 @@ export default function App() {
               {summary.ocr_items.map((it) => (
                 <div key={it.item_id} className="au-card rounded-2xl p-5 grid grid-cols-12 gap-5">
                   <div className="col-span-7 space-y-2.5">
-                    <div className="flex items-center justify-between text-xs font-mono">
-                      <span className="font-bold text-[#FDBA8C]">{it.clause_anchor}</span>
-                      <span className="text-zinc-400">{it.source_file} (p.{it.pdf_page})</span>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold text-[#FDBA8C]">{it.clause_anchor}</span>
+                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${it.source_file.toLowerCase().includes("synthetic") ? "bg-amber-500/20 text-amber-300 border border-amber-500/30" : "bg-[#42265E]/70 text-purple-200 border border-purple-400/30"}`}>
+                          {it.source_file.toLowerCase().includes("synthetic") ? "SYNTHETIC" : "FILING"}
+                        </span>
+                      </div>
+                      <span className="text-zinc-400">{it.source_file} (p.{it.pdf_page}) · {it.item_id}</span>
                     </div>
                     <div className="au-ocr-grid rounded-xl p-3 border border-white/15 overflow-auto max-h-56">
-                      <AuthCropImage cropPath={it.crop_png_path} alt={it.clause_anchor} zoom={ocrZoom} />
+                      <AuthCropImage
+                        cropPath={it.crop_png_path}
+                        alt={it.clause_anchor}
+                        zoom={ocrZoom}
+                        onLoadError={(failed) => setOcrCropFailed((prev) => ({ ...prev, [it.item_id]: failed }))}
+                      />
                     </div>
                     <div className={`text-xs font-mono p-2.5 rounded-xl text-zinc-200 ${subDark}`}>{it.extracted_text}</div>
                   </div>
@@ -1518,14 +1529,27 @@ export default function App() {
                       <label className="block text-[10px] font-sans mb-1 text-zinc-400">Confirmed / Corrected Value</label>
                       <input disabled={isReadOnly} value={ocrValues[it.item_id] ?? it.extracted_value} onChange={(e) => setOcrValues({ ...ocrValues, [it.item_id]: e.target.value })} className={`w-full px-3 py-1.5 rounded-lg ${inputDark}`} />
                     </div>
-                    <input disabled={isReadOnly} value={ocrReasons[it.item_id] ?? "Verified visually against cropped PDF snippet"} onChange={(e) => setOcrReasons({ ...ocrReasons, [it.item_id]: e.target.value })} className={`px-3 py-1.5 rounded-lg font-sans ${inputDark}`} />
+                    <input
+                      disabled={isReadOnly}
+                      value={ocrReasons[it.item_id] ?? ""}
+                      placeholder="Enter reviewer rationale after inspecting the source image..."
+                      aria-label={`Reviewer rationale for ${it.clause_anchor}`}
+                      onChange={(e) => setOcrReasons({ ...ocrReasons, [it.item_id]: e.target.value })}
+                      className={`px-3 py-1.5 rounded-lg font-sans ${inputDark}`}
+                    />
                     <div className="flex gap-2">
                       <button
-                        disabled={isReadOnly}
+                        disabled={isReadOnly || Boolean(ocrCropFailed[it.item_id]) || !(ocrReasons[it.item_id] || "").trim()}
+                        title={ocrCropFailed[it.item_id] ? "Cannot visually confirm while source crop image is unavailable" : "Confirm extracted value with rationale"}
                         onClick={async () => {
                           try {
                             const val = ocrValues[it.item_id] ?? it.extracted_value;
-                            await postJson(`/api/v1/ocr/${it.item_id}/verify`, { confirmed_value: val, clause_anchor: it.clause_anchor, reason: ocrReasons[it.item_id] || "Verified", action: "CONFIRM" }, actorId, role);
+                            const rsn = (ocrReasons[it.item_id] || "").trim();
+                            if (!rsn) {
+                              showToast("err", "Please enter a reviewer rationale before confirming.");
+                              return;
+                            }
+                            await postJson(`/api/v1/ocr/${it.item_id}/verify`, { confirmed_value: val, clause_anchor: it.clause_anchor, reason: rsn, action: "CONFIRM" }, actorId, role);
                             showToast("ok", `Confirmed ${it.item_id} (${val})`);
                             await reload();
                           } catch (e: any) {

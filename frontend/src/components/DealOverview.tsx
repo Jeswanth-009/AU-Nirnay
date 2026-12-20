@@ -917,7 +917,7 @@ export const DealOverview: React.FC<DealOverviewProps> = ({
               { lbl: "Market Cap", val: `₹${simMetrics.mcapCr.toFixed(2)} Cr`, accent: "text-white" },
               { lbl: "FY26 P/E", val: simMetrics.pe ? `${simMetrics.pe.toFixed(2)}x` : "NM", accent: "text-[#EC691F]" },
               { lbl: "FY26 P/B", val: simMetrics.pb ? `${simMetrics.pb.toFixed(2)}x` : "N/A", accent: "text-white" },
-              { lbl: "EV / EBITDA", val: simMetrics.evEbitda ? `${simMetrics.evEbitda.toFixed(2)}x` : "N/A", accent: "text-white" },
+              { lbl: "EV / EBITDA", val: Math.abs(simPrice - baseCap) < 0.001 && mMap["M-13"]?.display_value ? mMap["M-13"].display_value : (simMetrics.evEbitda ? `${simMetrics.evEbitda.toFixed(2)}x` : "N/A"), accent: "text-white" },
               { lbl: "Bank <1% Ceiling", val: `₹${simMetrics.bank1PctCr.toFixed(2)} Cr`, accent: "text-purple-300" },
               { lbl: "5% Stop-Loss", val: `₹${simMetrics.stopLossPrice.toFixed(2)}`, accent: "text-amber-300" },
             ].map((item) => (
@@ -931,63 +931,92 @@ export const DealOverview: React.FC<DealOverviewProps> = ({
       )}
 
       {/* Institutional Governance Row: Selling Shareholder WACA & Verified Board Roster */}
-      {((summary.selling_shareholders && summary.selling_shareholders.length > 0) ||
-        (summary.board_directors && summary.board_directors.length > 0)) && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          {summary.selling_shareholders && summary.selling_shareholders.length > 0 && (
-            <div className="lg:col-span-6 au-card rounded-2xl p-5 space-y-3">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h3 className="text-sm font-bold text-white">Selling Shareholder WACA &amp; Exit Multiples</h3>
-                  <p className="text-[11px] text-zinc-400">Extracted from RHP / Price Band Ad — surfaces OFS exit windfalls</p>
+      {(() => {
+        const BAD_SELLER_RE = /(first public offering|investments in equity|reasonable inquiries|proposed to be listed|book running|lead manager|registrar|kfin technologies|red herring prospectus|equity shares offered)/i;
+        const rawSellers = summary.selling_shareholders || [];
+        const validSellers = rawSellers.filter(
+          (sh) =>
+            sh.shareholder_name &&
+            sh.shareholder_name.trim().length >= 3 &&
+            sh.shareholder_name.trim().length <= 75 &&
+            !BAD_SELLER_RE.test(sh.shareholder_name)
+        );
+        const filteredCount = rawSellers.length - validSellers.length;
+        const hasBoard = Boolean(summary.board_directors && summary.board_directors.length > 0);
+        if (rawSellers.length === 0 && !hasBoard) return null;
+        return (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            {rawSellers.length > 0 && (
+              <div className="lg:col-span-6 au-card rounded-2xl p-5 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-bold text-white">Selling Shareholder WACA &amp; Exit Multiples</h3>
+                    <p className="text-[11px] text-zinc-400">Extracted from RHP / Price Band Ad — surfaces OFS exit windfalls</p>
+                  </div>
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold whitespace-nowrap ${
+                      validSellers.length > 0
+                        ? "bg-[#42265E] text-white"
+                        : "bg-amber-500/20 border border-amber-500/40 text-amber-300"
+                    }`}
+                  >
+                    {validSellers.length > 0 ? `${validSellers.length} Sellers` : "Needs Review"}
+                  </span>
                 </div>
-                <span className="px-2 py-0.5 rounded bg-[#42265E] text-[10px] font-mono text-white">
-                  {summary.selling_shareholders.length} Sellers
-                </span>
-              </div>
-              <div className="overflow-x-auto">
-                <table className="w-full text-xs">
-                  <thead>
-                    <tr className="border-b border-white/10 text-[10px] font-mono uppercase text-zinc-400">
-                      <th className="py-1.5 text-left">Shareholder</th>
-                      <th className="py-1.5 text-left">Category</th>
-                      <th className="py-1.5 text-right">Shares</th>
-                      <th className="py-1.5 text-right">WACA (₹)</th>
-                      <th className="py-1.5 text-right">Exit @ Cap</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-white/[0.06]">
-                    {summary.selling_shareholders.map((sh) => {
-                      const isWindfall =
-                        sh.waca_display === "Nil" ||
-                        (sh.exit_multiple_numeric !== null && parseFloat(sh.exit_multiple_numeric) >= 20);
-                      return (
-                        <tr key={sh.id} className="hover:bg-[#16161F]">
-                          <td className="py-1.5 pr-2 text-zinc-200 font-medium">{sh.shareholder_name}</td>
-                          <td className="py-1.5 pr-2 text-zinc-400 text-[11px]">{sh.category}</td>
-                          <td className="py-1.5 text-right font-mono text-zinc-300">
-                            {sh.shares_offered ? sh.shares_offered.toLocaleString("en-IN") : "—"}
-                          </td>
-                          <td className="py-1.5 text-right font-mono text-zinc-200">{sh.waca_display}</td>
-                          <td className="py-1.5 text-right font-mono">
-                            <span
-                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                                isWindfall
-                                  ? "bg-amber-500/20 text-amber-300 border border-amber-500/35"
-                                  : "bg-[#16161F] text-zinc-300"
-                              }`}
-                            >
-                              {sh.exit_multiple_display}
-                            </span>
-                          </td>
+                {validSellers.length === 0 ? (
+                  <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 leading-relaxed">
+                    <b>Table needs source verification:</b> Automated extraction captured {filteredCount} non-shareholder prospectus line(s) (paragraphs/headings/service providers). These rows are hidden to prevent displaying invalid exit multiples — please verify Selling Shareholder WACA directly against the RHP Cover Page / Price Band Advertisement.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs">
+                      <thead>
+                        <tr className="border-b border-white/10 text-[10px] font-mono uppercase text-zinc-400">
+                          <th className="py-1.5 text-left">Shareholder</th>
+                          <th className="py-1.5 text-left">Category</th>
+                          <th className="py-1.5 text-right">Shares</th>
+                          <th className="py-1.5 text-right">WACA (₹)</th>
+                          <th className="py-1.5 text-right">Exit @ Cap</th>
                         </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
+                      </thead>
+                      <tbody className="divide-y divide-white/[0.06]">
+                        {validSellers.map((sh) => {
+                          const isWindfall =
+                            sh.waca_display === "Nil" ||
+                            (sh.exit_multiple_numeric !== null && parseFloat(sh.exit_multiple_numeric) >= 20);
+                          return (
+                            <tr key={sh.id} className="hover:bg-[#16161F]">
+                              <td className="py-1.5 pr-2 text-zinc-200 font-medium">{sh.shareholder_name}</td>
+                              <td className="py-1.5 pr-2 text-zinc-400 text-[11px]">{sh.category}</td>
+                              <td className="py-1.5 text-right font-mono text-zinc-300">
+                                {sh.shares_offered ? sh.shares_offered.toLocaleString("en-IN") : "—"}
+                              </td>
+                              <td className="py-1.5 text-right font-mono text-zinc-200">{sh.waca_display}</td>
+                              <td className="py-1.5 text-right font-mono">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                    isWindfall
+                                      ? "bg-amber-500/20 text-amber-300 border border-amber-500/35"
+                                      : "bg-[#16161F] text-zinc-300"
+                                  }`}
+                                >
+                                  {sh.exit_multiple_display}
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                    {filteredCount > 0 && (
+                      <div className="mt-2 text-[10px] font-mono text-amber-300">
+                        Note: {filteredCount} malformed non-shareholder row(s) hidden pending source review.
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
-            </div>
-          )}
+            )}
 
           {summary.board_directors && summary.board_directors.length > 0 && (
             <div className="lg:col-span-6 au-card rounded-2xl p-5 space-y-3">
@@ -1039,7 +1068,8 @@ export const DealOverview: React.FC<DealOverviewProps> = ({
             </div>
           )}
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 };

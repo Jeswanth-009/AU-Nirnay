@@ -68,11 +68,11 @@ export const AuPolicyMatrixPanel: React.FC<AuPolicyMatrixPanelProps> = ({
                 {suite.profile}
               </span>
               <span className={`px-2 py-0.5 rounded border text-[10px] font-mono font-bold ${statusTone}`}>
-                VERDICT: {suite.overall_status}
+                DEAL APPROVAL: {suite.overall_status}
               </span>
               {suite.policy_verified_by_human ? (
-                <span className="px-2 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/15 text-emerald-300 text-[10px] font-mono font-bold">
-                  CHECKER VERIFIED
+                <span className="px-2 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/15 text-emerald-300 text-[10px] font-mono font-bold" title="Policy version mapping reviewed by Checker — separate from deal-level approval">
+                  Policy version checked
                   {suite.desk_snapshot?.policy_governance?.policy_verified_by
                     ? ` (${suite.desk_snapshot.policy_governance.policy_verified_by})`
                     : ""}
@@ -115,6 +115,20 @@ export const AuPolicyMatrixPanel: React.FC<AuPolicyMatrixPanelProps> = ({
             <div className="text-[11px] font-mono text-zinc-400 mt-0.5">
               {suite.policy_version} · Active Bid: ₹{bidCr || "595.00"} Cr ({bidRoute || "QIB_NON_ANCHOR"}) · {suite.rules.length} Rules Evaluated
             </div>
+            {suite.overall_status !== "PASS" && (() => {
+              const blockers = suite.rules.filter((r) => ["FAIL", "BLOCKED", "MISSING_INPUT"].includes(r.status)).slice(0, 4);
+              if (blockers.length === 0) return null;
+              return (
+                <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <span className="font-semibold text-amber-300">Top blockers:</span>
+                  {blockers.map((b) => (
+                    <span key={b.rule_id} className="px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/30 text-rose-200 font-mono text-[10px] whitespace-nowrap">
+                      {b.rule_id}: {b.rule_name} ({b.status})
+                    </span>
+                  ))}
+                </div>
+              );
+            })()}
           </div>
         </div>
 
